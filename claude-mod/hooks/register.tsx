@@ -378,7 +378,7 @@ async function onPromptSubmit($: EngineInterface, e: PromptSubmitInput) {
   }
   if (isTypedInput(kind) && (await read($, dropPendingAtom))) {
     await update($, dropPendingAtom, () => false)
-    void readyThenPump($)
+    void readyThenPump($).catch(err => debug($, `assistant_ready: ${errText(err)}`))
   }
   if (e.turnId !== undefined && !isTypedInput(kind)) await downgradeIfWake($, e.turnId, kind)
 }

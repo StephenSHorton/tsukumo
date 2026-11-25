@@ -4,7 +4,7 @@ import { AuthRevoked, RateLimited, TransientBeforeSend, Unknown } from '../adapt
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
 import {
-  ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
+  ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
 } from './engine.testkit.ts'
 
 let h: Harness
@@ -1049,6 +1049,25 @@ describe('catch-up (7.5)', () => {
     await x.start()
     expect(x.sleeps.filter((ms) => ms === 5_000)).toHaveLength(4)
     expect([2, 3].map((n) => x.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
+  })
+
+  test('7.5: a read that can never succeed (a deleted thread root) is skipped; later reads still run', async () => {
+    const adapter = new (class extends FakeAdapter {
+      override async *replies(t: string, o: { oldest?: string; limit: number }) {
+        if (t === ref(CHAN, 1)) throw new Error('conversations.replies: thread_not_found')
+        yield* super.replies(t, o)
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    x.repo.threads.note(ref(CHAN, 1), CHAN, { personIn: true, lastReplyAt: T0 - 1 })
+    x.repo.threads.note(ref(GDM, 1), GDM, { personIn: true, lastReplyAt: T0 })
+    adapter.seedMessage(msg(GDM, 3, { threadN: 1 }))
+    await x.start()
+    expect(x.repo.inbox.get(ref(GDM, 3))?.state).toBe('queued')
+    const st = await x.data({ op: 'status', sessionId: ASSISTANT })
+    expect(st.accounts[0]!.catchup).toEqual({ done: expect.any(Number), total: expect.any(Number) })
+    expect(st.accounts[0]!.catchup!.done).toBe(st.accounts[0]!.catchup!.total)
   })
 
   test('7.5: a catch-up cut short keeps its start; a live message moving the watermark does not hide the span', async () => {

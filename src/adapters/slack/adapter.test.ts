@@ -43,6 +43,50 @@ describe('start', () => {
   })
 })
 
+describe('start again after a failed start (the engine retries, 4.3)', () => {
+  function fresh(api: FakeSlackApi) {
+    const farm = new SocketFarm()
+    const clock = new FakeClock()
+    const scheduler = new FakeScheduler()
+    const ctx = new RecordingContext(clock)
+    const adapter = new SlackAdapter({
+      appToken: 'xapp-fixture', userToken: 'xoxp-fixture', fetch: api.fetch, connect: farm.connect, clock, scheduler, random: () => 0.5,
+    })
+    return { farm, scheduler, ctx, adapter }
+  }
+
+  test('auth.test offline: start rejects with no socket; the next start connects with exactly one', async () => {
+    const api = new FakeSlackApi().standard()
+    let offline = true
+    api.on('auth.test', () => (offline ? fetchError('ENOTFOUND') : { ok: true, team_id: TEAM, team: 'Fixture Team', user_id: SELF, user: 'self' }))
+    const { farm, scheduler, ctx, adapter } = fresh(api)
+    expect(await adapter.start(ctx).catch((e) => e)).toBeInstanceOf(Error)
+    expect(farm.sockets).toHaveLength(0)
+    offline = false
+    const up = adapter.start(ctx)
+    await settle()
+    farm.last().deliver(fixture('hello'))
+    await up
+    expect(farm.sockets.filter((s) => !s.closed)).toHaveLength(1)
+    expect(scheduler.pending().every((t) => t.ms !== 1000)).toBe(true)
+  })
+
+  test('a first socket that never says hello: start rejects, and the next start has one live socket', async () => {
+    const api = new FakeSlackApi().standard()
+    const { farm, scheduler, ctx, adapter } = fresh(api)
+    const first = adapter.start(ctx).catch((e) => String(e))
+    await settle()
+    scheduler.runNext()
+    expect(await first).toContain('before hello')
+    const up = adapter.start(ctx)
+    await settle()
+    farm.last().deliver(fixture('hello'))
+    await up
+    expect(farm.sockets).toHaveLength(2)
+    expect(farm.sockets.filter((s) => !s.closed)).toHaveLength(1)
+  })
+})
+
 describe('live events → NormalizedEvent', () => {
   test('a DM: content-key eventId, kind dm, author name from users.info', async () => {
     const { farm, ctx } = await started()

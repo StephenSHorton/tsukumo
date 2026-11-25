@@ -4,7 +4,7 @@
 // to the engine's pipeline with via 'catchup'.
 
 import type { Adapter } from '../adapters/adapter.ts'
-import { AuthRevoked, Invalid, NotInConversation, RateLimited } from '../adapters/adapter.ts'
+import { AuthRevoked, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import type { Repo, ThreadRow } from '../store/repo-api.ts'
 import { compareMessageRefs } from './refs.ts'
 import type { ChatMessage, Conversation, ConversationKind, Platform } from './types.ts'
@@ -163,9 +163,11 @@ async function readUntilDone(io: CatchupIO, adapter: Adapter, read: CatchupRead)
       await runRead(io, adapter, read)
       return 'done'
     } catch (err) {
+      if (err instanceof CatchupStopped) return 'stopped'
       if (err instanceof AuthRevoked) return 'auth'
-      // Not readable at all (left the conversation, bad ref): retrying cannot help.
-      if (err instanceof NotInConversation || err instanceof Invalid) {
+      // Only a failure that can pass is retried; anything else (left the
+      // conversation, a deleted thread root, a bad ref) would never succeed.
+      if (!(err instanceof RateLimited || err instanceof TransientBeforeSend || err instanceof Unknown)) {
         io.log('warn', 'catch-up read skipped', { kind: read.kind, err })
         return 'skipped'
       }
@@ -225,6 +227,9 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   }
 }
 
+/** A read cut short by stop; readUntilDone reports it as stopped. */
+class CatchupStopped extends Error {}
+
 async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<void> {
   const opts = { oldest: read.oldest, limit: CATCHUP_READ_LIMIT }
   const fetched: ChatMessage[] = []
@@ -234,6 +239,7 @@ async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Prom
   // latest_reply on ChatMessage, and these roots are newer than the snapshot anyway.
   if (read.kind === 'history') {
     for (const root of fetched.filter((m) => m.isThreadRoot)) {
+      if (io.stopped()) throw new CatchupStopped()
       for await (const m of adapter.replies(root.ref, opts)) if (m.ref !== root.ref) fetched.push(m)
     }
   }
