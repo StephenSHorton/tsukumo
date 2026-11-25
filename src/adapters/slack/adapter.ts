@@ -218,6 +218,7 @@ export class SlackAdapter implements Adapter {
       postId,
       oldest: msToTs(since),
       selfUserId: s.selfUserId,
+      metadataUnavailable: !this.metadataAccepted,
       isRecorded: (ts: string) => {
         const ref = messageRef(s.teamId, channel, ts)
         return ref !== null && s.ctx.isOwnPost(ref)
@@ -241,7 +242,12 @@ export class SlackAdapter implements Adapter {
     const s = this.started()
     this.queue = this.queue
       .then(() => this.handle(s, payload))
-      .catch((err: unknown) => s.ctx.log('error', 'slack event handling failed', { error: String(err) }))
+      .catch((err: unknown) => {
+        // The event is lost (already acked); later ones would move the watermark past it, so ask for catch-up.
+        s.ctx.log('error', 'slack event handling failed', { error: String(err) })
+        const at = Number(payload.event_time ?? 0)
+        s.ctx.emit({ type: 'gap', workspace: s.account.workspace, since: at > 0 ? at * 1000 : this.clock.now(), why: 'reconnect' })
+      })
   }
 
   private async handle(s: Started, payload: Record<string, unknown>): Promise<void> {

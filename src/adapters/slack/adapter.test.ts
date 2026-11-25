@@ -101,6 +101,14 @@ describe('live events → NormalizedEvent', () => {
     expect(ctx.events.filter((e) => e.type !== 'connection')).toHaveLength(2)
   })
 
+  test('an event whose handling fails asks for catch-up from its time', async () => {
+    const { farm, ctx } = await started((a) => a.on('conversations.info', slackError('fatal_error')))
+    farm.last().deliver(fixture('private-no-channel-type'))
+    await settle()
+    expect(ctx.of('message')).toHaveLength(0)
+    expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `slack:${TEAM}`, since: 1700000200000, why: 'reconnect' }])
+  })
+
   test('app_rate_limited → gap for the limited window', async () => {
     const { farm, ctx } = await started()
     farm.last().deliver(fixture('app-rate-limited'))
@@ -231,21 +239,56 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(api.callsTo('conversations.replies')[0]?.params).toMatchObject({ ts: '1700000200.000000', oldest })
   })
 
-  test('findOwnPost matches our metadata id; with no Tsukumo metadata at all, the first unrecorded self message', async () => {
-    const { adapter, ctx } = await started((a) => a.on('conversations.history', (p) => ({ ok: true, messages: p.channel === DM
-      ? [
-          { ts: '1700001001.000000', user: SELF, text: 'typed by the person', metadata: { event_type: 'tsukumo_post', event_payload: { id: 'p_OTHER' } } },
-          { ts: '1700001002.000000', user: SELF, text: 'ours', metadata: { event_type: 'tsukumo_post', event_payload: { id: 'p_MINE' } } },
-        ]
-      : [
-          { ts: '1700001001.000000', user: SELF, text: 'recorded earlier' },
-          { ts: '1700001002.000000', user: OTHER, text: 'someone else' },
-          { ts: '1700001003.000000', user: SELF, text: 'the lost post' },
-        ] })))
+  const ownPostHistory = (p: Record<string, string>) => ({ ok: true, messages: (p.channel === DM
+    ? [
+        { ts: '1700000990.000000', user: SELF, text: 'ours, Slack clock behind ours', metadata: { event_type: 'tsukumo_post', event_payload: { id: 'p_SKEW' } } },
+        { ts: '1700001002.000000', user: SELF, text: 'ours', metadata: { event_type: 'tsukumo_post', event_payload: { id: 'p_MINE' } } },
+      ]
+    : [
+        { ts: '1700001001.000000', user: SELF, text: 'recorded earlier' },
+        { ts: '1700001002.000000', user: OTHER, text: 'someone else' },
+        { ts: '1700001003.000000', user: SELF, text: 'typed by the person, or the lost post' },
+      ]).filter((m) => m.ts > (p.oldest ?? '')) })
+
+  test('findOwnPost matches our metadata id, absorbing clock skew; an untagged self message is never ours while metadata works', async () => {
+    const { adapter, ctx } = await started((a) => a.on('conversations.history', ownPostHistory))
     expect(await adapter.findOwnPost(conv(DM), undefined, 'p_MINE', 1700001000000)).toBe(msgRef(DM, '1700001002.000000'))
+    expect(await adapter.findOwnPost(conv(DM), undefined, 'p_SKEW', 1700001000000)).toBe(msgRef(DM, '1700000990.000000'))
     expect(await adapter.findOwnPost(conv(DM), undefined, 'p_GONE', 1700001000000)).toBeNull()
     ctx.ownPosts.add(msgRef(CHANNEL, '1700001001.000000'))
+    expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBeNull()
+  })
+
+  test('findOwnPost after Slack refused metadata: the first unrecorded self message after the start', async () => {
+    const { adapter, ctx } = await started((a) => a
+      .on('conversations.history', ownPostHistory)
+      .on('chat.postMessage', (p) => (p.metadata ? slackError('invalid_metadata_format') : { ok: true, channel: p.channel, ts: '1700000500.000000' })))
+    await adapter.post({ conversation: conv(CHANNEL), text: 'x', postId: 'p_FIRST' })
+    ctx.ownPosts.add(msgRef(CHANNEL, '1700001001.000000'))
     expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBe(msgRef(CHANNEL, '1700001003.000000'))
+  })
+
+  test('catchUp cut at limit keeps no reply newer than the last top-level message read', async () => {
+    const { adapter } = await started((a) => a
+      .on('conversations.history', { ok: true, messages: [
+        { ts: '1700000350.000000', user: OTHER, text: 'unread top' },
+        { ts: '1700000300.000000', user: OTHER, text: 'top' },
+        { ts: '1700000200.000000', thread_ts: '1700000200.000000', latest_reply: '1700000400.000000', user: OTHER, text: 'root' },
+      ] })
+      .on('conversations.replies', { ok: true, messages: [
+        { ts: '1700000250.000000', thread_ts: '1700000200.000000', user: OTHER, text: 'early reply' },
+        { ts: '1700000400.000000', thread_ts: '1700000200.000000', user: OTHER, text: 'late reply' },
+      ] }))
+    const msgs = await collect(adapter.catchUp(conv(CHANNEL), '1700000100.000000', 2))
+    expect(msgs.map((m) => m.text)).toEqual(['root', 'early reply', 'top'])
+  })
+
+  test('reads resolve a C id with conversations.info (a private channel can have a C id)', async () => {
+    const { adapter } = await started((a) => a
+      .on('conversations.info', { ok: true, channel: { id: CHANNEL, name: 'hidden', is_private: true } })
+      .on('conversations.history', { ok: true, messages: [{ ts: '1700000300.000000', user: OTHER, text: 'x' }] }))
+    const [msg] = await collect(adapter.history(conv(CHANNEL), { limit: 10 }))
+    expect(msg?.conversationKind).toBe('private')
   })
 
   test('listConversations names and kinds; the self-DM is self_dm', async () => {

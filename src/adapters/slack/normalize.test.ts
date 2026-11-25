@@ -91,12 +91,13 @@ describe('toChatMessage (6.2 Normalize)', () => {
 })
 
 describe('conversation kinds', () => {
-  test('channel_type wins; the self-DM is self_dm; G without channel_type needs conversations.info', () => {
+  test('channel_type wins; the self-DM is self_dm; C or G without channel_type needs conversations.info', () => {
     expect(kindFromEvent(DM, 'im', SELF_DM)).toBe('dm')
     expect(kindFromEvent(SELF_DM, 'im', SELF_DM)).toBe('self_dm')
     expect(kindFromEvent('G0222BBBB', 'mpim', SELF_DM)).toBe('group_dm')
     expect(kindFromEvent('G0222BBBB', 'group', SELF_DM)).toBe('private')
-    expect(kindFromEvent(CHANNEL, undefined, SELF_DM)).toBe('channel')
+    expect(kindFromEvent(CHANNEL, undefined, SELF_DM)).toBeNull()
+    expect(kindFromEvent(DM, undefined, SELF_DM)).toBe('dm')
     expect(kindFromEvent('G0222BBBB', undefined, SELF_DM)).toBeNull()
     expect(kindFromInfo({ id: 'G0222BBBB', is_mpim: true, is_private: true }, SELF_DM)).toBe('group_dm')
     expect(kindFromInfo({ id: 'G0222BBBB', is_private: true }, SELF_DM)).toBe('private')

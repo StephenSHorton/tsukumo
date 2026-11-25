@@ -67,7 +67,11 @@ export function msToTs(ms: number): string {
   return (ms / 1000).toFixed(6)
 }
 
-/** Kind from `channel_type` when Slack sends it; null when the id needs `conversations.info` (6.2). */
+/**
+ * Kind from `channel_type` when Slack sends it; null when the id needs
+ * `conversations.info` (6.2). Only a `D` id is safe to guess: newer private
+ * channels have `C` ids too.
+ */
 export function kindFromEvent(channel: string, channelType: string | undefined, selfDm: string | undefined): ConversationKind | null {
   if (channel === selfDm) return 'self_dm'
   switch (channelType) {
@@ -76,9 +80,7 @@ export function kindFromEvent(channel: string, channelType: string | undefined, 
     case 'channel': return 'channel'
     case 'group': return 'private'
   }
-  if (channel.startsWith('D')) return 'dm'
-  if (channel.startsWith('C')) return 'channel'
-  return null
+  return channel.startsWith('D') ? 'dm' : null
 }
 
 /** Kind from a `conversations.info` / `users.conversations` channel object. */

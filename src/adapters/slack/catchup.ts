@@ -58,11 +58,14 @@ export async function repliesRaw(web: SlackWeb, token: string, channel: string, 
  */
 export async function catchUpRaw(web: SlackWeb, token: string, channel: string, oldest: string, limit: number): Promise<RawMessage[]> {
   const top = await historyRaw(web, token, channel, { oldest, limit })
+  // When history was cut at `limit`, a reply newer than the last top-level
+  // message would carry the watermark past top-level messages not yet read.
+  const cutoff = top.length >= limit ? top.at(-1)?.ts : undefined
   const out = [...top]
   for (const root of top) {
     if (!root.ts || root.thread_ts !== root.ts || !root.latest_reply || root.latest_reply <= oldest) continue
     const replies = await repliesRaw(web, token, channel, root.ts, { oldest, limit })
-    out.push(...replies.filter((m) => m.ts !== root.ts))
+    out.push(...replies.filter((m) => m.ts !== root.ts && (cutoff === undefined || (m.ts ?? '') <= cutoff)))
   }
   return out.sort(byTs)
 }
@@ -84,25 +87,31 @@ export interface OwnPostQuery {
   /** Root ts when the post went into a thread. */
   threadTs?: string
   postId: string
-  /** Slack ts of the post's start (exclusive). */
+  /** Slack ts of the post's start (exclusive), by our clock. */
   oldest: string
   selfUserId: string
   /** True for a ts already in agent_posts. */
   isRecorded(ts: string): boolean
+  /** Slack refused our metadata, so posts carry no id and the untagged fallback applies. */
+  metadataUnavailable: boolean
 }
+
+/** The id match is exact, so it may look this far before `oldest` to absorb clock skew with Slack. */
+const SKEW_S = 60
 
 /**
  * The ts of our post after an unclear failure (7.4): the message by self
- * carrying our metadata id. When none of self's messages there carry Tsukumo
- * metadata (a user token that drops it), the first self message not already
- * recorded. Null when not found.
+ * carrying our metadata id. Only when Slack refused metadata, the first self
+ * message after `oldest` not already recorded; otherwise an untagged message
+ * is the person's own and never taken for ours. Null when not found.
  */
 export async function findOwnPostTs(web: SlackWeb, token: string, q: OwnPostQuery): Promise<string | null> {
+  const from = (Number(q.oldest) - SKEW_S).toFixed(6)
   const msgs = q.threadTs
-    ? await repliesRaw(web, token, q.channel, q.threadTs, { oldest: q.oldest, limit: PAGE })
-    : await historyRaw(web, token, q.channel, { oldest: q.oldest, limit: PAGE })
+    ? await repliesRaw(web, token, q.channel, q.threadTs, { oldest: from, limit: PAGE })
+    : await historyRaw(web, token, q.channel, { oldest: from, limit: PAGE })
   const mine = msgs.filter((m) => m.user === q.selfUserId && m.ts)
-  const tagged = mine.filter((m) => postIdOf(m) !== null)
-  if (tagged.length > 0) return tagged.find((m) => postIdOf(m) === q.postId)?.ts ?? null
-  return mine.find((m) => !q.isRecorded(m.ts as string))?.ts ?? null
+  const tagged = mine.find((m) => postIdOf(m) === q.postId)
+  if (tagged || !q.metadataUnavailable) return tagged?.ts ?? null
+  return mine.find((m) => (m.ts as string) > q.oldest && postIdOf(m) === null && !q.isRecorded(m.ts as string))?.ts ?? null
 }
