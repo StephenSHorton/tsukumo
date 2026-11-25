@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/{{TSUKUMO_HOME}}/.env)",
+      "Edit(/{{TSUKUMO_HOME}}/.env)",
+      "Read(/{{TSUKUMO_HOME}}/state.db*)",
+      "Edit(/{{TSUKUMO_HOME}}/state.db*)",
+      "Read(/{{TSUKUMO_HOME}}/router.sock)",
+      "Edit(/{{TSUKUMO_HOME}}/assistant/.claude/settings.json)",
+      "Bash(*{{TSUKUMO_HOME}}/.env*)",
+      "Bash(*.tsukumo/.env*)",
+      "Bash(*state.db*)",
+      "Bash(*router.sock*)",
+      "Bash(*src/cli/call.ts*)",
+      "Bash(*src/cli/attach.ts*)",
+      "Bash(*find-generic-password*)",
+      "Bash(*dump-keychain*)"
+    ]
+  }
+}
