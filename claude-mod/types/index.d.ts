@@ -1,86 +1,239 @@
-export type Channel = { id: string; name: string }
+// The mod's type contract. A mod cannot import from outside its folder (even
+// types), so the router types it uses are mirrored here from
+// src/core/types.ts and src/ipc/protocol.ts (design v2, 5.2 and 5.3);
+// tests/protocol-mirror.check.ts fails to type-check when the two drift.
 
-export type Watch = {
-  status: 'starting' | 'watching' | 'stopped' | 'error'
-  channelIds: string[]
-  channels: Channel[]
-  guildName: string
-  bot: string
-  /** The bot's own user id, to tell its posts apart in the feed. */
-  botId?: string
-  /** This chat's standing in the channel; several chats can listen, one owns. */
-  role?: 'owner' | 'listener'
-  /** Threads this chat answers. */
-  threadIds?: string[]
-  /** Who owns the channel, when it isn't this chat. */
-  owner?: string | null
-  /** Other chats listening here. */
-  listeners?: number
+export type Platform = 'slack' | 'discord'
+export type ConversationKind = 'channel' | 'private' | 'dm' | 'group_dm' | 'self_dm'
+export type Tier = 'auto' | 'draft' | 'notify' | 'ignore'
+export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent'
+export type ConnectionState = 'connecting' | 'up' | 'down' | 'disabled'
+
+export interface Account {
+  platform: Platform
+  workspace: string
+  workspaceName: string
+  selfUserId: string
+  selfDm?: string
+}
+
+export interface Conversation {
+  ref: string
+  platform: Platform
+  workspace: string
+  kind: ConversationKind
+  name: string
+  memberCount?: number
+}
+
+export interface Attachment { name: string; mime?: string; size?: number; url?: string; id?: string }
+
+export interface ChatMessage {
+  ref: string
+  platform: Platform
+  workspace: string
+  conversation: string
+  conversationKind: ConversationKind
+  thread?: string
+  isThreadRoot: boolean
+  authorId: string
+  authorName: string
+  fromSelf: boolean
+  isBot: boolean
+  text: string
+  mentions: string[]
+  replyTo?: string
+  files: Attachment[]
+  at: number
+  editedAt?: number
+}
+
+export type TurnOrigin =
+  | { kind: 'wake'; wakeId: string }
+  | { kind: 'person' }
+  | { kind: 'other'; detail?: string }
+
+export interface PersonOp { secret: string; via: 'command' | 'pane' }
+
+export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
+  | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
+
+export type DraftState = 'pending' | 'sent' | 'discarded' | 'withdrawn' | 'failed'
+
+export interface DraftView {
+  id: string; platform: Platform; conversation: Conversation; thread?: string
+  replyTo?: ChatMessage
+  text: string; edited: boolean; state: DraftState
+  why: string
+  createdAt: number; ageMs: number; stale: boolean
+  sourceEdited?: boolean
   error?: string
 }
 
-/** One message in the pane's live feed of the watched channel. */
-export type FeedMessage = {
-  id: string
-  channelId: string
-  channelName: string
-  authorId: string
-  author: string
-  isBot: boolean
-  /** Posted by Tsukumo itself; `from` is the bold name it was posted under (Claude, Sam, …). */
-  isSelf: boolean
-  from?: string
+export type PolicyScope =
+  | { kind: 'sender'; platform: Platform; workspace: string; userId: string }
+  | { kind: 'conversation'; ref: string }
+  | { kind: 'kind'; platform: Platform; conversationKind: Exclude<ConversationKind, 'self_dm'> }
+  | { kind: 'default'; platform: Platform }
+
+export type PolicyRule = { scope: PolicyScope; tier: Tier; setAt: number; setVia: 'command' | 'pane' }
+
+export interface RouterStatus {
+  version: string; pid: number; startedAt: number
+  accounts: Array<Account & {
+    state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
+  }>
+  assistant: { sessionId: string; attachedAt: number } | null
+  paused: boolean
+  inbox: Record<InboxState, number>
+  overdue: number
+  beyondLookback: number
+  pendingDrafts: number; staleDrafts: number
+  warnings: string[]
+}
+
+export interface WakeItem { msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[] }
+
+export type RouterToAssistant =
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[] }
+  | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
+  | { type: 'withdrawn'; refs: string[]; why: 'person_replied' | 'deleted' }
+  | { type: 'draft'; draft: DraftView }
+  | { type: 'feed'; msg: ChatMessage }
+  | { type: 'status'; status: RouterStatus }
+  | { type: 'warning'; text: string }
+  | { type: 'remind'; ref: string; why: 'defer_due' }
+  | { type: 'ping'; at: number }
+  | { type: 'detached'; why: 'taken_over' | 'released' }
+
+export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
+  | { op: 'register_session'; cwd: string; label?: string; branch?: string;
+      previous?: { sessionId: string; secret: string } }
+  | { op: 'list_conversations'; platform?: Platform; workspace?: string; query?: string }
+  | { op: 'get_messages'; conversation: string; thread?: string; limit?: number; before?: string }
+  | { op: 'get_message'; ref: string }
+  | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
+      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean }
+  | { op: 'skip'; ref: string; note?: string }
+  | { op: 'defer'; ref: string; minutes: number; note?: string }
+  | { op: 'notify_person'; ref: string; summary: string }
+  | { op: 'list_drafts'; state?: DraftState }
+  | { op: 'withdraw_draft'; draftId: string }
+  | { op: 'decide_draft'; draftId: string; action: 'send' | 'discard'; text?: string }
+  | { op: 'designate_assistant'; takeOver?: boolean }
+  | { op: 'release_assistant' }
+  | { op: 'set_paused'; paused: boolean }
+  | { op: 'inbox_action'; ref: string; action: 'wake_again' | 'dismiss' | 'deliver' }
+  | { op: 'set_policy'; scope: PolicyScope; tier: Tier | null }
+  | { op: 'get_policy' }
+  | { op: 'set_setting'; key: string; value: unknown }
+  | { op: 'list_sessions' }
+  | { op: 'ack_wake'; wakeId: string; state: 'started' | 'completed' | 'dropped' | 'appended'; turnId?: string }
+  | { op: 'turn_downgrade'; wakeId: string; why: string }
+  | { op: 'assistant_ready' }
+  | { op: 'ping' }
+  | { op: 'status' }
+)
+
+export type OpName = OpRequest['op']
+
+export interface SendResult {
+  status: 'posted' | 'queued_draft' | 'refused'
+  platform: Platform
+  ref?: string
+  draftId?: string
+  tier: Tier
+  why: string
+}
+
+export interface OpResultMap {
+  register_session: { secret: string; isAssistant: boolean; status: RouterStatus }
+  list_conversations: Conversation[]
+  get_messages: { messages: ChatMessage[]; fenced: string }
+  get_message: { message: ChatMessage | null; fenced: string }
+  send_as_me: SendResult
+  skip: { state: InboxState }
+  defer: { state: InboxState; dueAt: number }
+  notify_person: { state: InboxState }
+  list_drafts: DraftView[]
+  withdraw_draft: DraftView
+  decide_draft: DraftView
+  designate_assistant: { sessionId: string; previous?: string }
+  release_assistant: Record<string, never>
+  set_paused: { paused: boolean }
+  inbox_action: { state: InboxState }
+  set_policy: PolicyRule[]
+  get_policy: PolicyRule[]
+  set_setting: { key: string; value: unknown }
+  list_sessions: Array<{ sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean }>
+  ack_wake: { accepted: boolean; origin: TurnOrigin }
+  turn_downgrade: Record<string, never>
+  assistant_ready: Record<string, never>
+  ping: Record<string, never>
+  status: RouterStatus
+}
+
+export type OpResult<K extends OpName = OpName> =
+  | { ok: true; data: OpResultMap[K] } | { ok: false; error: string; detail?: string }
+
+// ---- The mod's own values ----
+
+/** The assistant's live link to the router (the attach child). */
+export type Link = {
+  state: 'off' | 'starting' | 'up' | 'down' | 'refused' | 'detached'
+  /** Plain words for the band and the pane when not up. */
+  why?: string
+}
+
+/** A wake item as the assistant's pane shows it, built from `wake` events (no op lists the inbox). */
+export type InboxRow = {
+  ref: string
+  wakeId: string
+  from: string
+  conversation: string
+  tier: Tier
+  reason: WakeReason
   text: string
-  createdAt: string
-  mentionsBot: boolean
-  files: number
+  at: number
+  state: 'delivered' | 'started' | 'appended'
 }
 
-export type Sender = { id: string; name: string }
+/** A prompt the person typed, kept until the turn it starts is seen (8.4). */
+export type PersonPrompt = { text: string }
 
-/** Who wakes the session: everyone but `blocked`, or only `allowed`. */
-export type WakeMode = 'everyone' | 'allowlist'
-
-export type Mention = {
-  id: string
-  channelId: string
-  channelName: string
-  authorId: string
-  authorName: string
-  authorBot: boolean
-  content: string
-  createdAt: string
-  /** `elsewhere`: another session answers it (`routedTo`). `skipped`: this chat chose not to reply. */
-  status: 'delivered' | 'held' | 'dismissed' | 'elsewhere' | 'skipped'
-  routedTo?: string
-  /** Why the watcher routed it here (or elsewhere): "about webapp#1437, which this chat opened". */
-  reason?: string
-  /** Held because nobody owns the place, rather than by this chat's block/allow rules. */
-  unowned?: boolean
-  /** Delivered, and its wake prompt's turn hasn't started yet (it may be queued behind another). */
-  awaitingStart?: boolean
-  /** The turn its wake prompt started; when that turn ends, 👀 and typing come off. */
-  turnId?: string
+/** The running main-loop turn and who started it (8.4). */
+export type TurnRecord = {
+  turnId: string
+  origin: TurnOrigin
+  /** The wake this turn was started by, kept after a downgrade so turn.complete still acks it. */
+  wakeId?: string
 }
+
+/** A wake waiting for the submitter: the router's prompt, sent unchanged (8.1), and the refs it answers. */
+export type QueuedWake = { wakeId: string; prompt: string; refs: string[] }
+
+/** A wake whose prompt was appended as context (7.3); acked completed when a turn after it ends. */
+export type AppendedWake = { wakeId: string; duringTurn: string | null }
+
+/** The session id and secret a /clear or /resume left behind, for re-registering (8.4). */
+export type PreviousSession = { sessionId: string; secret: string }
 
 declare module 'claude-code' {
   interface PluginState {
-    'tsukumo-discord': {
-      watch: Watch | null
-      mentions: Mention[]
-      allowed: Sender[]
-      blocked: Sender[]
-      mode: WakeMode
-      /** Channel id → name, learned from list_channels and the watcher, for the inline rows. */
-      channelNames: Record<string, string>
-      /** tool_use_ids of Discord rows the person expanded. */
-      expandedRows: string[]
-      /** The watched channel's recent messages, oldest first. */
-      feed: FeedMessage[]
-      /** The pane's "who wakes this chat" settings are unfolded. */
-      settingsOpen: boolean
-      /** Bumped after each send so the pane's message box starts empty. */
-      composerRev: number
+    tsukumo: {
+      link: Link
+      status: RouterStatus | null
+      isAssistant: boolean
+      drafts: DraftView[]
+      inbox: InboxRow[]
+      queue: QueuedWake[]
+      expanded: string[]
+      editing: { draftId: string; text: string } | null
+      turn: TurnRecord | null
+      appendedWake: AppendedWake | null
+      personPrompts: PersonPrompt[]
+      dropPending: boolean
+      previous: PreviousSession | null
     }
   }
 }

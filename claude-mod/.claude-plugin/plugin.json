@@ -1,7 +1,7 @@
 {
-  "name": "tsukumo-discord",
-  "version": "0.9.0",
-  "description": "Tsukumo on Discord from Claude Code: watch channels live, have @mentions wake the right session, read and post anywhere the bot can see.",
+  "name": "tsukumo",
+  "version": "2.0.0-dev",
+  "description": "Tsukumo in Claude Code: your Slack assistant session, its drafts and inbox, and the tools any session uses to read Slack and answer as you through the speak-for-me gate.",
   "author": {
     "name": "Stephen Horton"
   },
@@ -10,7 +10,7 @@
     "tsukumoDir": {
       "type": "string",
       "title": "Tsukumo checkout",
-      "description": "Folder holding Tsukumo's package.json and .env (~ is allowed).",
+      "description": "Folder holding Tsukumo's package.json (~ is allowed).",
       "default": "~/projects/tsukumo"
     },
     "bunPath": {
@@ -19,15 +19,17 @@
       "description": "Path to bun. Empty means ~/.bun/bin/bun.",
       "default": ""
     },
-    "transport": {
+    "assistantDir": {
       "type": "string",
-      "title": "Discord connection",
-      "description": "router: every chat shares one Discord connection through the Tsukumo router (started on demand). direct: this chat runs its own watcher.",
-      "options": [
-        "router",
-        "direct"
-      ],
-      "default": "router"
+      "title": "Assistant folder",
+      "description": "A session started in this folder attaches as your chat assistant (~ is allowed).",
+      "default": "~/.tsukumo/assistant"
+    },
+    "sdkPostsAsPerson": {
+      "type": "boolean",
+      "title": "Headless prompts count as you",
+      "description": "When on, a turn started by claude -p or the SDK may post as you like a typed one. Off: its posts become drafts.",
+      "default": false
     }
   }
 }

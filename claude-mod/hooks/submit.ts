@@ -1,0 +1,43 @@
+// The assistant's submit queue (design v2, 7.3). The router keeps at most one
+// wake outstanding and forms the batches (up to 5 items each); the mod submits
+// each wake's prompt unchanged, one at a time, and never cuts a running turn.
+
+import type { InboxRow, QueuedWake, RouterToAssistant } from '../types'
+
+type WakeEvent = Extract<RouterToAssistant, { type: 'wake' }>
+
+/** What a wake event adds to the queue. */
+export function queuedFrom(ev: WakeEvent): QueuedWake {
+  return { wakeId: ev.wakeId, prompt: ev.prompt, refs: ev.items.map(i => i.msg.ref) }
+}
+
+/** The pane's rows for a wake's items. */
+export function rowsFrom(ev: WakeEvent): InboxRow[] {
+  return ev.items.map(i => ({
+    ref: i.msg.ref,
+    wakeId: ev.wakeId,
+    from: i.msg.authorName,
+    conversation: ev.conversation.name,
+    tier: i.tier,
+    reason: i.reason,
+    text: i.msg.text,
+    at: i.msg.at,
+    state: 'delivered' as const,
+  }))
+}
+
+/**
+ * The queue with withdrawn refs taken out of every wake not yet submitted. A
+ * wake left with none of its messages is dropped; a wake with some left is
+ * still submitted (its prompt is the router's, and the gate refuses answers to
+ * the withdrawn ones).
+ */
+export function withdrawFrom(queue: readonly QueuedWake[], refs: readonly string[]): QueuedWake[] {
+  const gone = new Set(refs)
+  return queue.map(wake => ({ ...wake, refs: wake.refs.filter(r => !gone.has(r)) })).filter(wake => wake.refs.length > 0)
+}
+
+/** The toast after a refused submit fell back to appending the prompt (7.3). */
+export function appendedToast(count: number): string {
+  return `Tsukumo: ${count} ${count === 1 ? 'message' : 'messages'} waiting; say 'go' to handle them`
+}
