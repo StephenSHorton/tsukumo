@@ -1,0 +1,108 @@
+// History reads for catch-up, context and post lookup (6.2 Catch-up, 7.4, 7.5).
+// Raw Slack messages here; the adapter normalizes them.
+
+import type { RawChannel } from './directory.ts'
+import type { RawMessage } from './normalize.ts'
+import type { SlackWeb } from './web.ts'
+
+const PAGE = 200
+export const POST_METADATA_TYPE = 'tsukumo_post'
+
+interface Page { messages?: RawMessage[]; channels?: RawChannel[]; response_metadata?: { next_cursor?: string } }
+
+/** Every page of a cursor-paged read, until `enough` says stop or Slack has no more. */
+async function readPages(
+  web: SlackWeb, token: string, method: string, params: Record<string, unknown>,
+  enough: (count: number) => boolean, pick: (p: Page) => unknown[],
+): Promise<unknown[]> {
+  const out: unknown[] = []
+  let cursor: string | undefined
+  do {
+    const page = (await web.retrying(method, token, { ...params, cursor })) as Page
+    out.push(...pick(page))
+    cursor = page.response_metadata?.next_cursor || undefined
+  } while (cursor && !enough(out.length))
+  return out
+}
+
+const byTs = (a: RawMessage, b: RawMessage) => ((a.ts ?? '') < (b.ts ?? '') ? -1 : (a.ts ?? '') > (b.ts ?? '') ? 1 : 0)
+
+/**
+ * Top-level messages (and thread broadcasts) of a conversation, oldest first.
+ * With `oldest` (exclusive): the first `limit` after it, so a caller can page
+ * forward from the last one. Without: the newest `limit`.
+ */
+export async function historyRaw(web: SlackWeb, token: string, channel: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
+  const params = { channel, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
+  // Slack pages newest first, so reading forward from `oldest` needs every page.
+  const enough = (n: number) => opts.oldest === undefined && n >= opts.limit
+  const all = (await readPages(web, token, 'conversations.history', params, enough, (p) => p.messages ?? [])) as RawMessage[]
+  all.sort(byTs)
+  return opts.oldest === undefined ? all.slice(-opts.limit) : all.slice(0, opts.limit)
+}
+
+/** The root and its replies, oldest first; with `oldest`, only messages after it. */
+export async function repliesRaw(web: SlackWeb, token: string, channel: string, rootTs: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
+  const params = { channel, ts: rootTs, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
+  const all = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, (p) => p.messages ?? [])) as RawMessage[]
+  const after = opts.oldest
+  const kept = after === undefined ? all : all.filter((m) => (m.ts ?? '') > after)
+  return kept.sort(byTs).slice(0, opts.limit)
+}
+
+/**
+ * Catch-up for one conversation (7.5 steps 3-4): everything after `oldest`,
+ * plus the replies after `oldest` under any returned root whose `latest_reply`
+ * is newer, merged oldest first so a stored message never moves the watermark
+ * past one not yet stored.
+ */
+export async function catchUpRaw(web: SlackWeb, token: string, channel: string, oldest: string, limit: number): Promise<RawMessage[]> {
+  const top = await historyRaw(web, token, channel, { oldest, limit })
+  const out = [...top]
+  for (const root of top) {
+    if (!root.ts || root.thread_ts !== root.ts || !root.latest_reply || root.latest_reply <= oldest) continue
+    const replies = await repliesRaw(web, token, channel, root.ts, { oldest, limit })
+    out.push(...replies.filter((m) => m.ts !== root.ts))
+  }
+  return out.sort(byTs)
+}
+
+/** Every conversation the person is in (6.2 Catch-up list). */
+export async function conversationsRaw(web: SlackWeb, token: string): Promise<RawChannel[]> {
+  const params = { types: 'im,mpim,public_channel,private_channel', exclude_archived: true, limit: PAGE }
+  return (await readPages(web, token, 'users.conversations', params, () => false, (p) => p.channels ?? [])) as RawChannel[]
+}
+
+function postIdOf(m: RawMessage): string | null {
+  if (m.metadata?.event_type !== POST_METADATA_TYPE) return null
+  const id = m.metadata.event_payload?.id
+  return typeof id === 'string' ? id : null
+}
+
+export interface OwnPostQuery {
+  channel: string
+  /** Root ts when the post went into a thread. */
+  threadTs?: string
+  postId: string
+  /** Slack ts of the post's start (exclusive). */
+  oldest: string
+  selfUserId: string
+  /** True for a ts already in agent_posts. */
+  isRecorded(ts: string): boolean
+}
+
+/**
+ * The ts of our post after an unclear failure (7.4): the message by self
+ * carrying our metadata id. When none of self's messages there carry Tsukumo
+ * metadata (a user token that drops it), the first self message not already
+ * recorded. Null when not found.
+ */
+export async function findOwnPostTs(web: SlackWeb, token: string, q: OwnPostQuery): Promise<string | null> {
+  const msgs = q.threadTs
+    ? await repliesRaw(web, token, q.channel, q.threadTs, { oldest: q.oldest, limit: PAGE })
+    : await historyRaw(web, token, q.channel, { oldest: q.oldest, limit: PAGE })
+  const mine = msgs.filter((m) => m.user === q.selfUserId && m.ts)
+  const tagged = mine.filter((m) => postIdOf(m) !== null)
+  if (tagged.length > 0) return tagged.find((m) => postIdOf(m) === q.postId)?.ts ?? null
+  return mine.find((m) => !q.isRecorded(m.ts as string))?.ts ?? null
+}

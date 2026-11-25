@@ -1,0 +1,1 @@
+{"envelope_id":"env-react-0001","type":"events_api","payload":{"team_id":"T0123ABCD","type":"event_callback","event_id":"Ev0REACT001","event_time":1700000600,"event":{"type":"reaction_added","user":"U0789XYZ","reaction":"white_check_mark","item":{"type":"message","channel":"D0999SELF","ts":"1700000550.000700"},"item_user":"U0789XYZ","event_ts":"1700000600.000800"}}}
