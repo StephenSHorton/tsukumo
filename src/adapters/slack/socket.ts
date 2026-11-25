@@ -13,6 +13,9 @@ export interface SocketLike {
   onerror: ((ev: unknown) => void) | null
   send(data: string): void
   close(code?: number): void
+  /** A WebSocket ping frame; Slack's pong comes back as a `pong` event (Bun's client has both). */
+  ping(): void
+  addEventListener(type: 'pong', listener: () => void): void
 }
 
 export type SocketFactory = (url: string) => SocketLike
@@ -54,6 +57,11 @@ const BACKOFF_MAX_MS = 60_000
 /** Socket Mode retries an unacked envelope for a few minutes; an hour covers it with room. */
 const SEEN_TTL_MS = 60 * 60 * 1000
 const SEEN_PRUNE_AT = 5000
+/** A socket that sends no hello this long after opening is given up on. */
+export const HELLO_TIMEOUT_MS = 30_000
+/** Liveness: we ping this often, and a socket silent (no frame, no pong) this long is lost. */
+export const PING_EVERY_MS = 30_000
+export const SILENT_MS = 75_000
 
 export const SECOND_MACHINE_WARNING = 'another machine is listening with this Slack app; events are being split between them (one app per listening machine)'
 
@@ -82,6 +90,10 @@ interface Conn {
   /** Slack asked us to move off this socket; a replacement is coming up. */
   retiring: boolean
   closed: boolean
+  /** Last frame or pong (clock ms). A half-open socket after sleep never closes; this is how it is found. */
+  lastHeard: number
+  /** The hello timeout, then the ping tick. */
+  timer: unknown
 }
 
 export class SocketModeClient {
@@ -113,7 +125,10 @@ export class SocketModeClient {
     this.stopped = true
     if (this.retry !== null) this.o.scheduler.clearTimeout(this.retry)
     this.retry = null
-    for (const c of this.conns) c.ws.close(1000)
+    for (const c of this.conns) {
+      this.clearTimer(c)
+      c.ws.close(1000)
+    }
     this.conns.clear()
   }
 
@@ -131,8 +146,10 @@ export class SocketModeClient {
     }
     this.connecting = false
     if (this.stopped) return
-    const conn: Conn = { id: ++this.seq, ws: this.o.connect(url), hello: false, retiring: false, closed: false }
+    const conn: Conn = { id: ++this.seq, ws: this.o.connect(url), hello: false, retiring: false, closed: false, lastHeard: this.o.clock.now(), timer: null }
     this.conns.add(conn)
+    conn.timer = this.o.scheduler.setTimeout(() => this.lost(conn, `no hello within ${HELLO_TIMEOUT_MS} ms`), HELLO_TIMEOUT_MS)
+    conn.ws.addEventListener('pong', () => (conn.lastHeard = this.o.clock.now()))
     conn.ws.onmessage = (ev) => this.onFrame(conn, ev.data)
     conn.ws.onclose = (ev) => this.onClose(conn, ev.code)
     conn.ws.onerror = () => this.o.log('warn', `slack socket #${conn.id} error`)
@@ -170,7 +187,47 @@ export class SocketModeClient {
     }, delay)
   }
 
+  private clearTimer(conn: Conn): void {
+    if (conn.timer !== null) this.o.scheduler.clearTimeout(conn.timer)
+    conn.timer = null
+  }
+
+  /** Pings an open socket; one silent past SILENT_MS is lost. */
+  private tick(conn: Conn): void {
+    conn.timer = null
+    if (conn.closed) return
+    if (this.o.clock.now() - conn.lastHeard >= SILENT_MS) {
+      this.lost(conn, `silent for ${SILENT_MS} ms`)
+      return
+    }
+    try {
+      conn.ws.ping()
+    } catch (err) {
+      this.lost(conn, `ping failed: ${String(err)}`)
+      return
+    }
+    conn.timer = this.o.scheduler.setTimeout(() => this.tick(conn), PING_EVERY_MS)
+  }
+
+  /**
+   * Gives up on a socket that will not close by itself (half-open, or never
+   * said hello): the normal close path runs now (down, gap, reconnect), and
+   * the socket's own late close event is then ignored.
+   */
+  private lost(conn: Conn, why: string): void {
+    conn.timer = null
+    if (conn.closed) return
+    this.o.log('warn', `slack socket #${conn.id} lost: ${why}`)
+    this.onClose(conn, 4000)
+    try {
+      conn.ws.close(4000)
+    } catch {
+      // a half-open socket may refuse even this; it is already forgotten
+    }
+  }
+
   private onFrame(conn: Conn, data: unknown): void {
+    conn.lastHeard = this.o.clock.now()
     let env: Record<string, unknown>
     try {
       env = JSON.parse(String(data)) as Record<string, unknown>
@@ -197,6 +254,8 @@ export class SocketModeClient {
 
   private onHello(conn: Conn, env: Record<string, unknown>): void {
     conn.hello = true
+    this.clearTimer(conn)
+    conn.timer = this.o.scheduler.setTimeout(() => this.tick(conn), PING_EVERY_MS)
     this.backoffMs = BACKOFF_START_MS
     const num = typeof env.num_connections === 'number' ? env.num_connections : undefined
     // During our own handover both sockets count; only connections beyond ours are another machine (U7).
@@ -244,6 +303,7 @@ export class SocketModeClient {
   private closeConn(conn: Conn): void {
     if (conn.closed) return
     conn.closed = true
+    this.clearTimer(conn)
     this.conns.delete(conn)
     conn.ws.close(1000)
   }
@@ -251,6 +311,7 @@ export class SocketModeClient {
   private onClose(conn: Conn, code: number): void {
     const wasOpen = !conn.closed
     conn.closed = true
+    this.clearTimer(conn)
     this.conns.delete(conn)
     this.o.log('info', `slack socket #${conn.id} closed code=${code}`)
     if (this.stopped || !wasOpen) return

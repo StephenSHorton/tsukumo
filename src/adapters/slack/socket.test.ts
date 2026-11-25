@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { AuthRevoked } from '../adapter.ts'
 import { FakeClock, FakeScheduler, SocketFarm, fixture, settle } from '../../../tests/fixtures/slack/fakes.ts'
-import { SECOND_MACHINE_WARNING, SocketModeClient } from './socket.ts'
+import { HELLO_TIMEOUT_MS, PING_EVERY_MS, SECOND_MACHINE_WARNING, SocketModeClient } from './socket.ts'
 import type { ConnectionUpdate } from './socket.ts'
 
 function setup(opts: { openUrl?: () => Promise<string> } = {}) {
@@ -175,5 +175,51 @@ describe('start', () => {
     await settle()
     t.farm.last().drop()
     expect(await up.catch((e) => String(e))).toContain('before hello')
+  })
+})
+
+describe('liveness (6.2 reconnect, half-open sockets)', () => {
+  test('start() rejects when the first socket opens but never says hello; the socket is closed', async () => {
+    const t = setup()
+    const up = t.client.start().catch((e) => String(e))
+    await settle()
+    expect(t.scheduler.runNext()).toBe(HELLO_TIMEOUT_MS)
+    expect(await up).toContain('before hello')
+    expect(t.farm.last().closed).toBe(true)
+    expect(t.scheduler.pending()).toHaveLength(0)
+  })
+
+  test('a socket that answers pings stays up', async () => {
+    const { farm, clock, scheduler, updates } = await started()
+    for (let i = 0; i < 5; i++) {
+      clock.t += PING_EVERY_MS
+      expect(scheduler.runNext()).toBe(PING_EVERY_MS)
+      farm.last().pong()
+    }
+    expect(farm.last().pings).toBe(5)
+    expect(farm.sockets).toHaveLength(1)
+    expect(updates.at(-1)?.state).toBe('up')
+  })
+
+  test('a half-open socket (no pong, never closes) is dropped: down, reconnect, gap on the next hello', async () => {
+    const { farm, clock, scheduler, updates, gaps } = await started()
+    const halfOpen = farm.last()
+    // Its close never reaches us, as after sleep.
+    halfOpen.close = () => {}
+    const silentFrom = clock.now()
+    let delay = 0
+    for (let i = 0; i < 10 && updates.at(-1)?.state !== 'down'; i++) {
+      clock.t += PING_EVERY_MS
+      delay = scheduler.runNext()
+    }
+    expect(delay).toBe(PING_EVERY_MS)
+    expect(clock.now() - silentFrom).toBe(3 * PING_EVERY_MS)
+    const downAt = clock.now()
+    expect(scheduler.runNext()).toBe(1000)
+    await settle()
+    expect(farm.sockets).toHaveLength(2)
+    farm.last().deliver(hello(1))
+    expect(gaps).toEqual([downAt])
+    expect(updates.at(-1)?.state).toBe('up')
   })
 })

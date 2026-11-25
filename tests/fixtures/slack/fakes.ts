@@ -33,9 +33,11 @@ export class FakeClock implements Clock {
 }
 
 export class FakeScheduler implements Scheduler {
-  readonly timers: { fn: () => void; ms: number; cleared: boolean }[] = []
+  readonly timers: { fn: () => void; ms: number; dueAt: number; cleared: boolean }[] = []
+  /** Scheduler time: advanced to each timer's due time as it runs. */
+  private elapsed = 0
   setTimeout(fn: () => void, ms: number): unknown {
-    const t = { fn, ms, cleared: false }
+    const t = { fn, ms, dueAt: this.elapsed + ms, cleared: false }
     this.timers.push(t)
     return t
   }
@@ -45,11 +47,12 @@ export class FakeScheduler implements Scheduler {
   pending() {
     return this.timers.filter((t) => !t.cleared)
   }
-  /** Runs and removes the oldest pending timer. */
+  /** Runs and removes the pending timer due first; returns its delay. */
   runNext(): number {
-    const t = this.pending()[0]
+    const t = this.pending().reduce<(typeof this.timers)[number] | undefined>((a, b) => (a === undefined || b.dueAt < a.dueAt ? b : a), undefined)
     if (!t) throw new Error('no pending timer')
     t.cleared = true
+    this.elapsed = t.dueAt
     t.fn()
     return t.ms
   }
@@ -62,6 +65,8 @@ export class FakeSocket implements SocketLike {
   onerror: ((ev: unknown) => void) | null = null
   readonly sent: Record<string, unknown>[] = []
   closed = false
+  pings = 0
+  private readonly pongs: Array<() => void> = []
   constructor(readonly url: string, private readonly trace: string[]) {}
   send(data: string): void {
     const frame = JSON.parse(data) as Record<string, unknown>
@@ -72,6 +77,16 @@ export class FakeSocket implements SocketLike {
     if (this.closed) return
     this.closed = true
     this.onclose?.({ code })
+  }
+  ping(): void {
+    this.pings++
+  }
+  addEventListener(_type: 'pong', listener: () => void): void {
+    this.pongs.push(listener)
+  }
+  /** Slack answers a ping. */
+  pong(): void {
+    for (const l of this.pongs) l()
   }
   /** Slack sends a frame. */
   deliver(frame: Record<string, unknown>): void {
