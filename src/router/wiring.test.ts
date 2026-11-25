@@ -1,0 +1,202 @@
+// The real wiring (WP5 last step): runRouter + createRouterDeps on a temp
+// $TSUKUMO_HOME, the real Repo and Engine, the fake adapter in place of Slack.
+// Made-up ids only.
+
+import { afterEach, describe, expect, test } from 'bun:test'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Adapter } from '../adapters/adapter.ts'
+import { FakeAdapter } from '../adapters/fake.ts'
+import type { Account, ChatMessage, Conversation } from '../core/types.ts'
+import { request } from '../ipc/client.ts'
+import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
+import { envTokenStore } from '../secrets.ts'
+import { openRepo } from '../store/repo.ts'
+import { runRouter, type RunningRouter } from './main.ts'
+import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
+import { createRouterDeps, loadSlackAdapters } from './wiring.ts'
+
+const WS = 'slack:T0123ABCD'
+const DM = `${WS}/D0456EFGH`
+const SELF_DM = `${WS}/D0111AAAA`
+const SID = 'sess-0001'
+const account: Account = { platform: 'slack', workspace: WS, workspaceName: 'Example Co', selfUserId: 'U0111SELF', selfDm: SELF_DM }
+
+let t: TempHome
+const running: RunningRouter[] = []
+afterEach(async () => {
+  for (const r of running.splice(0)) await r.stop()
+  t?.cleanup()
+})
+
+function fakeSlack(): FakeAdapter {
+  const a = new FakeAdapter(account)
+  const conv = (ref: string, kind: Conversation['kind'], name: string): Conversation =>
+    ({ ref, platform: 'slack', workspace: WS, kind, name })
+  a.seedConversation(conv(DM, 'dm', 'DM with Alice'))
+  a.seedConversation(conv(SELF_DM, 'self_dm', 'self'))
+  return a
+}
+
+/** A DM from Alice dated now, so no lookback rule can treat it as old. */
+function dmFromAlice(): ChatMessage {
+  const at = Date.now()
+  return {
+    ref: `${DM}/${Math.floor(at / 1000)}.000100`, platform: 'slack', workspace: WS, conversation: DM,
+    conversationKind: 'dm', isThreadRoot: false, authorId: 'U0789XYZ', authorName: 'Alice', fromSelf: false,
+    isBot: false, text: 'can you look at the build?', mentions: [], files: [], at,
+  }
+}
+
+async function start(adapters: () => Promise<Adapter[]>): Promise<RunningRouter> {
+  const { log } = memoryLog()
+  const r = await runRouter({
+    home: t.home, log,
+    deps: () => createRouterDeps({ home: t.home, version: '2.0.0-test', log, loadAdapters: adapters }),
+  })
+  if (!r) throw new Error('router did not start')
+  running.push(r)
+  return r
+}
+
+async function op(body: unknown): Promise<OpResult & { data?: any }> {
+  return (await request(t.paths.sock, 'POST', '/op', body)).json() as Promise<OpResult & { data?: any }>
+}
+
+/** Opens the attach stream and collects its ndjson events. */
+async function attach(): Promise<RouterToAssistant[]> {
+  const res = await request(t.paths.sock, 'POST', '/attach',
+    { sessionId: SID, role: 'assistant', cwd: '/home/x', pid: 1, modVersion: 't' })
+  expect(res.status).toBe(200)
+  const events: RouterToAssistant[] = []
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  void (async () => {
+    for (;;) {
+      const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }))
+      if (done) return
+      buf += decoder.decode(value, { stream: true })
+      let nl: number
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        events.push(JSON.parse(buf.slice(0, nl)) as RouterToAssistant)
+        buf = buf.slice(nl + 1)
+      }
+    }
+  })()
+  return events
+}
+
+describe('router wiring (WP5 last step)', () => {
+  test('a DM through the adapter reaches the attached assistant as a wake line', async () => {
+    t = tempHome()
+    const slack = fakeSlack()
+    await start(async () => [slack])
+
+    const events = await attach()
+    await waitFor(() => events.length > 0)
+    expect(events[0]).toMatchObject({ type: 'hello', accounts: [{ workspace: WS }] })
+
+    const msg = dmFromAlice()
+    slack.emit({ type: 'message', eventId: `slack:${msg.ref}`, msg, via: 'live' })
+    await waitFor(() => events.some((e) => e.type === 'wake'), 3_000)
+    const wake = events.find((e) => e.type === 'wake') as Extract<RouterToAssistant, { type: 'wake' }>
+    expect(wake.conversation.ref).toBe(DM)
+    expect(wake.tier).toBe('draft')
+    expect(wake.items.map((i) => [i.msg.ref, i.reason])).toEqual([[msg.ref, 'dm']])
+    expect(wake.prompt).toContain(wake.wakeId)
+
+    // The router's status now comes from the real engine and store.
+    const status = await op({ op: 'status', sessionId: SID })
+    expect(status.data.accounts.map((a: Account) => a.workspace)).toEqual([WS])
+    expect(status.data.assistant?.sessionId).toBe(SID)
+  })
+
+  test('person-op secrets live in the store: they survive a restart; a wrong one is refused (9.3)', async () => {
+    t = tempHome()
+    const first = await start(async () => [])
+    const reg = await op({ op: 'register_session', sessionId: SID, cwd: '/home/x' })
+    expect(reg.ok).toBe(true)
+    const secret = reg.data.secret as string
+    await first.stop()
+
+    await start(async () => [])
+    expect(await op({ op: 'set_paused', sessionId: SID, paused: true, person: { secret, via: 'command' } }))
+      .toEqual({ ok: true, data: { paused: true } })
+    expect(await op({ op: 'set_paused', sessionId: SID, paused: false, person: { secret: 'not-it', via: 'command' } }))
+      .toMatchObject({ ok: false, error: 'person_only' })
+  })
+
+  test('the socket answers with our pid while adapters load, so a second starter backs off (4.3)', async () => {
+    t = tempHome()
+    let release!: (a: Adapter[]) => void
+    const loading = new Promise<Adapter[]>((r) => (release = r))
+    let loads = 0
+    const first = start(() => (loads++, loading))
+    await waitFor(() => loads === 1)
+    const res = await request(t.paths.sock, 'GET', '/status', undefined)
+    expect(res.status).toBe(503)
+    expect(((await res.json()) as { pid: number }).pid).toBe(process.pid)
+    const { log } = memoryLog()
+    expect(await runRouter({
+      home: t.home, log, deps: () => createRouterDeps({ home: t.home, version: '2.0.0-test', log, loadAdapters: async () => [] }),
+    })).toBeNull()
+    release([])
+    await first
+    expect((await request(t.paths.sock, 'GET', '/status', undefined)).status).toBe(200)
+  })
+
+  test('stopped while adapters load: the engine never starts on the closed store', async () => {
+    t = tempHome()
+    let release!: (a: Adapter[]) => void
+    const loading = new Promise<Adapter[]>((r) => (release = r))
+    const slack = fakeSlack()
+    let loads = 0
+    const first = start(() => (loads++, loading))
+    await waitFor(() => loads === 1)
+    await request(t.paths.sock, 'POST', '/stop', undefined)
+    await Bun.sleep(20)
+    release([slack])
+    await first
+    expect(slack.started).toBe(false)
+  })
+
+  test('idleMinutes is the stored setting; status is refused until the engine has started', async () => {
+    t = tempHome()
+    const deps = createRouterDeps({ home: t.home, version: '2.0.0-test', log: memoryLog().log, loadAdapters: async () => [] })
+    try {
+      expect(deps.idleMinutes()).toBe(30)
+      const other = openRepo(join(t.home, 'state.db'))
+      other.settings.set('idleMinutes', 5, Date.now())
+      other.close()
+      expect(deps.idleMinutes()).toBe(5)
+      expect(await deps.engine.op({ op: 'status', sessionId: SID })).toMatchObject({ ok: false, error: 'starting' })
+    } finally {
+      deps.close?.()
+    }
+  })
+})
+
+describe('loadSlackAdapters (9.1)', () => {
+  test('one adapter per workspace with both tokens; a workspace missing one is logged by team id and skipped', async () => {
+    t = tempHome()
+    const env = join(t.home, '.env')
+    writeFileSync(env, [
+      'SLACK_APP_TOKEN_T0123ABCD=xapp-made-up-1',
+      'SLACK_USER_TOKEN_T0123ABCD=xoxp-made-up-1',
+      'SLACK_USER_TOKEN_T0456EFGH=xoxp-made-up-2',
+    ].join('\n') + '\n', { mode: 0o600 })
+    const { log, lines } = memoryLog()
+    const adapters = await loadSlackAdapters(envTokenStore(t.home), log)
+    expect(adapters.map((a) => a.platform)).toEqual(['slack'])
+    expect(lines.some((l) => l.includes('missing a token') && l.includes('T0456EFGH'))).toBe(true)
+    expect(lines.join('')).not.toContain('made-up')
+  })
+
+  test('no workspace configured: no adapters and a warning', async () => {
+    t = tempHome()
+    const { log, lines } = memoryLog()
+    expect(await loadSlackAdapters(envTokenStore(t.home), log)).toEqual([])
+    expect(lines.some((l) => l.includes('no Slack workspace configured'))).toBe(true)
+  })
+})

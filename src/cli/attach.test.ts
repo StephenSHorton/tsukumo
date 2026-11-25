@@ -3,8 +3,7 @@ import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
 import { ATTACH_EXIT, type RouterToAssistant } from '../ipc/protocol.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
-import { memorySessionSecrets } from '../router/person-op.ts'
-import { fakeEngine, memoryLog, tempHome, waitFor, type FakeEngine, type TempHome } from '../router/testkit.ts'
+import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type FakeEngine, type TempHome } from '../router/testkit.ts'
 import { runAttach, type AttachOptions } from './attach.ts'
 
 const SID = 'sess-0001'
@@ -128,7 +127,7 @@ describe('attach.ts process', () => {
   test('starts the router on demand and prints only ndjson event lines', async () => {
     t = tempHome()
     const p = Bun.spawn([process.execPath, ATTACH, '--session', SID, '--cwd', '/home/x'], {
-      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home },
+      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' }, // never the real Keychain
     })
     running.push({ stop: () => p.kill() })
     const reader = (p.stdout as ReadableStream<Uint8Array>).getReader()

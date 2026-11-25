@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
 import { EnvFileModeError } from '../secrets.ts'
 import { runRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
-import { memorySessionSecrets } from './person-op.ts'
-import { fakeEngine, memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
+import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
 
 let t: TempHome
 const running: RunningRouter[] = []

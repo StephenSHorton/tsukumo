@@ -6,9 +6,30 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DetachReason, Engine } from '../core/engine-api.ts'
 import { MAX_SOCKET_PATH_BYTES, routerPaths, type RouterPaths } from '../ipc/client.ts'
-import type { OpRequest, RouterToAssistant } from '../ipc/protocol.ts'
+import type { InboxState, OpRequest, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
 import { createLogger, type Logger } from './log.ts'
-import { emptyStatus } from './wiring.ts'
+import type { SessionSecrets } from './person-op.ts'
+
+const INBOX_STATES: InboxState[] = [
+  'queued', 'delivered', 'appended', 'started', 'answered', 'drafted',
+  'notified', 'skipped', 'deferred', 'unanswered', 'withdrawn', 'ignored',
+]
+
+export function emptyStatus(version: string, startedAt: number): RouterStatus {
+  return {
+    version, pid: process.pid, startedAt, accounts: [], assistant: null, paused: false,
+    inbox: Object.fromEntries(INBOX_STATES.map((s) => [s, 0])) as Record<InboxState, number>,
+    overdue: 0, beyondLookback: 0, pendingDrafts: 0, staleDrafts: 0, warnings: [],
+  }
+}
+
+export function memorySessionSecrets(): SessionSecrets {
+  const hashes = new Map<string, string>()
+  return {
+    get: (sessionId) => hashes.get(sessionId) ?? null,
+    set: (sessionId, hash) => void hashes.set(sessionId, hash),
+  }
+}
 
 export interface FakeEngine extends Engine {
   ops: OpRequest[]

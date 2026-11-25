@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
 import { parseHolder } from '../router/singleton.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
-import { memorySessionSecrets } from '../router/person-op.ts'
-import { fakeEngine, memoryLog, tempHome, type TempHome } from '../router/testkit.ts'
+import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, type TempHome } from '../router/testkit.ts'
 import { runCall } from './call.ts'
 
 const CALL = join(import.meta.dir, 'call.ts')
@@ -81,7 +80,7 @@ describe('call.ts process (4.4 CLI contract)', () => {
   function spawnCall(input: string) {
     return Bun.spawn([process.execPath, CALL], {
       stdin: new Blob([input]), stdout: 'pipe', stderr: 'pipe',
-      env: { ...process.env, TSUKUMO_HOME: t.home },
+      env: { ...process.env, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' }, // never the real Keychain
     })
   }
 

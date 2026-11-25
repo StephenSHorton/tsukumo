@@ -13,14 +13,6 @@ export interface SessionSecrets {
   set(sessionId: string, hash: string): void
 }
 
-export function memorySessionSecrets(): SessionSecrets {
-  const hashes = new Map<string, string>()
-  return {
-    get: (sessionId) => hashes.get(sessionId) ?? null,
-    set: (sessionId, hash) => void hashes.set(sessionId, hash),
-  }
-}
-
 export function newSecret(): string {
   return randomBytes(32).toString('base64url')
 }
