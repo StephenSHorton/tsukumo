@@ -47,6 +47,8 @@ const rows: Array<[string, Over, GateDecision]> = [
   ['2 allowDuplicate only counts for the person: wake', { hasAgentReply: true, req: { allowDuplicate: true } }, refused('duplicate')],
   ['2 allowDuplicate by the person posts', { hasAgentReply: true, origin: { kind: 'person' }, req: { allowDuplicate: true } }, posted],
   ['2 duplicate by the person without allowDuplicate', { hasAgentReply: true, origin: { kind: 'person' } }, refused('duplicate')],
+  ['2 duplicate wins over needs_approval', { hasAgentReply: true, req: { needsApproval: true } }, refused('duplicate')],
+  ['3 person replied wins over needs_approval', { personRepliedAfter: true, req: { needsApproval: true } }, refused('person_replied')],
   ['3 person replied first (wake)', { personRepliedAfter: true }, refused('person_replied')],
   ['3 person replied first (other)', { personRepliedAfter: true, origin: { kind: 'other' } }, refused('person_replied')],
   ['3 person replied, origin person: allowed', { personRepliedAfter: true, origin: { kind: 'person' } }, posted],

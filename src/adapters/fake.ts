@@ -43,13 +43,12 @@ export class FakeAdapter implements Adapter {
   private readonly scripts: PostScript[] = []
   private readonly held: HeldPost[] = []
   private readonly heldWaiters: Array<(h: HeldPost) => void> = []
-  private nextTs: number
+  private seq = 0
 
-  constructor(account: Account, opts: { maxPostChars?: number; firstTs?: number } = {}) {
+  constructor(account: Account, opts: { maxPostChars?: number } = {}) {
     this.platform = account.platform
     this.account = account
     this.maxPostChars = opts.maxPostChars ?? 3_500
-    this.nextTs = opts.firstTs ?? 1_700_000_000
   }
 
   // --- test controls ---
@@ -98,7 +97,7 @@ export class FakeAdapter implements Adapter {
     const script = this.scripts.shift()
     if (script?.kind === 'fail_before') throw script.error
     if (parseRef(req.conversation, 'conversation') === null) throw new Invalid('invalid conversation ref')
-    const ref = `${req.conversation}/${this.mintTs()}`
+    const ref = `${req.conversation}/${this.mintId()}`
     this.posts.push({ req, ref, at: this.ctx?.now() ?? 0 })
     if (script?.kind === 'fail_after') throw new Unknown('connection lost after send')
     if (script?.kind === 'hold') await this.hold(ref, req)
@@ -151,8 +150,10 @@ export class FakeAdapter implements Adapter {
 
   // --- internals ---
 
-  private mintTs(): string {
-    return `${this.nextTs++}.000100`
+  /** A fresh, valid message id: a Slack ts or a Discord snowflake. */
+  private mintId(): string {
+    this.seq++
+    return this.platform === 'slack' ? `${1_800_000_000 + this.seq}.000100` : String(300_000_000_000_000_000n + BigInt(this.seq))
   }
 
   private hold(ref: string, req: PostRequest): Promise<void> {

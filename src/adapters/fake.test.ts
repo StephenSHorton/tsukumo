@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { FakeAdapter } from './fake.ts'
+import { parseRef } from '../core/refs.ts'
 import { Invalid, RateLimited, Unknown, type AdapterContext } from './adapter.ts'
 import type { Account, ChatMessage, NormalizedEvent } from '../core/types.ts'
 
@@ -57,6 +58,14 @@ describe('FakeAdapter', () => {
     held.release()
     expect((await pending).ref).toBe(held.ref)
     expect(events.at(-1)?.type).toBe('message')
+  })
+
+  test('Discord accounts get snowflake refs', async () => {
+    const dws = 'discord:123456789012345678'
+    const a = new FakeAdapter({ platform: 'discord', workspace: dws, workspaceName: 'Guild', selfUserId: '423456789012345678' })
+    await a.start(harness().ctx)
+    const { ref } = await a.post({ conversation: `${dws}/223456789012345678`, text: 'hi', postId: 'p1' })
+    expect(parseRef(ref, 'message')).not.toBeNull()
   })
 
   test('fail_after records the post then throws Unknown; findOwnPost finds it (R20)', async () => {
