@@ -382,6 +382,79 @@ describe('send_as_me through the gate (15.6)', () => {
     expect((await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })).status).toBe('posted')
   })
 
+  test('G1 rule 3 (a): the person replied in the thread under a top-level DM message → refused', async () => {
+    await setPolicyAuto()
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    await h.live(msg(DM, 2, { ...fromSelf, threadN: 1 }))
+    expect(await send({ replyTo: ref(DM, 1), turnOrigin: origin })).toMatchObject({ status: 'refused', why: 'person_replied' })
+    expect(h.adapter.posts.filter((p) => p.req.conversation === DM)).toHaveLength(0)
+  })
+
+  test('G1 rule 3 (b): an explicit thread does not narrow the scope: a top-level person reply still refuses', async () => {
+    await setPolicyAuto()
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    await h.live(msg(DM, 2, { ...fromSelf }))
+    expect(await send({ replyTo: ref(DM, 1), thread: ref(DM, 1), turnOrigin: origin })).toMatchObject({ status: 'refused', why: 'person_replied' })
+  })
+
+  test('G1 rules 2-3 (c): with no reply_to a wake reply answers the wake\'s message: one post, then duplicate', async () => {
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: DM }, tier: 'auto' })
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    expect((await send({ turnOrigin: origin })).status).toBe('posted')
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
+    expect(await send({ turnOrigin: origin, text: 'again' })).toMatchObject({ status: 'refused', why: 'duplicate' })
+    expect(h.adapter.posts.filter((p) => p.req.conversation === DM)).toHaveLength(1)
+  })
+
+  test('G1 rule 3 (c): with no reply_to, a person reply first refuses the wake reply', async () => {
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: DM }, tier: 'auto' })
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    await h.live(msg(DM, 2, { ...fromSelf }))
+    expect(await send({ turnOrigin: origin })).toMatchObject({ status: 'refused', why: 'person_replied' })
+    expect(h.adapter.posts.filter((p) => p.req.conversation === DM)).toHaveLength(0)
+  })
+
+  test('15.2: with no reply_to the sender rule of the waking message applies (E2 without reply_to)', async () => {
+    await setPolicyAuto()
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    expect(await send({ turnOrigin: origin })).toMatchObject({ status: 'posted', tier: 'auto' })
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
+  })
+
+  test('15.2: a draft with no reply_to is tied to the waking message, which becomes drafted', async () => {
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    const r = await send({ turnOrigin: origin })
+    expect(r.status).toBe('queued_draft')
+    expect(h.repo.drafts.get(r.draftId!)!.replyTo).toBe(ref(DM, 1))
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('drafted')
+  })
+
+  test('G3: a channel wake cannot hop to an unrelated thread with reply_to = thread = an old message', async () => {
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: CHAN }, tier: 'auto' })
+    await h.live(msg(CHAN, 1))
+    await h.live(msg(CHAN, 5, { mentions: [SELF] }))
+    const origin = await h.start_()
+    const hop = await send({ conversation: CHAN, thread: ref(CHAN, 1), replyTo: ref(CHAN, 1), turnOrigin: origin })
+    expect(hop).toMatchObject({ status: 'queued_draft', why: "needs approval: not the wake's conversation or thread" })
+    const bare = await send({ conversation: CHAN, replyTo: ref(CHAN, 1), turnOrigin: origin, text: 'other' })
+    expect(bare.status).toBe('queued_draft')
+    expect(h.adapter.posts.filter((p) => p.req.conversation === CHAN)).toHaveLength(0)
+  })
+
+  test('a channel wake reply with no reply_to goes in the thread under the mention', async () => {
+    await setPolicyAuto()
+    await h.live(msg(CHAN, 1, { mentions: [SELF] }))
+    const origin = await h.start_()
+    expect((await send({ conversation: CHAN, turnOrigin: origin })).status).toBe('posted')
+    expect(h.adapter.posts[0]!.req.thread).toBe(ref(CHAN, 1))
+  })
+
   test('long text is split on paragraphs; only the first part answers reply_to', async () => {
     h.cleanup()
     h = harness({ adapter: new FakeAdapter(account, { maxPostChars: 20 }) })
@@ -568,6 +641,15 @@ describe('drafts and approvals (15.4, 15.5)', () => {
     const r = await h.op({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId, action: 'send' })
     expect(r).toMatchObject({ ok: false, error: 'withdrawn' })
     expect(h.repo.drafts.get(draftId)!.state).toBe('withdrawn')
+    expect(dmPosts()).toHaveLength(0)
+  })
+
+  test('the re-check covers the thread under a top-level DM message (15.7 scope from the source)', async () => {
+    h.repo.messages.upsertWithWatermark({
+      msg: msg(DM, 2, { ...fromSelf, threadN: 1 }), author: 'person', via: 'live', conversation: conv(DM), dedupeKey: 'k2',
+    })
+    const r = await h.op({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId, action: 'send' })
+    expect(r).toMatchObject({ ok: false, error: 'withdrawn' })
     expect(dmPosts()).toHaveLength(0)
   })
 

@@ -124,12 +124,18 @@ export interface GateInput {
   isSelfDm: boolean
   /** An agent_posts row in state posting|posted|unknown exists for replyTo (rule 2). */
   hasAgentReply: boolean
-  /** The person posted in this scope after the source message (15.7, rule 3). */
+  /** The person posted in the source message's 15.7 scope after it (rule 3). */
   personRepliedAfter: boolean
   /** The source message was deleted (rule 3). Not in the 5.2 block; rule 3 and GateDecision need it. */
   sourceDeleted: boolean
-  /** The wake named by a `wake` origin, as stored (7.3); null when unknown or not a wake turn. */
-  wake: { id: string; state: WakeState; sessionId: string; conversation: string; thread?: string; tier: Tier; downgraded: boolean } | null
+  /**
+   * The wake named by a `wake` origin, as stored (7.3); null when unknown or not
+   * a wake turn. `refs` are its items' message refs: rule 8 keeps a post to them.
+   */
+  wake: {
+    id: string; state: WakeState; sessionId: string; conversation: string; thread?: string; tier: Tier; downgraded: boolean
+    refs: readonly string[]
+  } | null
   /** Tier of an `appended` inbox item this post answers (rule 4a). */
   appendedItemTier: Tier | null
   sessionId: string

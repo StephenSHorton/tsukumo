@@ -30,9 +30,13 @@ function refsValid(req: GateInput['req']): boolean {
   return true
 }
 
-/** Rule 8: the post stays in the wake's conversation and thread. */
+/**
+ * Rule 8: the post answers one of the wake's own messages and stays in the
+ * wake's conversation and thread (15.3, U4).
+ */
 function inWakeScope(req: GateInput['req'], wake: NonNullable<GateInput['wake']>): boolean {
   if (req.conversation.ref !== wake.conversation) return false
+  if (req.replyTo === undefined || !wake.refs.includes(req.replyTo)) return false
   if (wake.thread !== undefined) return req.thread === wake.thread
   // A top-level wake may be answered at the top level, or in the thread under
   // the message being answered (the usual reply to a channel mention).

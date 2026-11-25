@@ -8,13 +8,17 @@ const DM: Conversation = { ref: `${WS}/D0456EFGH`, platform: 'slack', workspace:
 const CHAN: Conversation = { ref: `${WS}/C0456EFGH`, platform: 'slack', workspace: WS, kind: 'channel', name: '#general' }
 const OTHER: Conversation = { ref: `${WS}/D0999WXYZ`, platform: 'slack', workspace: WS, kind: 'dm', name: 'DM with Bob' }
 const SRC = `${DM.ref}/1700000100.000100`
+const CHAN_SRC = `${CHAN.ref}/1700000100.000100`
+/** An older top-level message in the channel that the wake is not about. */
+const CHAN_OLD = `${CHAN.ref}/1700000010.000100`
 const WAKE_ID = 'w_K3J9Q2X7ZP4MVB6NA5R8T2W4YC'
 const SESSION = 'sess-assistant'
 
 const wakeOrigin: TurnOrigin = { kind: 'wake', wakeId: WAKE_ID }
 type Wake = NonNullable<GateInput['wake']>
 const wake = (over: Partial<Wake> = {}): Wake =>
-  ({ id: WAKE_ID, state: 'started', sessionId: SESSION, conversation: DM.ref, tier: 'auto', downgraded: false, ...over })
+  ({ id: WAKE_ID, state: 'started', sessionId: SESSION, conversation: DM.ref, tier: 'auto', downgraded: false, refs: [SRC], ...over })
+const chanWake = (over: Partial<Wake> = {}): Wake => wake({ conversation: CHAN.ref, refs: [CHAN_SRC], ...over })
 
 type Over = Omit<Partial<GateInput>, 'req'> & { req?: Partial<GateInput['req']> }
 function input(over: Over = {}): GateInput {
@@ -69,6 +73,14 @@ const rows: Array<[string, Over, GateDecision]> = [
   ['8 thread wake, post at top level', { wake: wake({ thread: SRC }) }, draft("needs approval: not the wake's conversation or thread")],
   ['8 top-level wake, post in an unrelated thread', { req: { thread: `${DM.ref}/1700000050.000100` } }, draft("needs approval: not the wake's conversation or thread")],
   ['8 top-level wake, reply in the thread under the source', { req: { thread: SRC } }, posted],
+  ['8 reply_to is not one of the wake\'s messages', { req: { replyTo: `${DM.ref}/1700000050.000100` } }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 no reply_to in a wake turn', { req: { replyTo: undefined } }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 channel wake, thread hop: reply_to = thread = an unrelated old message', {
+    wake: chanWake(), req: { conversation: CHAN, replyTo: CHAN_OLD, thread: CHAN_OLD },
+  }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 channel wake, reply to the mention in an unrelated thread', {
+    wake: chanWake(), req: { conversation: CHAN, replyTo: CHAN_SRC, thread: CHAN_OLD },
+  }, draft("needs approval: not the wake's conversation or thread")],
   ['8 thread wake, reply in that thread', { wake: wake({ thread: SRC }), req: { thread: SRC } }, posted],
   ['9 resolved tier draft, wake tier auto', { resolvedTier: 'draft' }, draft('tier draft for DM with Alice')],
   ['9 resolved tier auto, wake tier notify', { wake: wake({ tier: 'notify' }) }, draft('tier notify for DM with Alice')],
@@ -76,11 +88,11 @@ const rows: Array<[string, Over, GateDecision]> = [
   ['10 <!channel|channel>', { req: { text: '<!channel|channel> deploy' } }, draft('needs approval: mentions a whole channel or group')],
   ['10 user-group mention', { req: { text: 'cc <!subteam^S0123ABCD|@devs>' } }, draft('needs approval: mentions a whole channel or group')],
   ['10 files', { req: { files: 1 } }, draft('needs approval: carries files')],
-  ['10 new top-level channel post', { wake: wake({ conversation: CHAN.ref }), req: { conversation: CHAN, replyTo: undefined } },
+  ['10 new top-level channel post', { wake: chanWake(), req: { conversation: CHAN, replyTo: CHAN_SRC } },
     draft('needs approval: new top-level post in a channel')],
   ['10 channel reply in the thread under the mention', {
-    wake: wake({ conversation: CHAN.ref }),
-    req: { conversation: CHAN, replyTo: `${CHAN.ref}/1700000100.000100`, thread: `${CHAN.ref}/1700000100.000100` },
+    wake: chanWake(),
+    req: { conversation: CHAN, replyTo: CHAN_SRC, thread: CHAN_SRC },
   }, posted],
   ['11 top-level DM reply', { req: { replyTo: SRC, thread: undefined } }, posted],
 ]
@@ -99,7 +111,7 @@ describe('Discord refs and escalations', () => {
   const DWS = 'discord:123456789012345678'
   const DCHAN: Conversation = { ref: `${DWS}/223456789012345678`, platform: 'discord', workspace: DWS, kind: 'channel', name: '#general' }
   const dsrc = `${DWS}/223456789012345678/323456789012345678`
-  const base: Over = { wake: wake({ conversation: DCHAN.ref }), req: { conversation: DCHAN, replyTo: dsrc } }
+  const base: Over = { wake: wake({ conversation: DCHAN.ref, refs: [dsrc] }), req: { conversation: DCHAN, replyTo: dsrc } }
   test('a Discord reply (replyTo, no thread) is not a new top-level post', () => {
     expect(decide(input(base))).toEqual(posted)
   })

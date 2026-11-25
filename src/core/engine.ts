@@ -12,7 +12,7 @@ import {
   PERSON_OPS, type OpName, type OpRequest, type OpRequestOf, type OpResult,
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
-import type { DraftRow, InboxRow, Repo } from '../store/repo-api.ts'
+import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
 import { runCatchup } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale, type PostMeta, type PostOutcome, type PostTarget } from './drafts.ts'
@@ -712,11 +712,38 @@ class CoreEngineImpl implements CoreEngine {
     return isChannelKind(conversation.kind) ? source.ref : null
   }
 
-  /** 15.7 scope check: the person posted in this scope after `sourceRef`. */
+  /**
+   * Rule 3 (15.7): the person posted after `sourceRef` in its scope, worked out
+   * from the source message, not from where the reply goes: its thread; or, for
+   * a top-level source, the thread under it, plus the top level in a DM or group
+   * DM. The target thread is checked too when it is another one.
+   */
   private personRepliedAfter(conversation: Conversation, thread: string | null, sourceRef: string): boolean {
-    if (thread === null && isChannelKind(conversation.kind)) return false
-    return this.repo.messages.list(conversation.ref, { thread, limit: SCOPE_SCAN })
-      .some((m) => m.authorKind === 'person' && compareMessageRefs(m.ref, sourceRef) > 0)
+    const sourceThread = this.repo.messages.get(sourceRef)?.thread ?? null
+    const scopes = new Set<string | null>()
+    if (sourceThread !== null && sourceThread !== sourceRef) scopes.add(sourceThread)
+    else {
+      scopes.add(sourceRef)
+      if (!isChannelKind(conversation.kind)) scopes.add(null)
+    }
+    if (thread !== null) scopes.add(thread)
+    return [...scopes].some((scope) => this.repo.messages.list(conversation.ref, { thread: scope, limit: SCOPE_SCAN })
+      .some((m) => m.authorKind === 'person' && compareMessageRefs(m.ref, sourceRef) > 0))
+  }
+
+  /**
+   * In a wake turn a reply with no reply_to answers the wake's newest message
+   * still open (else its newest), so the sender rule (15.2), rules 2-3 and the
+   * item's answered/drafted state all key on a real message.
+   */
+  private wakeReplyTarget(wake: WakeRow | null, conversation: string): string | undefined {
+    if (!wake || wake.conversation !== conversation) return undefined
+    const newestFirst = [...wake.refs].sort((a, b) => compareMessageRefs(b, a))
+    const open = newestFirst.find((r) => {
+      const state = this.repo.inbox.get(r)?.state
+      return state !== undefined && OPEN_STATES.includes(state)
+    })
+    return open ?? newestFirst[0]
   }
 
   private appendedItemTier(conversation: string, thread: string | null, replyTo: string | null): Tier | null {
@@ -830,9 +857,10 @@ class CoreEngineImpl implements CoreEngine {
     if (!adapter) return result('refused', 'draft', 'not_connected')
     const conversation = await this.conversation(req.conversation, adapter)
     if (!conversation) return result('refused', 'draft', 'invalid_ref')
-    const source = req.replyTo !== undefined ? await this.source(req.replyTo, adapter) : null
+    const wakeRow = origin.kind === 'wake' ? this.repo.wakes.get(origin.wakeId) : null
+    const replyTo = req.replyTo ?? this.wakeReplyTarget(wakeRow, conversation.ref) ?? null
+    const source = replyTo !== null ? await this.source(replyTo, adapter) : null
     const thread = this.resolveThread(conversation, req.thread, source)
-    const replyTo = req.replyTo ?? null
     const tier = this.tierFor(conversation, source?.authorId || undefined)
     const settings = this.repo.settings.all()
     const files = req.files ?? []
@@ -855,7 +883,7 @@ class CoreEngineImpl implements CoreEngine {
         sourceDeleted: source?.deleted ?? false,
         wake: wake && {
           id: wake.wakeId, state: wake.state, sessionId: wake.sessionId, conversation: wake.conversation,
-          tier: wake.tier, downgraded: wake.downgraded, ...(wake.thread !== null && { thread: wake.thread }),
+          tier: wake.tier, downgraded: wake.downgraded, refs: wake.refs, ...(wake.thread !== null && { thread: wake.thread }),
         },
         appendedItemTier: this.appendedItemTier(conversation.ref, thread, replyTo),
         sessionId: req.sessionId,
