@@ -1,0 +1,217 @@
+// Router IPC contract (design v2, sections 4.4 and 5.3): HTTP over a unix
+// socket, JSON bodies, ndjson streams. Shared by the router (WP5), the CLI
+// programs (WP5) and the mod (WP6). Validation of incoming ops is the router's.
+
+import type {
+  Account, ChatMessage, ConnectionState, Conversation, ConversationKind, Platform, PolicyRule, Tier, WakeReason,
+} from '../core/types.ts'
+
+/** Who started the current turn (8.4). Anything not positively matched is `other`. */
+export type TurnOrigin =
+  | { kind: 'wake'; wakeId: string }
+  | { kind: 'person' }
+  /** Another plugin, a peer session, unknown. */
+  | { kind: 'other'; detail?: string }
+
+/** Required on person-only ops (9.3): the session's secret from register_session. */
+export interface PersonOp { secret: string; via: 'command' | 'pane' }
+
+/** Inbox item states (7.2). */
+export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
+  | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
+/** Wake (batch) states (7.3). */
+export type WakeState = 'sent' | 'started' | 'completed' | 'dropped' | 'appended' | 'expired' | 'revoked'
+
+/** Draft states (15.4). A superseded draft is `withdrawn` with decided_by `superseded`. */
+export type DraftState = 'pending' | 'sent' | 'discarded' | 'withdrawn' | 'failed'
+
+export interface DraftView {
+  id: string; platform: Platform; conversation: Conversation; thread?: string
+  /** The message it answers, if any. */
+  replyTo?: ChatMessage
+  text: string; edited: boolean; state: DraftState
+  /** The gate's reason. */
+  why: string
+  createdAt: number; ageMs: number; stale: boolean
+  /** M2 (WP9): the answered message changed after the draft. */
+  sourceEdited?: boolean
+  /** Set when state is failed. */
+  error?: string
+}
+
+/** Most specific wins: sender > conversation > kind > default (15.2). */
+export type PolicyScope =
+  | { kind: 'sender'; platform: Platform; workspace: string; userId: string }
+  | { kind: 'conversation'; ref: string }
+  | { kind: 'kind'; platform: Platform; conversationKind: Exclude<ConversationKind, 'self_dm'> }
+  | { kind: 'default'; platform: Platform }
+
+export interface RouterStatus {
+  version: string; pid: number; startedAt: number
+  accounts: Array<Account & {
+    state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
+  }>
+  assistant: { sessionId: string; attachedAt: number } | null
+  paused: boolean
+  inbox: Record<InboxState, number>
+  /** delivered/appended/unanswered > 1 h, not dismissed (7.2). */
+  overdue: number
+  /** Messages found older than catchupHours, not woken (7.5). */
+  beyondLookback: number
+  pendingDrafts: number; staleDrafts: number
+  warnings: string[]
+}
+
+export interface WakeItem { msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[] }
+
+/** Events on the attach stream, one per ndjson line; the first is `hello`. */
+export type RouterToAssistant =
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[] }
+  | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
+  /** Drop these refs from any unsent batch. */
+  | { type: 'withdrawn'; refs: string[]; why: 'person_replied' | 'deleted' }
+  /** Created or changed; pane redraw, toast on create. */
+  | { type: 'draft'; draft: DraftView }
+  /** Pane feed (capped client side). */
+  | { type: 'feed'; msg: ChatMessage }
+  | { type: 'status'; status: RouterStatus }
+  /** Second machine (U7), overdue items, stranded items. */
+  | { type: 'warning'; text: string }
+  /** A deferred item is due; it is re-queued too. */
+  | { type: 'remind'; ref: string; why: 'defer_due' }
+  /** Every 30 s (4.3). */
+  | { type: 'ping'; at: number }
+  /** Last line; attach.ts exits 4. */
+  | { type: 'detached'; why: 'taken_over' | 'released' }
+
+export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
+  | { op: 'register_session'; cwd: string; label?: string; branch?: string;
+      /** After /clear or /resume: carries the assistant role to the new id. */
+      previous?: { sessionId: string; secret: string } }
+  | { op: 'list_conversations'; platform?: Platform; workspace?: string; query?: string }
+  | { op: 'get_messages'; conversation: string; thread?: string; limit?: number; before?: string }
+  | { op: 'get_message'; ref: string }
+  | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
+      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean }
+  | { op: 'skip'; ref: string; note?: string }
+  | { op: 'defer'; ref: string; minutes: number; note?: string }
+  | { op: 'notify_person'; ref: string; summary: string }
+  | { op: 'list_drafts'; state?: DraftState }
+  | { op: 'withdraw_draft'; draftId: string }
+  /** Person only. */
+  | { op: 'decide_draft'; draftId: string; action: 'send' | 'discard'; text?: string }
+  /** Person only. */
+  | { op: 'designate_assistant'; takeOver?: boolean }
+  /** Person only. */
+  | { op: 'release_assistant' }
+  /** Person only. */
+  | { op: 'set_paused'; paused: boolean }
+  /** Person only; deliver = requeue an ignored item, once. */
+  | { op: 'inbox_action'; ref: string; action: 'wake_again' | 'dismiss' | 'deliver' }
+  /** Person only; tier null clears the rule. */
+  | { op: 'set_policy'; scope: PolicyScope; tier: Tier | null }
+  | { op: 'get_policy' }
+  /** Person only. */
+  | { op: 'set_setting'; key: string; value: unknown }
+  | { op: 'list_sessions' }
+  | { op: 'ack_wake'; wakeId: string; state: 'started' | 'completed' | 'dropped' | 'appended'; turnId?: string }
+  /** Foreign text joined a wake turn (8.4). */
+  | { op: 'turn_downgrade'; wakeId: string; why: string }
+  /** After a {drop}: send the next wake. */
+  | { op: 'assistant_ready' }
+  /** attach.ts heartbeat (4.3). */
+  | { op: 'ping' }
+  /** Same as GET /status, for call.ts. */
+  | { op: 'status' }
+)
+
+export type OpName = OpRequest['op']
+
+/** The request type of one op. */
+export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
+
+/** Ops refused without a valid PersonOp (9.3). */
+export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
+  'decide_draft', 'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'set_policy', 'set_setting',
+])
+
+export type OpResult<K extends OpName = OpName> =
+  | { ok: true; data: OpResultMap[K] } | { ok: false; error: string; detail?: string }
+
+export interface OpResultMap {
+  register_session: { secret: string; isAssistant: boolean; status: RouterStatus }
+  list_conversations: Conversation[]
+  /** fenced = the messages as text for the model (9.2). */
+  get_messages: { messages: ChatMessage[]; fenced: string }
+  get_message: { message: ChatMessage | null; fenced: string }
+  send_as_me: SendResult
+  skip: { state: InboxState }
+  defer: { state: InboxState; dueAt: number }
+  notify_person: { state: InboxState }
+  list_drafts: DraftView[]
+  withdraw_draft: DraftView
+  decide_draft: DraftView
+  designate_assistant: { sessionId: string; previous?: string }
+  release_assistant: Record<string, never>
+  set_paused: { paused: boolean }
+  inbox_action: { state: InboxState }
+  set_policy: PolicyRule[]
+  get_policy: PolicyRule[]
+  set_setting: { key: string; value: unknown }
+  list_sessions: Array<{ sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean }>
+  /** accepted=false: the turn is `other` (fail closed). */
+  ack_wake: { accepted: boolean; origin: TurnOrigin }
+  turn_downgrade: Record<string, never>
+  assistant_ready: Record<string, never>
+  ping: Record<string, never>
+  status: RouterStatus
+}
+
+// Compile-time check that every op has a result type and no result is orphaned.
+type Assert<T extends true> = T
+export type OpResultMapIsComplete = Assert<
+  [Exclude<OpName, keyof OpResultMap> | Exclude<keyof OpResultMap, OpName>] extends [never] ? true : false
+>
+
+export interface SendResult {
+  status: 'posted' | 'queued_draft' | 'refused'
+  platform: Platform
+  /** The posted message's ref. */
+  ref?: string
+  draftId?: string
+  tier: Tier
+  /** Plain words, e.g. "tier draft for DM with Alice", "duplicate", "timeout: the post may still land; check list_drafts before retrying". */
+  why: string
+}
+
+/** Body of POST /attach (4.4). */
+export interface AttachRequest { sessionId: string; role: 'assistant'; cwd: string; pid: number; modVersion: string }
+
+/** POST /attach answer when another session is the assistant (4.3). */
+export interface AttachRefused { error: 'assistant_attached'; sessionId: string }
+
+/** attach.ts exit codes (4.4). Any other code means: respawn. */
+export const ATTACH_EXIT = {
+  /** Parent gone or stdout closed. */
+  parentGone: 0,
+  /** Another session is the assistant: do not respawn. */
+  assistantAttached: 3,
+  /** Detached by take-over or release: do not respawn. */
+  detached: 4,
+} as const
+
+export const IPC_LIMITS = {
+  /** Request body cap (4.4). */
+  maxRequestBytes: 256 * 1024,
+  /** call.ts gives up and answers {ok:false,error:"timeout"} (4.4, 8.3). */
+  callTimeoutMs: 25_000,
+  /** Each side pings this often on the attach link (4.3). */
+  heartbeatMs: 30_000,
+  /** Silence after which the link counts as dead (4.3). */
+  silenceMs: 90_000,
+} as const
+
+/** Wake ids: 'w_' + 26 Crockford base32 chars, 128-bit random (5.4, 8.1). */
+export const WAKE_ID_RE = /^w_[0-9A-HJKMNP-TV-Z]{26}$/
+/** The wake marker on a wake prompt's first line; group 1 is the wake id (8.1, 8.4). */
+export const WAKE_MARKER_RE = /\[tsukumo wake (w_[0-9A-HJKMNP-TV-Z]{26})\]/

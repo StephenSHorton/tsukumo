@@ -1,3 +1,4 @@
 [test]
-# claude-mod/tests run under `claude plugin test`, not bun.
-root = "src"
+# src/ and tests/. claude-mod/ tests run under `claude plugin test`, not bun.
+root = "."
+pathIgnorePatterns = ["claude-mod/**", "spike/**", "node_modules/**"]

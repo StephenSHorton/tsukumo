@@ -1,0 +1,339 @@
+// The store contract (design v2, sections 5.3-5.4): one group of methods per
+// table. WP2 implements it on bun:sqlite; WP3b codes and tests against it,
+// with an in-memory implementation if needed.
+//
+// Conventions:
+// - Synchronous, like bun:sqlite. `transaction(fn)` runs fn atomically; calls
+//   inside it join that transaction.
+// - Refs are the strings from src/core/refs.ts. `thread: null` means the top
+//   level of a conversation; absent optional fields are stored as NULL.
+// - Every state change is `cas(key, fromState, fromUpdatedAt, toState, fields)`:
+//   UPDATE … WHERE key=? AND state=? AND updated_at=?, false when the row moved
+//   (7.2). The new updated_at is the repo clock's now, but always strictly
+//   greater than fromUpdatedAt, so a stale token can never match again.
+//   A same-state cas (from === to) only changes fields.
+
+import type { DraftState, InboxState, TurnOrigin, WakeState } from '../ipc/protocol.ts'
+import type {
+  Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, Platform, PolicyRule, SettingKey,
+  Settings, Tier, WakeReason,
+} from '../core/types.ts'
+
+export interface InboxRow {
+  /** The waking message. */
+  ref: string
+  conversation: string
+  thread: string | null
+  reason: WakeReason
+  tier: Tier
+  state: InboxState
+  wakeId: string | null
+  deferUntil: number | null
+  note: string | null
+  overdueNotified: boolean
+  createdAt: number
+  /** The CAS token. */
+  updatedAt: number
+}
+
+/** Inbox fields a transition may set alongside the state. */
+export type InboxFields = Partial<Pick<InboxRow, 'tier' | 'wakeId' | 'deferUntil' | 'note' | 'overdueNotified'>>
+
+export interface WakeRow {
+  /** 'w_' + 26 Crockford base32. */
+  wakeId: string
+  sessionId: string
+  conversation: string
+  thread: string | null
+  tier: Tier
+  /** Inbox refs in the batch, in order. */
+  refs: string[]
+  state: WakeState
+  /** Foreign text joined the turn: the gate treats it as `other` (8.4). */
+  downgraded: boolean
+  /** The turn whose `ack_wake started` was accepted (7.3). */
+  turnId: string | null
+  createdAt: number
+  startedAt: number | null
+  completedAt: number | null
+  updatedAt: number
+}
+
+export type WakeFields = Partial<Pick<WakeRow, 'downgraded' | 'turnId' | 'startedAt' | 'completedAt'>>
+
+/** 7.4: posting → posted | unknown | failed; unknown → posted | failed. */
+export type AgentPostState = 'posting' | 'posted' | 'failed' | 'unknown'
+
+export interface AgentPostRow {
+  /** 'p_' + 26 base32, made before the platform call. */
+  id: string
+  /** The posted message; null while posting. */
+  ref: string | null
+  state: AgentPostState
+  conversation: string
+  thread: string | null
+  replyTo: string | null
+  /** sha256 hex of the text. */
+  textHash: string
+  sessionId: string
+  draftId: string | null
+  /** A person-turn allow_duplicate post (15.6 rule 2). */
+  allowDup: boolean
+  /** Id of the first part of a split post (6.2). */
+  partOf: string | null
+  startedAt: number
+  postedAt: number | null
+}
+
+/** A new reservation: inserted in state `posting` with ref and postedAt null. */
+export type NewAgentPost = Omit<AgentPostRow, 'ref' | 'state' | 'postedAt'>
+
+export type ReserveResult = { ok: true } | { ok: false; why: 'duplicate'; existing: AgentPostRow }
+
+export type DraftDecider =
+  | 'pane' | 'command' | 'self_dm' | 'person_replied' | 'source_deleted' | 'superseded' | 'model'
+
+export interface DraftRow {
+  /** 'd_' + 8 base32. */
+  id: string
+  platform: Platform
+  conversation: string
+  thread: string | null
+  replyTo: string | null
+  text: string
+  originalText: string
+  /** Absolute local paths. */
+  files: string[]
+  state: DraftState
+  edited: boolean
+  /** The gate's reason. */
+  why: string
+  origin: TurnOrigin
+  sessionId: string
+  /** The preview post in the self-DM. */
+  selfDmRef: string | null
+  sentRef: string | null
+  decidedBy: DraftDecider | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type DraftFields = Partial<Pick<DraftRow, 'text' | 'edited' | 'selfDmRef' | 'sentRef' | 'decidedBy'>>
+
+/** A stored message (`messages` row). Fields not stored are derived from the ref and the conversations row. */
+export interface StoredMessage {
+  ref: string
+  conversation: string
+  thread: string | null
+  authorId: string
+  authorName: string
+  authorKind: AuthorKind
+  text: string
+  files: Attachment[]
+  at: number
+  editedAt: number | null
+  deleted: boolean
+  via: 'live' | 'catchup'
+}
+
+export interface ThreadRow {
+  root: string
+  conversation: string
+  personIn: boolean
+  agentIn: boolean
+  /** replies(root) was read once (5.2 rule 8). */
+  checked: boolean
+  lastReplyAt: number | null
+}
+
+export interface SessionRow {
+  sessionId: string
+  role: 'assistant' | 'tools'
+  cwd: string
+  label: string | null
+  branch: string | null
+  /** sha256 hex of the person-op secret (9.3). */
+  secretHash: string
+  attachedAt: number | null
+  lastSeen: number
+}
+
+/** A policy row: the rule plus a display label for its target. */
+export type PolicyRow = PolicyRule & { label: string | null }
+
+export interface AccountRow extends Account {
+  connectedAt: number | null
+  lastEventAt: number | null
+}
+
+export interface ConversationRow {
+  ref: string
+  workspace: string
+  kind: ConversationKind
+  name: string
+  /** Last ts/snowflake stored (7.5 step 6). */
+  watermark: string | null
+  updatedAt: number
+}
+
+/** One message stored with everything that must commit with it (7.5 step 6). */
+export interface StoreMessageInput {
+  msg: ChatMessage
+  author: AuthorKind
+  via: 'live' | 'catchup'
+  /** Upserted first so the watermark has a row. */
+  conversation: Conversation
+  /** The content dedupe key (6.2), written in the same transaction. */
+  dedupeKey: string
+  /** Inserted when the message wakes; ignored when a row with that ref exists (R1). */
+  inbox?: Omit<InboxRow, 'updatedAt'>
+}
+
+export interface Repo {
+  transaction<T>(fn: () => T): T
+  close(): void
+  /** Applies 5.4 retention as of `now`; returns rows removed per table. */
+  prune(now: number): Record<string, number>
+
+  meta: {
+    get(key: string): string | null
+    set(key: string, value: string): void
+  }
+
+  accounts: {
+    upsert(row: AccountRow): void
+    get(workspace: string): AccountRow | null
+    list(): AccountRow[]
+    touch(workspace: string, lastEventAt: number): void
+  }
+
+  conversations: {
+    /** Inserts or updates kind and name; never moves the watermark. */
+    upsert(conv: Conversation, at: number): void
+    get(ref: string): ConversationRow | null
+    list(workspace?: string): ConversationRow[]
+    /** Watermarks of one workspace, read before its adapter connects (7.5 step 1). ref → watermark. */
+    snapshotWatermarks(workspace: string): Map<string, string>
+  }
+
+  messages: {
+    /**
+     * In one transaction: upsert the conversation, upsert the message, move the
+     * conversation's watermark forward only (never back), write the dedupe key,
+     * and insert the inbox row if given. Returns whether an inbox row was inserted.
+     */
+    upsertWithWatermark(input: StoreMessageInput): { inboxInserted: boolean }
+    get(ref: string): StoredMessage | null
+    /** Newest first, at most `limit`, older than `before` (a message ref) when given. thread null = top level only; undefined = all. */
+    list(conversation: string, opts: { thread?: string | null; limit: number; before?: string }): StoredMessage[]
+    /** Q12: an edit updates the stored text only. */
+    updateText(ref: string, text: string, editedAt: number): boolean
+    markDeleted(ref: string): boolean
+  }
+
+  seenEvents: {
+    has(key: string): boolean
+    /** False when the key was already there. */
+    add(key: string, at: number): boolean
+  }
+
+  threads: {
+    get(root: string): ThreadRow | null
+    /** Creates the row or ORs the flags in; lastReplyAt only moves forward. */
+    note(root: string, conversation: string, patch: Partial<Pick<ThreadRow, 'personIn' | 'agentIn' | 'checked' | 'lastReplyAt'>>): void
+    /** Threads with a reply since `since`, for catch-up (7.5 step 4). */
+    listActive(since: number): ThreadRow[]
+  }
+
+  agentPosts: {
+    /**
+     * Rule 2 check and `posting` insert, atomically (6.1, 7.4). Duplicate when:
+     * replyTo is set, allowDup is false, and a row for it is posting|posted|unknown;
+     * or replyTo is null and a row with the same conversation, thread and
+     * textHash is posting|unknown, or was posted within `sameTextWindowMs` of `post.startedAt`.
+     */
+    reserve(post: NewAgentPost, sameTextWindowMs: number): ReserveResult
+    /** posting|unknown → posted. */
+    confirm(id: string, ref: string, postedAt: number): boolean
+    /** posting → unknown (an Unknown failure, or posting rows at router start). */
+    markUnknown(id: string): boolean
+    /** posting|unknown → failed. */
+    fail(id: string): boolean
+    get(id: string): AgentPostRow | null
+    byRef(ref: string): AgentPostRow | null
+    /** Every row answering `replyTo`, any state. */
+    byReplyTo(replyTo: string): AgentPostRow[]
+    listByState(state: AgentPostState): AgentPostRow[]
+  }
+
+  ourReactions: {
+    /** False when already recorded. */
+    add(target: string, emoji: string, at: number): boolean
+    remove(target: string, emoji: string): boolean
+    has(target: string, emoji: string): boolean
+    listByTarget(target: string): Array<{ target: string; emoji: string; addedAt: number }>
+    /** For the 15-minute hard stop and re-attach cleanup (6.2). */
+    listAddedBefore(at: number): Array<{ target: string; emoji: string; addedAt: number }>
+  }
+
+  inbox: {
+    get(ref: string): InboxRow | null
+    /** False when a row with that ref exists (one wake per message, R1). */
+    insert(row: Omit<InboxRow, 'updatedAt'>): boolean
+    cas(ref: string, fromState: InboxState, fromUpdatedAt: number, toState: InboxState, fields?: InboxFields): boolean
+    /** Oldest first by createdAt. */
+    listByState(states: InboxState[], limit?: number): InboxRow[]
+    /** Items in one conversation and thread (thread null = top level), for 15.7; the caller orders by ref. */
+    listInScope(conversation: string, thread: string | null, states: InboxState[]): InboxRow[]
+    /** Deferred items, earliest deferUntil first (7.6). */
+    listDeferred(): InboxRow[]
+    countByState(): Record<InboxState, number>
+  }
+
+  wakes: {
+    get(wakeId: string): WakeRow | null
+    insert(row: Omit<WakeRow, 'updatedAt'>): void
+    cas(wakeId: string, fromState: WakeState, fromUpdatedAt: number, toState: WakeState, fields?: WakeFields): boolean
+    /** Oldest first; with `sessionId`, that session's only. */
+    listByState(states: WakeState[], sessionId?: string): WakeRow[]
+  }
+
+  drafts: {
+    get(id: string): DraftRow | null
+    insert(row: Omit<DraftRow, 'updatedAt'>): void
+    cas(id: string, fromState: DraftState, fromUpdatedAt: number, toState: DraftState, fields?: DraftFields): boolean
+    /** The draft whose self-DM preview is `ref` (ClassifyContext.selfDmDraftByPreview). */
+    bySelfDmRef(ref: string): DraftRow | null
+    /** The pending draft answering `replyTo`, superseded by a new one (7.4). */
+    pendingByReplyTo(replyTo: string): DraftRow | null
+    /** Oldest first; all states when omitted. */
+    list(state?: DraftState): DraftRow[]
+    /** Pending drafts in a person post's scope (15.7). thread null = top level. */
+    pendingInScope(conversation: string, thread: string | null): DraftRow[]
+  }
+
+  policy: {
+    list(): PolicyRow[]
+    /** Inserts or replaces the rule for its scope. */
+    set(row: PolicyRow): void
+    /** False when no rule had that scope. */
+    clear(scope: PolicyRule['scope']): boolean
+  }
+
+  settings: {
+    /** The stored value, else SETTING_DEFAULTS[key]. */
+    get<K extends SettingKey>(key: K): Settings[K]
+    set<K extends SettingKey>(key: K, value: Settings[K], at: number): void
+    all(): Settings
+  }
+
+  sessions: {
+    get(sessionId: string): SessionRow | null
+    upsert(row: SessionRow): void
+    list(): SessionRow[]
+    /** The session with role assistant, if any. */
+    assistant(): SessionRow | null
+    setRole(sessionId: string, role: SessionRow['role'], attachedAt: number | null): boolean
+    touch(sessionId: string, lastSeen: number): void
+  }
+}

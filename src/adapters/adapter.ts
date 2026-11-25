@@ -1,0 +1,113 @@
+// Platform adapter contract (design v2, section 6.1). Implemented by the Slack
+// adapter (WP4), the fake adapter for tests (WP3a) and later Discord (WP13).
+
+import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
+
+export interface AdapterContext {
+  /** To the core; the core dedupes, labels authors, classifies, stores. Synchronous: never awaits the core. */
+  emit(ev: NormalizedEvent): void
+  log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
+  now(): number
+  /**
+   * True when `ref` is a message Tsukumo posted (agent_posts, which includes
+   * self-DM previews). The adapter calls `chat.update`/`chat.delete` only on
+   * such refs and refuses any other before the platform call (9.3).
+   */
+  isOwnPost(ref: string): boolean
+}
+
+export interface PostRequest {
+  /** Conversation ref. */
+  conversation: string
+  /** Thread root ref. */
+  thread?: string
+  /** Message ref being answered. */
+  replyTo?: string
+  text: string
+  /** Absolute local paths. */
+  files?: string[]
+  /** Discord nonce; Slack has none (7.4). */
+  dedupeKey?: string
+  /** This part's agent_posts id; Slack sends it as message metadata so findOwnPost can match it (6.2, 7.4). */
+  postId: string
+}
+
+/** After an unclear failure (7.4). */
+export interface PostLookup {
+  /** The ref of our post carrying `postId`, made in that conversation/thread since `since` (epoch ms), or null. */
+  findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number): Promise<string | null>
+}
+
+export interface Adapter {
+  readonly platform: Platform
+  /** Filled after start(). */
+  readonly account: Account
+  /**
+   * Longest text one post() takes (Slack: 3,500). The core splits longer text
+   * on paragraph boundaries into parts, each with its own post() call and
+   * agent_posts row (6.2).
+   */
+  readonly maxPostChars: number
+  /** Connect; resolves once the first 'up', or throws. */
+  start(ctx: AdapterContext): Promise<void>
+  stop(): Promise<void>
+
+  post(req: PostRequest): Promise<{ ref: string }>
+  /** Edit one of our own messages (self-DM previews). Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
+  update(ref: string, text: string): Promise<void>
+  react(ref: string, emoji: string, on: boolean): Promise<void>
+  /** Discord only. */
+  typing?(conversation: string, on: boolean): Promise<void>
+
+  listConversations(): Promise<Conversation[]>
+  /** `oldest` is a message id (ts or snowflake), exclusive. */
+  history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage>
+  /** `thread` is the root ref; yields the root and its replies. */
+  replies(thread: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage>
+  getMessage(ref: string): Promise<ChatMessage | null>
+  /** Slack: conversation ref of the self-DM. */
+  openSelfDm?(): Promise<string>
+  /** Slack: history/replies since `since`, user == self, metadata id (7.4). */
+  findOwnPost: PostLookup['findOwnPost']
+  /** Platform markup to readable text for the pane. */
+  toPlain(text: string): string
+}
+
+/**
+ * Typed adapter failures (6.1). Reads retry any transient failure (3 tries).
+ * Posts retry only RateLimited and TransientBeforeSend; Unknown goes to the
+ * unclear-failure path (7.4), never straight to a retry.
+ */
+export abstract class AdapterError extends Error {
+  abstract readonly code: 'rate_limited' | 'not_in_conversation' | 'auth_revoked' | 'invalid' | 'transient_before_send' | 'unknown'
+}
+
+export class RateLimited extends AdapterError {
+  readonly code = 'rate_limited'
+  constructor(readonly retryAfterMs: number, message = `rate limited; retry after ${retryAfterMs} ms`) {
+    super(message)
+  }
+}
+
+export class NotInConversation extends AdapterError {
+  readonly code = 'not_in_conversation'
+}
+
+export class AuthRevoked extends AdapterError {
+  readonly code = 'auth_revoked'
+}
+
+/** The request was refused as malformed or not allowed (including a non-own update target). */
+export class Invalid extends AdapterError {
+  readonly code = 'invalid'
+}
+
+/** The request never left: connect refused, DNS, a socket error before the body was written. */
+export class TransientBeforeSend extends AdapterError {
+  readonly code = 'transient_before_send'
+}
+
+/** Timeout or connection loss after the request was sent: it may have taken effect. */
+export class Unknown extends AdapterError {
+  readonly code = 'unknown'
+}

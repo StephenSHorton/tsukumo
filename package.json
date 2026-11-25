@@ -1,25 +1,20 @@
 {
   "name": "tsukumo",
-  "version": "0.5.1",
+  "version": "2.0.0-dev",
   "private": true,
   "type": "module",
-  "description": "Discord gateway MCP for AI tools — 付喪神, stdio spawn-on-demand, no deploy",
+  "description": "Your chats, for your AI agents: a Slack assistant that lives in Claude Code.",
   "scripts": {
-    "mcp": "bun run src/mcp.ts",
-    "start": "bun run src/mcp.ts",
-    "serve": "bun run src/serve.ts",
-    "watch": "bun run src/watch.ts",
-    "call": "bun run src/call.ts",
-    "typecheck": "tsc --noEmit"
+    "router": "bun run src/router/main.ts",
+    "setup": "bun run src/cli/setup.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
-    "discord.js": "^14.19.3",
-    "hono": "^4.0.0",
     "zod": "^3.24.0"
   },
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/bun": "1.3.14",
     "typescript": "^5.8.0"
   }
 }
