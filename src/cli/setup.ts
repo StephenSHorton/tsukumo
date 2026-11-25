@@ -162,6 +162,8 @@ export function writeKeychainTokens(run: RunCommand, teamId: string, tokens: Sla
     [`slack-user-token:${teamId}`, tokens.userToken],
   ]
   for (const [account, token] of items) {
+    // Delete first, so the check below proves this write landed (`-U` alone would pass on an old item).
+    run(['security', 'delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account])
     run(['security', '-i'], `add-generic-password -U -s "${KEYCHAIN_SERVICE}" -a "${account}" -w "${token}"\n`)
     // `security -i` exits 0 even when a command fails, so check the item is there.
     const found = run(['security', 'find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account])
@@ -178,7 +180,7 @@ function fillTemplate(text: string, values: Record<string, string>): string {
 /** Writes CLAUDE.md and .claude/settings.json from the templates; files already there are kept. */
 export function installAssistant(tsukumoHome: string, checkout: string, name: string): { written: string[]; kept: string[] } {
   const assistantDir = join(tsukumoHome, 'assistant')
-  const values = { NAME: name.replace(/\s+/g, ' ').trim(), TSUKUMO_HOME: tsukumoHome, CHECKOUT: checkout }
+  const values = { NAME: name.replace(/\s+/g, ' ').trim(), TSUKUMO_HOME: tsukumoHome }
   const files: Array<[string, string]> = [
     [join(checkout, 'templates/assistant/CLAUDE.md'), join(assistantDir, 'CLAUDE.md')],
     [join(checkout, 'templates/assistant/settings.json'), join(assistantDir, '.claude/settings.json')],
@@ -199,7 +201,7 @@ export function installAssistant(tsukumoHome: string, checkout: string, name: st
 
 export function denyRulesFor(tsukumoHome: string, checkout: string): string[] {
   const template = readFileSync(join(checkout, 'templates/assistant/settings.json'), 'utf8')
-  const filled = JSON.parse(fillTemplate(template, { TSUKUMO_HOME: tsukumoHome, CHECKOUT: checkout })) as {
+  const filled = JSON.parse(fillTemplate(template, { TSUKUMO_HOME: tsukumoHome })) as {
     permissions: { deny: string[] }
   }
   return filled.permissions.deny

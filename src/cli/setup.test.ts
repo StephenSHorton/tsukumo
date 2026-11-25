@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -138,6 +138,7 @@ describe('token storage', () => {
   })
 
   test('.env is mode 600 in a 700 folder, and a second workspace keeps the first', () => {
+    chmodSync(home, 0o755)
     const path = writeEnvTokens(home, 'T0123ABCD', TOKENS)
     writeEnvTokens(home, 'T0999WXYZ', { appToken: 'xapp-9', userToken: 'xoxp-9' })
     writeEnvTokens(home, 'T0123ABCD', { appToken: 'xapp-new', userToken: 'xoxp-new' })
@@ -164,13 +165,15 @@ describe('token storage', () => {
     }
     writeKeychainTokens(run, 'T0123ABCD', TOKENS)
     expect(calls.map((c) => c.argv.join(' '))).toEqual([
+      'security delete-generic-password -s tsukumo -a slack-app-token:T0123ABCD',
       'security -i',
       'security find-generic-password -s tsukumo -a slack-app-token:T0123ABCD',
+      'security delete-generic-password -s tsukumo -a slack-user-token:T0123ABCD',
       'security -i',
       'security find-generic-password -s tsukumo -a slack-user-token:T0123ABCD',
     ])
-    expect(calls[0]!.stdin).toBe(`add-generic-password -U -s "tsukumo" -a "slack-app-token:T0123ABCD" -w "${TOKENS.appToken}"\n`)
-    expect(calls[2]!.stdin).toContain(TOKENS.userToken)
+    expect(calls[1]!.stdin).toBe(`add-generic-password -U -s "tsukumo" -a "slack-app-token:T0123ABCD" -w "${TOKENS.appToken}"\n`)
+    expect(calls[4]!.stdin).toContain(TOKENS.userToken)
     expect(calls.flatMap((c) => c.argv).some((arg) => arg.includes('xox') || arg.includes('xapp'))).toBe(false)
   })
 
@@ -192,8 +195,9 @@ describe('assistant folder', () => {
     expect(deny).toContain(`Read(/${home}/.env)`)
     expect(deny).toContain(`Read(/${home}/state.db*)`)
     expect(deny).toContain(`Read(/${home}/router.sock)`)
-    expect(deny).toContain(`Bash(bun ${CHECKOUT}/src/cli/call.ts:*)`)
-    expect(deny).toContain(`Bash(bun ${CHECKOUT}/src/cli/attach.ts:*)`)
+    expect(deny).toContain(`Bash(*${home}/.env*)`)
+    expect(deny).toContain('Bash(*src/cli/call.ts*)')
+    expect(deny).toContain('Bash(*src/cli/attach.ts*)')
     expect(deny.some((rule) => rule.includes('{{'))).toBe(false)
     expect(denyRulesFor(home, CHECKOUT)).toEqual(deny)
   })
@@ -238,17 +242,17 @@ describe('runSetup', () => {
   test('stores nothing and creates no assistant folder when Slack refuses a token', async () => {
     const io = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] })
     const slack = fakeSlack({ ...GOOD_SLACK, 'auth.test': { ok: false, error: 'token_revoked' } })
-    let keychainWrites = 0
+    let keychainCalls = 0
     for (const store of ['env', 'keychain'] as const) {
       await expect(
         runSetup({
-          io, fetch: slack.fetch, run: () => ({ exitCode: keychainWrites++ }), tsukumoHome: home, checkout: CHECKOUT, store,
+          io, fetch: slack.fetch, run: () => ({ exitCode: keychainCalls++ }), tsukumoHome: home, checkout: CHECKOUT, store,
         }),
       ).rejects.toThrow('token_revoked')
       io.askHidden = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] }).askHidden
     }
     expect(existsSync(join(home, '.env'))).toBe(false)
-    expect(keychainWrites).toBe(0)
+    expect(keychainCalls).toBe(0)
     expect(existsSync(join(home, 'assistant'))).toBe(false)
   })
 })
