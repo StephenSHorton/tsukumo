@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { rmSync } from 'node:fs'
-import { RateLimited, Unknown } from '../adapters/adapter.ts'
+import { AuthRevoked, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
 import {
@@ -77,6 +77,58 @@ describe('wakes and batching (7.3)', () => {
     await h.engine.idle()
     await h.start_()
     expect(h.wakes().map((w) => w.items.length)).toEqual([1, 1])
+  })
+})
+
+/** Fails its first `failures` starts with `error`, then starts normally. */
+class FlakyStart extends FakeAdapter {
+  starts = 0
+  constructor(private failures: number, private readonly error: Error) {
+    super(account)
+  }
+  override async start(ctx: Parameters<FakeAdapter['start']>[0]): Promise<void> {
+    this.starts++
+    if (this.failures-- > 0) throw this.error
+    return super.start(ctx)
+  }
+}
+
+describe('adapter start failures (4.3)', () => {
+  test('a failed start is retried with backoff, shown in status meanwhile, and then delivers what waited', async () => {
+    const dir = h.dir
+    await h.live(msg(DM, 1)) // run 1 stores the account and queues an item
+    await h.engine.stop()
+    h.repo.close()
+    const flaky = new FlakyStart(2, new TransientBeforeSend('getaddrinfo ENOTFOUND slack.com'))
+    h = harness({ dir, adapter: flaky })
+    await h.start()
+    await h.register(ASSISTANT)
+    h.attach()
+    const down = await h.data({ op: 'status', sessionId: ASSISTANT })
+    expect(down.accounts).toMatchObject([{ workspace: WS, state: 'down', detail: expect.stringContaining('ENOTFOUND') }])
+    expect(h.wakes()).toHaveLength(0)
+    await h.advance(1_000)
+    expect(flaky.starts).toBe(2)
+    await h.advance(1_999)
+    expect(flaky.starts).toBe(2)
+    await h.advance(1)
+    expect(flaky.starts).toBe(3)
+    const up = await h.data({ op: 'status', sessionId: ASSISTANT })
+    expect(up.accounts).toMatchObject([{ workspace: WS, state: 'up' }])
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('a refused token is not retried; with no stored account it shows as a warning', async () => {
+    h.cleanup()
+    const flaky = new FlakyStart(1, new AuthRevoked('invalid_auth'))
+    h = harness({ adapter: flaky })
+    await h.start()
+    await h.advance(10 * 60_000)
+    expect(flaky.starts).toBe(1)
+    const st = await h.data({ op: 'status', sessionId: ASSISTANT })
+    expect(st.accounts).toEqual([])
+    expect(st.warnings).toEqual(['slack adapter failed to start: invalid_auth'])
   })
 })
 

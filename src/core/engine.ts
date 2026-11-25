@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import type { Adapter, AdapterContext, PostRequest } from '../adapters/adapter.ts'
-import { RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
+import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import type { DetachReason, Engine } from './engine-api.ts'
 import {
   PERSON_OPS, type OpName, type OpRequest, type OpRequestOf, type OpResult,
@@ -70,6 +70,11 @@ const UNTRUSTED_LINE =
 /** The Slack adapter reports approval reactions as emoji; classify speaks Slack names. */
 const APPROVAL_NAMES: Readonly<Record<string, string>> = { '✅': 'white_check_mark', '❌': 'x' }
 
+/** An adapter whose start() failed (4.3: it does not stop the router; status shows it). */
+interface FailedStart { detail: string; attempts: number; retryAt: number | null }
+/** Retry backoff for a failed adapter start: 1 s doubling to 60 s, as the socket reconnect (6.2). */
+const START_RETRY_MS = { first: 1_000, max: 60_000 } as const
+
 interface AccountState { state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number } }
 interface Attached { sessionId: string; sink: (e: RouterToAssistant) => void; attachedAt: number }
 /** What a send needs to know about the message it answers. */
@@ -130,6 +135,9 @@ class CoreEngineImpl implements CoreEngine {
 
   private readonly pending: Adapter[]
   private readonly adapters = new Map<string, Adapter>()
+  private readonly failedStarts = new Map<Adapter, FailedStart>()
+  /** Watermarks taken before any adapter connected (7.5 step 1). */
+  private snapshots = new Map<string, Map<string, string>>()
   private readonly accountState = new Map<string, AccountState>()
   private readonly downSnapshots = new Map<string, Map<string, string>>()
   private readonly warnings = new Set<string>()
@@ -178,29 +186,59 @@ class CoreEngineImpl implements CoreEngine {
 
   async start(): Promise<void> {
     // 7.5 step 1: watermarks before any adapter connects.
-    const snapshots = new Map(this.repo.accounts.list().map((a) => [a.workspace, this.repo.conversations.snapshotWatermarks(a.workspace)]))
+    this.snapshots = new Map(this.repo.accounts.list().map((a) => [a.workspace, this.repo.conversations.snapshotWatermarks(a.workspace)]))
     // A crash mid-post leaves rows `posting`; they go through the lookup (7.4).
     for (const p of this.repo.agentPosts.listByState('posting')) this.repo.agentPosts.markUnknown(p.id)
     // Sessions from before the restart get the detach grace from now (4.3).
     for (const w of this.repo.wakes.listByState(['sent', 'started'])) this.detached.set(w.sessionId, { at: this.now(), reattached: false })
 
-    for (const adapter of this.pending) {
-      try {
-        await adapter.start(this.contextFor(adapter))
-      } catch (err) {
-        this.log('error', 'adapter failed to start', { platform: adapter.platform, err })
-        continue
-      }
-      const account = adapter.account
-      this.adapters.set(account.workspace, adapter)
-      if (!this.accountState.has(account.workspace)) this.accountState.set(account.workspace, { state: 'up' })
-      const prev = this.repo.accounts.get(account.workspace)
-      this.repo.accounts.upsert({ ...account, connectedAt: this.now(), lastEventAt: prev?.lastEventAt ?? null })
-      const snapshot = snapshots.get(account.workspace) ?? this.repo.conversations.snapshotWatermarks(account.workspace)
-      // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5).
-      this.track(this.recoverUnknownPosts(adapter).then(() => this.catchUp(adapter, snapshot)))
-    }
+    for (const adapter of this.pending) await this.startAdapter(adapter)
     this.scheduleTimers()
+  }
+
+  /**
+   * One start attempt. A failure keeps the adapter for a retry with backoff
+   * (permanent ones, a refused token or a bad answer, are not retried) and
+   * shows in status; it never stops the router (4.3).
+   */
+  private async startAdapter(adapter: Adapter): Promise<void> {
+    try {
+      await adapter.start(this.contextFor(adapter))
+    } catch (err) {
+      const attempts = (this.failedStarts.get(adapter)?.attempts ?? 0) + 1
+      const permanent = err instanceof AuthRevoked || err instanceof Invalid
+      const backoff = Math.min(START_RETRY_MS.first * 2 ** (attempts - 1), START_RETRY_MS.max)
+      this.failedStarts.set(adapter, {
+        detail: `failed to start: ${err instanceof Error ? err.message : String(err)}`, attempts,
+        retryAt: permanent || this.stopped ? null : this.now() + backoff,
+      })
+      this.log('error', 'adapter failed to start', { platform: adapter.platform, attempts, permanent, err })
+      return
+    }
+    this.failedStarts.delete(adapter)
+    if (this.stopped) {
+      await adapter.stop()
+      return
+    }
+    const account = adapter.account
+    this.adapters.set(account.workspace, adapter)
+    if (!this.accountState.has(account.workspace)) this.accountState.set(account.workspace, { state: 'up' })
+    const prev = this.repo.accounts.get(account.workspace)
+    this.repo.accounts.upsert({ ...account, connectedAt: this.now(), lastEventAt: prev?.lastEventAt ?? null })
+    const snapshot = this.snapshots.get(account.workspace) ?? this.repo.conversations.snapshotWatermarks(account.workspace)
+    // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5).
+    this.track(this.recoverUnknownPosts(adapter).then(() => this.catchUp(adapter, snapshot)))
+    // Items of this workspace that waited for its adapter can go out now.
+    this.pump()
+  }
+
+  /** Failed adapter starts whose backoff is over. */
+  private retryFailedStarts(): void {
+    for (const [adapter, f] of this.failedStarts) {
+      if (f.retryAt === null || f.retryAt > this.now()) continue
+      this.failedStarts.set(adapter, { ...f, retryAt: null })
+      this.track(this.startAdapter(adapter).then(() => this.scheduleTimers()))
+    }
   }
 
   async stop(): Promise<void> {
@@ -676,6 +714,7 @@ class CoreEngineImpl implements CoreEngine {
   // ------------------------------------------------------------------ timers
 
   runTimers(): void {
+    this.retryFailedStarts()
     const r = runDueTimers(this.repo, this.inbox, this.now(), this.detached)
     this.stranded += r.stranded.length
     for (const ref of r.due) this.emit({ type: 'remind', ref, why: 'defer_due' })
@@ -688,8 +727,10 @@ class CoreEngineImpl implements CoreEngine {
     this.cancelTimer?.()
     this.cancelTimer = null
     if (this.stopped) return
-    const at = nextDueAt(this.repo, this.detached)
-    if (at === null) return
+    const retries = [...this.failedStarts.values()].flatMap((f) => (f.retryAt === null ? [] : [f.retryAt]))
+    const due = [nextDueAt(this.repo, this.detached), ...retries].filter((t): t is number => t !== null)
+    if (due.length === 0) return
+    const at = Math.min(...due)
     this.cancelTimer = this.schedule(() => this.runTimers(), Math.max(0, at - this.now()))
   }
 
@@ -1245,7 +1286,7 @@ class CoreEngineImpl implements CoreEngine {
           ...(s.numConnections !== undefined && { numConnections: s.numConnections }),
           ...(s.catchup !== undefined && { catchup: s.catchup }),
         }
-      }),
+      }).concat(this.notStartedAccounts()),
       assistant: this.assistant && { sessionId: this.assistant.sessionId, attachedAt: this.assistant.attachedAt },
       paused: this.paused(),
       inbox: this.repo.inbox.countByState(),
@@ -1253,8 +1294,27 @@ class CoreEngineImpl implements CoreEngine {
       beyondLookback: this.beyondLookback,
       pendingDrafts: pending.length,
       staleDrafts: pending.filter((d) => isStale(d.createdAt, now, staleHours)).length,
-      warnings: [...this.warnings],
+      warnings: [...this.warnings, ...this.notStartedWarnings()],
     }
+  }
+
+  /**
+   * Stored accounts of a platform whose adapter failed to start, shown `down`
+   * (retrying) or `disabled` (not retried). Before start the adapter cannot
+   * say its workspace, so the stored rows stand in for it.
+   */
+  private notStartedAccounts(): RouterStatus['accounts'] {
+    return this.repo.accounts.list().flatMap(({ connectedAt: _c, lastEventAt: _l, ...account }) => {
+      if (this.adapters.has(account.workspace)) return []
+      const failed = [...this.failedStarts].find(([a]) => a.platform === account.platform)?.[1]
+      return failed ? [{ ...account, state: failed.retryAt === null ? 'disabled' as const : 'down' as const, detail: failed.detail }] : []
+    })
+  }
+
+  /** A failed start with no stored account to show it on (first run) becomes a warning. */
+  private notStartedWarnings(): string[] {
+    const shown = new Set(this.notStartedAccounts().map((a) => a.platform))
+    return [...this.failedStarts].filter(([a]) => !shown.has(a.platform)).map(([a, f]) => `${a.platform} adapter ${f.detail}`)
   }
 }
 
