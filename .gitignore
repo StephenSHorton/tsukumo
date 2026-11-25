@@ -6,3 +6,8 @@ dist/
 .DS_Store
 .venv/
 .watch/
+# v1 runtime state some checkouts still hold; v2 keeps state in $TSUKUMO_HOME.
+.hooks.json
+.hooks.json.*
+.ledger.json
+.ledger.json.*
