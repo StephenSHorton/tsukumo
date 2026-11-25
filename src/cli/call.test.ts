@@ -81,7 +81,7 @@ describe('call.ts process (4.4 CLI contract)', () => {
   function spawnCall(input: string) {
     return Bun.spawn([process.execPath, CALL], {
       stdin: new Blob([input]), stdout: 'pipe', stderr: 'pipe',
-      env: { ...process.env, TSUKUMO_HOME: t.home },
+      env: { ...process.env, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' }, // never the real Keychain
     })
   }
 

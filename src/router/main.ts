@@ -4,11 +4,11 @@
 
 import pkg from '../../package.json'
 import { ensureHome, request, routerPaths, tsukumoHome } from '../ipc/client.ts'
-import { checkEnvFileMode } from '../secrets.ts'
+import { checkEnvFileMode, openTokenStore } from '../secrets.ts'
 import { stderrLogger, type Logger } from './log.ts'
 import { startRouterServer } from './server.ts'
 import { acquireLock, pidExists } from './singleton.ts'
-import { createRouterDeps, type RouterDeps } from './wiring.ts'
+import { createRouterDeps, loadSlackAdapters, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
 
@@ -19,7 +19,7 @@ const LIVENESS_TIMEOUT_MS = 5_000
 
 export interface RunRouterOptions {
   home: string
-  deps: (ctx: { startedAt: number; log: Logger }) => RouterDeps
+  deps: (ctx: { log: Logger }) => RouterDeps
   log?: Logger
   now?: () => number
   /** Overrides idleMinutes (tests). */
@@ -63,7 +63,7 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   const startedAt = now()
   let deps: RouterDeps
   try {
-    deps = opts.deps({ startedAt, log })
+    deps = opts.deps({ log })
   } catch (err) {
     lock.release()
     throw err
@@ -83,6 +83,7 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
       try {
         await server.stop()
         await deps.engine.stop()
+        deps.close?.()
       } catch (err) {
         log('error', 'error while stopping', { err })
       } finally {
@@ -149,9 +150,11 @@ async function main(): Promise<void> {
   const home = tsukumoHome()
   let router: RunningRouter | null
   try {
+    const tokens = openTokenStore({ home, storeEnv: process.env.TSUKUMO_TOKEN_STORE })
     router = await runRouter({
       home,
-      deps: ({ startedAt, log }) => createRouterDeps({ home, version: ROUTER_VERSION, startedAt, log }),
+      deps: ({ log }) =>
+        createRouterDeps({ home, version: ROUTER_VERSION, log, loadAdapters: () => loadSlackAdapters(tokens, log) }),
     })
   } catch (err) {
     stderrLogger('error', 'router failed to start', err instanceof Error ? err : { err })

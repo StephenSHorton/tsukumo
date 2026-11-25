@@ -128,7 +128,7 @@ describe('attach.ts process', () => {
   test('starts the router on demand and prints only ndjson event lines', async () => {
     t = tempHome()
     const p = Bun.spawn([process.execPath, ATTACH, '--session', SID, '--cwd', '/home/x'], {
-      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home },
+      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' }, // never the real Keychain
     })
     running.push({ stop: () => p.kill() })
     const reader = (p.stdout as ReadableStream<Uint8Array>).getReader()
