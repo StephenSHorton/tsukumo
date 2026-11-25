@@ -1,0 +1,1 @@
+{"envelope_id":"env-private-0001","type":"events_api","payload":{"team_id":"T0123ABCD","type":"event_callback","event_id":"Ev0PRIVATE1","event_time":1700000200,"event":{"type":"message","channel":"G0222BBBB","user":"U0456OTHR","text":"plain message","ts":"1700000200.000300","event_ts":"1700000200.000300"}}}

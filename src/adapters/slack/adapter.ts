@@ -1,0 +1,389 @@
+// The Slack adapter (6.2): one per workspace, user token + Socket Mode, no bot.
+
+import { Invalid, RateLimited, TransientBeforeSend } from '../adapter.ts'
+import type { Adapter, AdapterContext, PostRequest } from '../adapter.ts'
+import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
+import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
+import { POST_METADATA_TYPE, catchUpRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
+import { Directory } from './directory.ts'
+import { authorIdOf, kindFromEvent, messageEvent, messageRef, msToTs, planEvent, toChatMessage, toPlain } from './normalize.ts'
+import type { RawEvent, RawMessage } from './normalize.ts'
+import { realClock } from './rate.ts'
+import type { Clock } from './rate.ts'
+import { emojiFromSlack, openSelfDm, slackReactionName } from './selfdm.ts'
+import { SocketModeClient, realScheduler } from './socket.ts'
+import type { Scheduler, SocketFactory } from './socket.ts'
+import { SlackApiError, SlackWeb } from './web.ts'
+import type { Fetch } from './web.ts'
+
+const SLACK_MAX_POST_CHARS = 3500
+const WRITE_TRIES = 3
+
+export interface SlackAdapterOptions {
+  /** `xapp-`, scope connections:write: only for apps.connections.open. */
+  appToken: string
+  /** `xoxp-`: everything else. */
+  userToken: string
+  fetch?: Fetch
+  connect?: SocketFactory
+  clock?: Clock
+  scheduler?: Scheduler
+  random?: () => number
+}
+
+interface Started {
+  ctx: AdapterContext
+  account: Account
+  teamId: string
+  selfUserId: string
+  selfDmChannel: string
+  socket: SocketModeClient
+}
+
+export class SlackAdapter implements Adapter {
+  readonly platform = 'slack' as const
+  readonly maxPostChars = SLACK_MAX_POST_CHARS
+  private readonly web: SlackWeb
+  private readonly directory: Directory
+  private readonly clock: Clock
+  private s: Started | null = null
+  /** Events are handled one at a time, in arrival order, off the socket's read path. */
+  private queue: Promise<void> = Promise.resolve()
+  /** Cleared if Slack refuses message metadata on a user-token post (14.1 verify item). */
+  private metadataAccepted = true
+
+  constructor(private readonly o: SlackAdapterOptions) {
+    this.clock = o.clock ?? realClock
+    this.web = new SlackWeb({ fetch: o.fetch ?? ((url, init) => fetch(url, init)), clock: this.clock })
+    this.directory = new Directory(this.web, o.userToken, this.clock)
+  }
+
+  get account(): Account {
+    return this.started().account
+  }
+
+  async start(ctx: AdapterContext): Promise<void> {
+    const auth = await this.web.retrying('auth.test', this.o.userToken)
+    const teamId = String(auth.team_id ?? '')
+    const selfUserId = String(auth.user_id ?? '')
+    if (!isValidId('slack', 'workspace', teamId) || !isValidId('slack', 'user', selfUserId)) {
+      throw new Invalid('auth.test returned no valid team and user id')
+    }
+    const selfDmChannel = await openSelfDm(this.web, this.o.userToken, selfUserId)
+    this.directory.selfDm = selfDmChannel
+    const workspace = `slack:${teamId}`
+    const account: Account = {
+      platform: 'slack',
+      workspace,
+      workspaceName: String(auth.team ?? teamId),
+      selfUserId,
+      selfDm: formatRef({ kind: 'conversation', platform: 'slack', workspaceId: teamId, conversationId: selfDmChannel }),
+    }
+    const socket = new SocketModeClient({
+      openUrl: async () => String((await this.web.call('apps.connections.open', this.o.appToken)).url),
+      connect: this.o.connect ?? ((url) => new WebSocket(url) as unknown as ReturnType<SocketFactory>),
+      clock: this.clock,
+      scheduler: this.o.scheduler ?? realScheduler,
+      random: this.o.random ?? Math.random,
+      onPayload: (p) => this.enqueue(p),
+      onConnection: (u) => ctx.emit({ type: 'connection', ...u }),
+      onGap: (since) => ctx.emit({ type: 'gap', workspace, since, why: 'reconnect' }),
+      log: (level, msg, data) => ctx.log(level, msg, data),
+    })
+    this.s = { ctx, account, teamId, selfUserId, selfDmChannel, socket }
+    await socket.start()
+  }
+
+  async stop(): Promise<void> {
+    if (!this.s) return
+    this.s.socket.stop()
+    this.s.ctx.emit({ type: 'connection', state: 'down', detail: 'stopped' })
+    await this.queue
+  }
+
+  async post(req: PostRequest): Promise<{ ref: string }> {
+    const s = this.started()
+    const channel = this.channelOf(req.conversation)
+    if (req.files && req.files.length > 0) throw new Invalid('outbound files are not supported yet (M2)')
+    if (req.text.length > this.maxPostChars) throw new Invalid(`text longer than ${this.maxPostChars} chars; the core splits it`)
+    const threadTs = await this.threadFor(channel, req)
+    const params: Record<string, unknown> = { channel, text: req.text, thread_ts: threadTs, unfurl_links: false }
+    const res = await this.writeRetrying(async () => {
+      if (!this.metadataAccepted) return this.web.call('chat.postMessage', this.o.userToken, params)
+      const withMeta = { ...params, metadata: { event_type: POST_METADATA_TYPE, event_payload: { id: req.postId } } }
+      try {
+        return await this.web.call('chat.postMessage', this.o.userToken, withMeta)
+      } catch (err) {
+        // An ok:false answer means nothing was posted, so sending again without metadata is safe.
+        if (!(err instanceof SlackApiError) || !err.slackError.includes('metadata')) throw err
+        s.ctx.log('warn', 'slack refused message metadata on a user-token post; posting without it', { error: err.slackError })
+        this.metadataAccepted = false
+        return this.web.call('chat.postMessage', this.o.userToken, params)
+      }
+    })
+    const ref = messageRef(s.teamId, String(res.channel ?? channel), String(res.ts ?? ''))
+    if (!ref) throw new Invalid('chat.postMessage returned no valid ts')
+    return { ref }
+  }
+
+  async update(ref: string, text: string): Promise<void> {
+    const { channel, ts } = this.ownPost(ref)
+    await this.web.retrying('chat.update', this.o.userToken, { channel, ts, text })
+  }
+
+  /** Removes one of our own posts (withdrawing a self-DM preview, 9.3). Any other target is refused before Slack. */
+  async delete(ref: string): Promise<void> {
+    const { channel, ts } = this.ownPost(ref)
+    try {
+      await this.web.retrying('chat.delete', this.o.userToken, { channel, ts })
+    } catch (err) {
+      if (!(err instanceof SlackApiError && err.slackError === 'message_not_found')) throw err
+    }
+  }
+
+  async react(ref: string, emoji: string, on: boolean): Promise<void> {
+    await this.setReaction(ref, emoji, on)
+  }
+
+  /**
+   * Adds or removes a reaction from the person's account. Resolves true when
+   * Slack changed something; false when the reaction was already there (the
+   * person's own 👀, which the core must not record as ours, 6.2) or already gone.
+   */
+  async setReaction(ref: string, emoji: string, on: boolean): Promise<boolean> {
+    const { channel, ts } = this.message(ref)
+    const method = on ? 'reactions.add' : 'reactions.remove'
+    try {
+      await this.writeRetrying(() => this.web.call(method, this.o.userToken, { channel, timestamp: ts, name: slackReactionName(emoji) }))
+      return true
+    } catch (err) {
+      if (err instanceof SlackApiError && (err.slackError === 'already_reacted' || err.slackError === 'no_reaction')) return false
+      throw err
+    }
+  }
+
+  async listConversations(): Promise<Conversation[]> {
+    const s = this.started()
+    const out: Conversation[] = []
+    for (const c of await conversationsRaw(this.web, this.o.userToken)) {
+      if (!isValidId('slack', 'conversation', c.id)) continue
+      const info = await this.directory.remember(c)
+      out.push(this.conversationOf(s, c.id, info))
+    }
+    return out
+  }
+
+  /** One conversation's kind and name (cached 1 h). */
+  async conversation(ref: string): Promise<Conversation> {
+    const s = this.started()
+    const channel = this.channelOf(ref)
+    return this.conversationOf(s, channel, await this.directory.conversation(channel))
+  }
+
+  async *history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {
+    const channel = this.channelOf(conversation)
+    yield* this.normalizeAll(channel, await historyRaw(this.web, this.o.userToken, channel, opts))
+  }
+
+  async *replies(thread: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {
+    const { channel, ts } = this.message(thread)
+    yield* this.normalizeAll(channel, await repliesRaw(this.web, this.o.userToken, channel, ts, opts))
+  }
+
+  /**
+   * Catch-up for one conversation (7.5 steps 3-4): messages after `oldest` and
+   * the new replies under returned roots whose `latest_reply` is newer, oldest
+   * first. Not in the Adapter contract: ChatMessage has no `latest_reply`.
+   */
+  async *catchUp(conversation: string, oldest: string, limit: number): AsyncIterable<ChatMessage> {
+    const channel = this.channelOf(conversation)
+    yield* this.normalizeAll(channel, await catchUpRaw(this.web, this.o.userToken, channel, oldest, limit))
+  }
+
+  async getMessage(ref: string): Promise<ChatMessage | null> {
+    const { channel, ts } = this.message(ref)
+    const raw = await this.rawMessage(channel, ts)
+    return raw ? this.normalizeOne(channel, raw) : null
+  }
+
+  async openSelfDm(): Promise<string> {
+    return this.account.selfDm as string
+  }
+
+  async findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number): Promise<string | null> {
+    const s = this.started()
+    const channel = this.channelOf(conversation)
+    const query = {
+      channel,
+      postId,
+      oldest: msToTs(since),
+      selfUserId: s.selfUserId,
+      metadataUnavailable: !this.metadataAccepted,
+      isRecorded: (ts: string) => {
+        const ref = messageRef(s.teamId, channel, ts)
+        return ref !== null && s.ctx.isOwnPost(ref)
+      },
+      ...(thread !== undefined && { threadTs: this.message(thread).ts }),
+    }
+    const ts = await findOwnPostTs(this.web, this.o.userToken, query)
+    return ts === null ? null : messageRef(s.teamId, channel, ts)
+  }
+
+  toPlain(text: string): string {
+    return toPlain(text, (id) => this.directory.cachedUserName(id), (id) => this.directory.cachedConversationName(id))
+  }
+
+  private started(): Started {
+    if (!this.s) throw new Error('slack adapter not started')
+    return this.s
+  }
+
+  private enqueue(payload: Record<string, unknown>): void {
+    const s = this.started()
+    this.queue = this.queue
+      .then(() => this.handle(s, payload))
+      .catch((err: unknown) => {
+        // The event is lost (already acked); later ones would move the watermark past it, so ask for catch-up.
+        s.ctx.log('error', 'slack event handling failed', { error: String(err) })
+        const at = Number(payload.event_time ?? 0)
+        s.ctx.emit({ type: 'gap', workspace: s.account.workspace, since: at > 0 ? at * 1000 : this.clock.now(), why: 'reconnect' })
+      })
+  }
+
+  private async handle(s: Started, payload: Record<string, unknown>): Promise<void> {
+    if (payload.type === 'app_rate_limited') {
+      // Slack's per-app event cap: events from that minute on were dropped (6.2 Reconnect).
+      const minute = Number(payload.minute_rate_limited ?? 0)
+      s.ctx.emit({ type: 'gap', workspace: s.account.workspace, since: minute > 0 ? minute * 1000 : this.clock.now(), why: 'rate_limited' })
+      return
+    }
+    const plan = planEvent((payload.event ?? {}) as RawEvent)
+    switch (plan.type) {
+      case 'ignore':
+        s.ctx.log('debug', `slack event ignored: ${plan.why}`)
+        return
+      case 'delete': {
+        const ref = messageRef(s.teamId, plan.channel, plan.ts)
+        if (ref) s.ctx.emit({ type: 'delete', eventId: plan.key, ref })
+        return
+      }
+      case 'reaction': {
+        const target = messageRef(s.teamId, plan.channel, plan.ts)
+        if (target) s.ctx.emit({ type: 'reaction', eventId: plan.key, added: true, userId: plan.user, emoji: emojiFromSlack(plan.reaction), target })
+        return
+      }
+      case 'message':
+      case 'edit': {
+        const ev = messageEvent(plan, {
+          teamId: s.teamId,
+          selfUserId: s.selfUserId,
+          kind: await this.kindOf(plan.channel, plan.raw.channel_type),
+          authorName: await this.authorName(plan.raw),
+        })
+        if (ev) s.ctx.emit(ev)
+      }
+    }
+  }
+
+  private async kindOf(channel: string, channelType?: string): Promise<ConversationKind> {
+    return kindFromEvent(channel, channelType, this.directory.selfDm) ?? (await this.directory.conversation(channel)).kind
+  }
+
+  private async authorName(m: RawMessage): Promise<string> {
+    if (m.user) return this.directory.userName(m.user)
+    return m.username ?? m.bot_profile?.name ?? authorIdOf(m)
+  }
+
+  private async normalizeOne(channel: string, raw: RawMessage): Promise<ChatMessage | null> {
+    const s = this.started()
+    return toChatMessage(raw, channel, { teamId: s.teamId, selfUserId: s.selfUserId, kind: await this.kindOf(channel), authorName: await this.authorName(raw) })
+  }
+
+  private async *normalizeAll(channel: string, raws: RawMessage[]): AsyncIterable<ChatMessage> {
+    for (const raw of raws) {
+      const msg = await this.normalizeOne(channel, raw)
+      if (msg) yield msg
+    }
+  }
+
+  /** One message by ts, a thread reply or not; null when Slack has no such message. */
+  private async rawMessage(channel: string, ts: string): Promise<RawMessage | null> {
+    try {
+      const res = await this.web.retrying('conversations.replies', this.o.userToken, { channel, ts, oldest: ts, latest: ts, inclusive: true, limit: 1, include_all_metadata: true })
+      return ((res.messages ?? []) as RawMessage[]).find((m) => m.ts === ts) ?? null
+    } catch (err) {
+      if (err instanceof SlackApiError && (err.slackError === 'thread_not_found' || err.slackError === 'message_not_found')) return null
+      throw err
+    }
+  }
+
+  /**
+   * Thread rule (6.2 Posting): an explicit thread wins; else reply in the
+   * `replyTo` message's thread if it has one; else start a thread under it in
+   * a channel or private channel; else (DM, group DM) post at the top level.
+   */
+  private async threadFor(channel: string, req: PostRequest): Promise<string | undefined> {
+    if (req.thread !== undefined) return this.messageIn(channel, req.thread)
+    if (req.replyTo === undefined) return undefined
+    const ts = this.messageIn(channel, req.replyTo)
+    const target = await this.rawMessage(channel, ts)
+    if (!target) throw new Invalid('the message being answered was not found')
+    if (target.thread_ts) return target.thread_ts
+    const kind = await this.kindOf(channel)
+    return kind === 'channel' || kind === 'private' ? ts : undefined
+  }
+
+  /** Posts retry only RateLimited and TransientBeforeSend (6.1); Unknown goes to the caller's 7.4 path. */
+  private async writeRetrying<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn()
+      } catch (err) {
+        const retriable = err instanceof RateLimited || err instanceof TransientBeforeSend
+        if (!retriable || attempt >= WRITE_TRIES) throw err
+        // A RateLimited call drained its bucket; the next call waits there.
+        if (err instanceof TransientBeforeSend) await this.clock.sleep(500 * attempt)
+      }
+    }
+  }
+
+  /** The 9.3 guard: chat.update / chat.delete only on refs in Tsukumo's own posts record. */
+  private ownPost(ref: string): { channel: string; ts: string } {
+    const target = this.message(ref)
+    if (!this.started().ctx.isOwnPost(ref)) throw new Invalid('refused: not a message Tsukumo posted')
+    return target
+  }
+
+  /** A conversation ref of this workspace → channel id. */
+  private channelOf(ref: string): string {
+    const p = parseRef(ref, 'conversation')
+    if (!p || p.platform !== 'slack' || p.workspaceId !== this.started().teamId) throw new Invalid('not a conversation ref of this Slack workspace')
+    return p.conversationId
+  }
+
+  /** A message ref of this workspace → channel and ts. */
+  private message(ref: string): { channel: string; ts: string } {
+    const p = parseRef(ref, 'message')
+    if (!p || p.platform !== 'slack' || p.workspaceId !== this.started().teamId) throw new Invalid('not a message ref of this Slack workspace')
+    return { channel: p.conversationId, ts: p.messageId }
+  }
+
+  /** A message ref that must be in `channel` → its ts. */
+  private messageIn(channel: string, ref: string): string {
+    const m = this.message(ref)
+    if (m.channel !== channel) throw new Invalid('message ref is in another conversation')
+    return m.ts
+  }
+
+  private conversationOf(s: Started, channel: string, info: { kind: ConversationKind; name: string; memberCount?: number }): Conversation {
+    const conv: Conversation = {
+      ref: formatRef({ kind: 'conversation', platform: 'slack', workspaceId: s.teamId, conversationId: channel }),
+      platform: 'slack',
+      workspace: s.account.workspace,
+      kind: info.kind,
+      name: info.name,
+    }
+    if (info.memberCount !== undefined) conv.memberCount = info.memberCount
+    return conv
+  }
+}

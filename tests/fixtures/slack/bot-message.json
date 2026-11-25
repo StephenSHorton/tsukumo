@@ -1,0 +1,1 @@
+{"envelope_id":"env-bot-0001","type":"events_api","payload":{"team_id":"T0123ABCD","type":"event_callback","event_id":"Ev0BOT0001","event_time":1700000300,"event":{"type":"message","subtype":"bot_message","channel":"C0456EFGH","channel_type":"channel","bot_id":"B0333CCCC","username":"Build Bot","text":"build passed","ts":"1700000300.000400","event_ts":"1700000300.000400"}}}

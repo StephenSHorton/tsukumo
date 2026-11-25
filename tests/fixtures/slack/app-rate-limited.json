@@ -1,0 +1,1 @@
+{"envelope_id":"env-ratelimit-0001","type":"events_api","payload":{"token":"fixture","type":"app_rate_limited","team_id":"T0123ABCD","minute_rate_limited":1700000760,"api_app_id":"A0FIXTURE1"}}
