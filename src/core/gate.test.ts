@@ -1,0 +1,149 @@
+import { describe, expect, test } from 'bun:test'
+import { decide } from './gate.ts'
+import type { Conversation, GateDecision, GateInput, Tier } from './types.ts'
+import type { TurnOrigin, WakeState } from '../ipc/protocol.ts'
+
+const WS = 'slack:T0123ABCD'
+const DM: Conversation = { ref: `${WS}/D0456EFGH`, platform: 'slack', workspace: WS, kind: 'dm', name: 'DM with Alice' }
+const CHAN: Conversation = { ref: `${WS}/C0456EFGH`, platform: 'slack', workspace: WS, kind: 'channel', name: '#general' }
+const OTHER: Conversation = { ref: `${WS}/D0999WXYZ`, platform: 'slack', workspace: WS, kind: 'dm', name: 'DM with Bob' }
+const SRC = `${DM.ref}/1700000100.000100`
+const WAKE_ID = 'w_K3J9Q2X7ZP4MVB6NA5R8T2W4YC'
+const SESSION = 'sess-assistant'
+
+const wakeOrigin: TurnOrigin = { kind: 'wake', wakeId: WAKE_ID }
+type Wake = NonNullable<GateInput['wake']>
+const wake = (over: Partial<Wake> = {}): Wake =>
+  ({ id: WAKE_ID, state: 'started', sessionId: SESSION, conversation: DM.ref, tier: 'auto', downgraded: false, ...over })
+
+type Over = Omit<Partial<GateInput>, 'req'> & { req?: Partial<GateInput['req']> }
+function input(over: Over = {}): GateInput {
+  const { req, ...rest } = over
+  return {
+    origin: wakeOrigin,
+    req: { conversation: DM, replyTo: SRC, text: 'Sure, here you go.', files: 0, needsApproval: false, allowDuplicate: false, ...req },
+    accountUp: true, isSelfDm: false, hasAgentReply: false, personRepliedAfter: false, sourceDeleted: false,
+    wake: wake(), appendedItemTier: null, sessionId: SESSION, resolvedTier: 'auto',
+    ...rest,
+  }
+}
+
+const posted: GateDecision = { result: 'posted' }
+const refused = (why: Extract<GateDecision, { result: 'refused' }>['why']): GateDecision => ({ result: 'refused', why })
+const draft = (why: string): GateDecision => ({ result: 'queued_draft', why })
+
+// One or more cases per row of 15.6, in order. Each case sets up exactly the
+// condition of its row on top of a baseline that would otherwise be posted.
+const rows: Array<[string, Over, GateDecision]> = [
+  ['baseline: own wake, own DM, tier auto', {}, posted],
+  ['1 self-DM target', { isSelfDm: true }, refused('self_dm')],
+  ['1 self-DM by conversation kind', { req: { conversation: { ...DM, kind: 'self_dm' } } }, refused('self_dm')],
+  ['1 invalid conversation ref', { req: { conversation: { ...DM, ref: 'slack:T0123ABCD/../etc' } } }, refused('invalid_ref')],
+  ['1 replyTo in another conversation', { req: { replyTo: `${OTHER.ref}/1700000100.000100` } }, refused('invalid_ref')],
+  ['1 replyTo not a message ref', { req: { replyTo: DM.ref } }, refused('invalid_ref')],
+  ['1 thread in another workspace', { req: { thread: 'slack:T0999WXYZ/D0456EFGH/1700000100.000100' } }, refused('invalid_ref')],
+  ['1 account not connected', { accountUp: false }, refused('not_connected')],
+  ['2 duplicate reply', { hasAgentReply: true }, refused('duplicate')],
+  ['2 allowDuplicate only counts for the person: wake', { hasAgentReply: true, req: { allowDuplicate: true } }, refused('duplicate')],
+  ['2 allowDuplicate by the person posts', { hasAgentReply: true, origin: { kind: 'person' }, req: { allowDuplicate: true } }, posted],
+  ['2 duplicate by the person without allowDuplicate', { hasAgentReply: true, origin: { kind: 'person' } }, refused('duplicate')],
+  ['2 duplicate wins over needs_approval', { hasAgentReply: true, req: { needsApproval: true } }, refused('duplicate')],
+  ['3 person replied wins over needs_approval', { personRepliedAfter: true, req: { needsApproval: true } }, refused('person_replied')],
+  ['3 person replied first (wake)', { personRepliedAfter: true }, refused('person_replied')],
+  ['3 person replied first (other)', { personRepliedAfter: true, origin: { kind: 'other' } }, refused('person_replied')],
+  ['3 person replied, origin person: allowed', { personRepliedAfter: true, origin: { kind: 'person' } }, posted],
+  ['3 source deleted, even for the person', { sourceDeleted: true, origin: { kind: 'person' } }, refused('deleted')],
+  ['4 needs_approval in a wake turn', { req: { needsApproval: true, reason: 'agrees to a date' } }, draft('needs approval: agrees to a date')],
+  ['4 needs_approval in a person turn', { origin: { kind: 'person' }, req: { needsApproval: true } }, draft('needs approval: no reason given')],
+  ['4a appended draft-tier item, person turn', { origin: { kind: 'person' }, appendedItemTier: 'draft' }, draft('tier draft: appended item')],
+  ['4a appended notify-tier item, wake turn', { appendedItemTier: 'notify' }, draft('tier notify: appended item')],
+  ['4a appended auto-tier item does not hold', { origin: { kind: 'person' }, appendedItemTier: 'auto' }, posted],
+  ['5 person turn posts', { origin: { kind: 'person' }, wake: null, resolvedTier: 'draft' }, posted],
+  ['6 other turn drafts', { origin: { kind: 'other' } }, draft('turn not started by a wake or the person')],
+  ['7 wake unknown', { wake: null }, draft('the wake for this turn is no longer active for this session')],
+  ['7 wake id differs from the turn', { wake: wake({ id: 'w_00000000000000000000000000' }) }, draft('the wake for this turn is no longer active for this session')],
+  ['7 wake not started (sent)', { wake: wake({ state: 'sent' }) }, draft('the wake for this turn is no longer active for this session')],
+  ['7 wake downgraded', { wake: wake({ downgraded: true }) }, draft('the wake for this turn is no longer active for this session')],
+  ['7 wake of another session (take-over)', { wake: wake({ sessionId: 'sess-old' }) }, draft('the wake for this turn is no longer active for this session')],
+  ['8 other conversation', { req: { conversation: OTHER, replyTo: `${OTHER.ref}/1700000100.000100` } }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 thread wake, post at top level', { wake: wake({ thread: SRC }) }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 top-level wake, post in an unrelated thread', { req: { thread: `${DM.ref}/1700000050.000100` } }, draft("needs approval: not the wake's conversation or thread")],
+  ['8 top-level wake, reply in the thread under the source', { req: { thread: SRC } }, posted],
+  ['8 thread wake, reply in that thread', { wake: wake({ thread: SRC }), req: { thread: SRC } }, posted],
+  ['9 resolved tier draft, wake tier auto', { resolvedTier: 'draft' }, draft('tier draft for DM with Alice')],
+  ['9 resolved tier auto, wake tier notify', { wake: wake({ tier: 'notify' }) }, draft('tier notify for DM with Alice')],
+  ['10 <!here>', { req: { text: 'heads up <!here>' } }, draft('needs approval: mentions a whole channel or group')],
+  ['10 <!channel|channel>', { req: { text: '<!channel|channel> deploy' } }, draft('needs approval: mentions a whole channel or group')],
+  ['10 user-group mention', { req: { text: 'cc <!subteam^S0123ABCD|@devs>' } }, draft('needs approval: mentions a whole channel or group')],
+  ['10 files', { req: { files: 1 } }, draft('needs approval: carries files')],
+  ['10 new top-level channel post', { wake: wake({ conversation: CHAN.ref }), req: { conversation: CHAN, replyTo: undefined } },
+    draft('needs approval: new top-level post in a channel')],
+  ['10 channel reply in the thread under the mention', {
+    wake: wake({ conversation: CHAN.ref }),
+    req: { conversation: CHAN, replyTo: `${CHAN.ref}/1700000100.000100`, thread: `${CHAN.ref}/1700000100.000100` },
+  }, posted],
+  ['11 top-level DM reply', { req: { replyTo: SRC, thread: undefined } }, posted],
+]
+
+describe('gate decision table (15.6, G1 rows)', () => {
+  for (const [name, over, expected] of rows) test(name, () => expect(decide(input(over))).toEqual(expected))
+})
+
+describe('Q14 lenient', () => {
+  test('an appended draft-tier item does not hold a person post', () => {
+    expect(decide(input({ origin: { kind: 'person' }, appendedItemTier: 'draft' }), { appendedKeepsTier: false })).toEqual(posted)
+  })
+})
+
+describe('Discord refs and escalations', () => {
+  const DWS = 'discord:123456789012345678'
+  const DCHAN: Conversation = { ref: `${DWS}/223456789012345678`, platform: 'discord', workspace: DWS, kind: 'channel', name: '#general' }
+  const dsrc = `${DWS}/223456789012345678/323456789012345678`
+  const base: Over = { wake: wake({ conversation: DCHAN.ref }), req: { conversation: DCHAN, replyTo: dsrc } }
+  test('a Discord reply (replyTo, no thread) is not a new top-level post', () => {
+    expect(decide(input(base))).toEqual(posted)
+  })
+  test('@everyone escalates', () => {
+    expect(decide(input({ ...base, req: { ...base.req, text: 'ping @everyone' } }))).toEqual(draft('needs approval: mentions a whole channel or group'))
+  })
+})
+
+// G1 full matrix: origin × tier × needs_approval × appended item. The expected
+// result is stated from the spec's prose, not from the function's branches.
+type OriginCase = { name: string; origin: TurnOrigin; wake: Wake | null; conversation: Conversation }
+const origins: OriginCase[] = [
+  { name: 'person', origin: { kind: 'person' }, wake: null, conversation: DM },
+  { name: 'wake own conversation', origin: wakeOrigin, wake: wake(), conversation: DM },
+  { name: 'wake other conversation', origin: wakeOrigin, wake: wake(), conversation: OTHER },
+  { name: 'wake unknown', origin: wakeOrigin, wake: null, conversation: DM },
+  ...(['expired', 'revoked', 'completed'] satisfies WakeState[]).map((state) =>
+    ({ name: `wake ${state}`, origin: wakeOrigin, wake: wake({ state }), conversation: DM })),
+  { name: 'wake downgraded', origin: wakeOrigin, wake: wake({ downgraded: true }), conversation: DM },
+  { name: 'other', origin: { kind: 'other' }, wake: null, conversation: DM },
+]
+const tiers: Tier[] = ['auto', 'draft', 'notify', 'ignore']
+
+function expectedResult(o: OriginCase, tier: Tier, needsApproval: boolean, appended: Tier | null): 'posted' | 'queued_draft' {
+  if (needsApproval) return 'queued_draft'
+  if (appended !== null && appended !== 'auto') return 'queued_draft'
+  if (o.name === 'person') return 'posted'
+  // Only the live wake, in its own conversation, at tier auto, posts.
+  return o.name === 'wake own conversation' && tier === 'auto' ? 'posted' : 'queued_draft'
+}
+
+describe('gate matrix (G1)', () => {
+  for (const o of origins) {
+    for (const tier of tiers) {
+      for (const needsApproval of [false, true]) {
+        for (const appended of [null, 'draft'] as const) {
+          test(`${o.name} · tier ${tier} · needs_approval ${needsApproval} · appended ${appended ?? 'none'}`, () => {
+            const replyTo = `${o.conversation.ref}/1700000100.000100`
+            const w = o.wake && { ...o.wake, tier }
+            const d = decide(input({ origin: o.origin, wake: w, resolvedTier: tier, appendedItemTier: appended, req: { conversation: o.conversation, replyTo, needsApproval } }))
+            expect(d.result).toBe(expectedResult(o, tier, needsApproval, appended))
+          })
+        }
+      }
+    }
+  }
+})

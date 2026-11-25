@@ -1,0 +1,179 @@
+// A scripted adapter for tests (design v2, section 12.1). Tests push
+// NormalizedEvents through it, seed conversations and messages, and read back
+// every post/update/react call. A post can be held open so a test emits the
+// echo before post() returns (A1, G7), and can fail before or after it lands
+// (R20). No timers: everything is driven by the test.
+
+import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
+import type { Adapter, AdapterContext, PostRequest } from './adapter.ts'
+import { Invalid, Unknown } from './adapter.ts'
+import { compareMessageIds, parseRef } from '../core/refs.ts'
+
+export interface FakePost { req: PostRequest; ref: string; at: number }
+
+/** How the next post() behaves. */
+export type PostScript =
+  /** Throws this error before anything is recorded (e.g. RateLimited, TransientBeforeSend). */
+  | { kind: 'fail_before'; error: Error }
+  /** Records the post, then throws Unknown: it landed, the caller cannot tell (R20). */
+  | { kind: 'fail_after' }
+  /** Records the post, then waits for `release()` before returning. */
+  | { kind: 'hold' }
+
+export interface HeldPost {
+  ref: string
+  req: PostRequest
+  release(): void
+}
+
+export class FakeAdapter implements Adapter {
+  readonly platform: Platform
+  readonly account: Account
+  readonly maxPostChars: number
+
+  readonly posts: FakePost[] = []
+  readonly updates: Array<{ ref: string; text: string }> = []
+  readonly reactions: Array<{ ref: string; emoji: string; on: boolean }> = []
+  readonly calls = { history: 0, replies: 0, getMessage: 0, listConversations: 0 }
+  started = false
+
+  private ctx: AdapterContext | null = null
+  private readonly conversations: Conversation[] = []
+  private readonly messages = new Map<string, ChatMessage>()
+  private readonly scripts: PostScript[] = []
+  private readonly held: HeldPost[] = []
+  private readonly heldWaiters: Array<(h: HeldPost) => void> = []
+  private seq = 0
+
+  constructor(account: Account, opts: { maxPostChars?: number } = {}) {
+    this.platform = account.platform
+    this.account = account
+    this.maxPostChars = opts.maxPostChars ?? 3_500
+  }
+
+  // --- test controls ---
+
+  seedConversation(c: Conversation): void {
+    this.conversations.push(c)
+  }
+
+  seedMessage(m: ChatMessage): void {
+    this.messages.set(m.ref, m)
+  }
+
+  /** Scripts the next post() calls, in order. Unscripted posts succeed at once. */
+  scriptPost(s: PostScript): void {
+    this.scripts.push(s)
+  }
+
+  /** Resolves with the next held post once post() has recorded it. */
+  nextHeld(): Promise<HeldPost> {
+    const h = this.held.shift()
+    if (h) return Promise.resolve(h)
+    return new Promise((resolve) => this.heldWaiters.push(resolve))
+  }
+
+  /** Pushes an event to the core, as the platform would. */
+  emit(ev: NormalizedEvent): void {
+    if (!this.ctx) throw new Error('fake adapter not started')
+    this.ctx.emit(ev)
+  }
+
+  // --- Adapter ---
+
+  async start(ctx: AdapterContext): Promise<void> {
+    this.ctx = ctx
+    this.started = true
+    ctx.emit({ type: 'connection', state: 'up' })
+  }
+
+  async stop(): Promise<void> {
+    this.started = false
+    this.ctx?.emit({ type: 'connection', state: 'down' })
+    this.ctx = null
+  }
+
+  async post(req: PostRequest): Promise<{ ref: string }> {
+    const script = this.scripts.shift()
+    if (script?.kind === 'fail_before') throw script.error
+    if (parseRef(req.conversation, 'conversation') === null) throw new Invalid('invalid conversation ref')
+    const ref = `${req.conversation}/${this.mintId()}`
+    this.posts.push({ req, ref, at: this.ctx?.now() ?? 0 })
+    if (script?.kind === 'fail_after') throw new Unknown('connection lost after send')
+    if (script?.kind === 'hold') await this.hold(ref, req)
+    return { ref }
+  }
+
+  async update(ref: string, text: string): Promise<void> {
+    if (!this.ctx?.isOwnPost(ref)) throw new Invalid('not our own post')
+    this.updates.push({ ref, text })
+  }
+
+  async react(ref: string, emoji: string, on: boolean): Promise<void> {
+    this.reactions.push({ ref, emoji, on })
+  }
+
+  async listConversations(): Promise<Conversation[]> {
+    this.calls.listConversations++
+    return [...this.conversations]
+  }
+
+  async *history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {
+    this.calls.history++
+    yield* this.select((m) => m.conversation === conversation && (m.thread === undefined || m.thread === m.ref), opts)
+  }
+
+  async *replies(thread: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {
+    this.calls.replies++
+    yield* this.select((m) => m.ref === thread || m.thread === thread, opts)
+  }
+
+  async getMessage(ref: string): Promise<ChatMessage | null> {
+    this.calls.getMessage++
+    return this.messages.get(ref) ?? null
+  }
+
+  async openSelfDm(): Promise<string> {
+    if (!this.account.selfDm) throw new Invalid('no self-DM')
+    return this.account.selfDm
+  }
+
+  async findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number): Promise<string | null> {
+    const hit = this.posts.find((p) =>
+      p.req.conversation === conversation && p.req.thread === thread && p.req.postId === postId && p.at >= since)
+    return hit?.ref ?? null
+  }
+
+  toPlain(text: string): string {
+    return text
+  }
+
+  // --- internals ---
+
+  /** A fresh, valid message id: a Slack ts or a Discord snowflake. */
+  private mintId(): string {
+    this.seq++
+    return this.platform === 'slack' ? `${1_800_000_000 + this.seq}.000100` : String(300_000_000_000_000_000n + BigInt(this.seq))
+  }
+
+  private hold(ref: string, req: PostRequest): Promise<void> {
+    return new Promise((release) => {
+      const h: HeldPost = { ref, req, release: () => release() }
+      const waiter = this.heldWaiters.shift()
+      if (waiter) waiter(h)
+      else this.held.push(h)
+    })
+  }
+
+  private select(pred: (m: ChatMessage) => boolean, opts: { oldest?: string; limit: number }): ChatMessage[] {
+    const after = (m: ChatMessage): boolean => {
+      if (opts.oldest === undefined) return true
+      const id = parseRef(m.ref, 'message')?.messageId
+      return id !== undefined && compareMessageIds(this.platform, id, opts.oldest) > 0
+    }
+    return [...this.messages.values()]
+      .filter((m) => pred(m) && after(m))
+      .sort((a, b) => a.at - b.at)
+      .slice(0, opts.limit)
+  }
+}
