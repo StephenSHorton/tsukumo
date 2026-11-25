@@ -1,0 +1,332 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { statSync } from 'node:fs'
+import { request } from '../ipc/client.ts'
+import type { OpResult, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
+import { hashSecret, memorySessionSecrets, verifySecret } from './person-op.ts'
+import { startRouterServer, type RouterServer, type RouterServerOptions } from './server.ts'
+import { fakeEngine, memoryLog, tempHome, waitFor, type FakeEngine, type TempHome } from './testkit.ts'
+
+const SID = 'sess-0001'
+const OTHER = 'sess-0002'
+
+let t: TempHome
+let server: RouterServer | undefined
+afterEach(async () => {
+  await server?.stop()
+  server = undefined
+  t?.cleanup()
+})
+
+interface Harness { engine: FakeEngine; lines: string[]; stops: number[]; activity: number[] }
+
+function start(over: Partial<RouterServerOptions> = {}, ready = true): Harness {
+  t = tempHome()
+  const h: Harness = { engine: fakeEngine(), lines: [], stops: [], activity: [] }
+  const { log, lines } = memoryLog()
+  h.lines = lines
+  server = startRouterServer({
+    sock: t.paths.sock, engine: h.engine, secrets: memorySessionSecrets(), log, now: Date.now,
+    version: '2.0.0-test', startedAt: 123,
+    onActivity: () => void h.activity.push(Date.now()),
+    onStop: () => void h.stops.push(Date.now()),
+    ...over,
+  })
+  if (ready) server.setReady()
+  return h
+}
+
+async function probe(): Promise<{ pid: number } | null> {
+  const res = await request(t.paths.sock, 'GET', '/status', undefined)
+  return res.ok ? ((await res.json()) as { pid: number }) : null
+}
+
+async function op(body: unknown): Promise<OpResult & { data?: any }> {
+  const res = await request(t.paths.sock, 'POST', '/op', body)
+  return res.json() as Promise<OpResult & { data?: any }>
+}
+
+async function register(sessionId = SID, previous?: { sessionId: string; secret: string }): Promise<string> {
+  const r = await op({ op: 'register_session', sessionId, cwd: '/home/x', ...(previous ? { previous } : {}) })
+  expect(r.ok).toBe(true)
+  return r.data.secret as string
+}
+
+/** Opens an attach stream and collects its events. */
+function attach(sessionId = SID) {
+  const abort = new AbortController()
+  const events: RouterToAssistant[] = []
+  let ended = false
+  const ready = request(t.paths.sock, 'POST', '/attach',
+    { sessionId, role: 'assistant', cwd: '/home/x', pid: 1, modVersion: 't' }, abort.signal)
+  const done = ready.then(async (res) => {
+    if (res.status !== 200) return res
+    const decoder = new TextDecoder()
+    let buf = ''
+    try {
+      for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
+        buf += decoder.decode(chunk, { stream: true })
+        let nl: number
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          events.push(JSON.parse(buf.slice(0, nl)))
+          buf = buf.slice(nl + 1)
+        }
+      }
+    } catch {
+      // aborted
+    }
+    ended = true
+    return res
+  })
+  return { events, ready, done, abort, isEnded: () => ended }
+}
+
+describe('endpoints (4.4)', () => {
+  test('GET /status answers with the router pid, not the engine one', async () => {
+    start()
+    const res = await request(t.paths.sock, 'GET', '/status', undefined)
+    const s = (await res.json()) as RouterStatus
+    expect(s.pid).toBe(process.pid)
+    expect(s.version).toBe('2.0.0-test')
+    expect(s.startedAt).toBe(123)
+  })
+
+  test('the socket file is mode 600', () => {
+    start()
+    expect(statSync(t.paths.sock).mode & 0o777).toBe(0o600)
+  })
+
+  test('POST /op validates before the engine sees anything', async () => {
+    const h = start()
+    expect(await op({ op: 'nope', sessionId: SID })).toMatchObject({ ok: false, error: 'unknown_op' })
+    const res = await fetch('http://router/op', { unix: t.paths.sock, method: 'POST', body: '{not json' })
+    expect(res.status).toBe(400)
+    expect(h.engine.ops).toHaveLength(0)
+  })
+
+  test('bodies over 256 KB are refused (4.4)', async () => {
+    const h = start()
+    const big = { op: 'send_as_me', sessionId: SID, text: 'x'.repeat(300 * 1024) }
+    const res = await request(t.paths.sock, 'POST', '/op', big)
+    expect(res.status).toBe(413)
+    expect(h.engine.ops).toHaveLength(0)
+  })
+
+  test('valid ops reach the engine and count as activity', async () => {
+    const h = start()
+    h.engine.respond = () => ({ ok: true, data: [] })
+    expect(await op({ op: 'list_sessions', sessionId: SID })).toEqual({ ok: true, data: [] })
+    expect(h.engine.ops.map((o) => o.op)).toEqual(['list_sessions'])
+    expect(h.activity.length).toBeGreaterThan(0)
+  })
+
+  test('an engine throw becomes {ok:false,error:"internal"} and the log is redacted', async () => {
+    const h = start()
+    const token = 'xox' + 'p-1-2-secret'
+    h.engine.respond = () => {
+      throw new Error(`exploded with ${token}`)
+    }
+    expect(await op({ op: 'list_sessions', sessionId: SID })).toEqual({ ok: false, error: 'internal' })
+    expect(h.lines.join('')).toContain('exploded')
+    expect(h.lines.join('')).not.toContain(token)
+  })
+
+  test('before the engine has started: status answers the pid, ops and attach wait', async () => {
+    const h = start({}, false)
+    expect((await probe())?.pid).toBe(process.pid)
+    expect(await op({ op: 'list_sessions', sessionId: SID })).toEqual({ ok: false, error: 'starting' })
+    expect((await attach().ready).status).toBe(503)
+    expect(h.engine.ops.filter((o) => o.op !== 'status')).toHaveLength(0)
+  })
+
+  test('an engine whose status throws still lets /status report the pid', async () => {
+    const h = start()
+    h.engine.op = async () => {
+      throw new Error('not ready')
+    }
+    const res = await request(t.paths.sock, 'GET', '/status', undefined)
+    expect(res.status).toBe(503)
+    expect(((await res.json()) as { pid: number }).pid).toBe(process.pid)
+  })
+
+  test('POST /stop calls onStop', async () => {
+    const h = start()
+    await request(t.paths.sock, 'POST', '/stop', undefined)
+    await waitFor(() => h.stops.length === 1)
+  })
+})
+
+describe('person-op secret (9.3, A7, G4)', () => {
+  test('register_session returns a fresh random secret; the engine never chooses it', async () => {
+    const h = start()
+    h.engine.respond = () => ({ ok: true, data: { secret: 'engine-made', isAssistant: false, status: {} } })
+    const a = await register()
+    const b = await register()
+    expect(a).not.toBe('engine-made')
+    expect(a.length).toBeGreaterThanOrEqual(32)
+    expect(a).not.toBe(b)
+  })
+
+  test('person ops pass only with the current secret and via', async () => {
+    const h = start()
+    h.engine.respond = (req) => (req.op === 'register_session'
+      ? { ok: true, data: { secret: '', isAssistant: false, status: {} } }
+      : { ok: true, data: { paused: true } })
+    const old = await register()
+    const current = await register()
+    const req = { op: 'set_paused', sessionId: SID, paused: true }
+
+    expect(await op(req)).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await op({ ...req, person: { secret: old, via: 'command' } })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await op({ ...req, person: { secret: 'guess', via: 'command' } })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await op({ ...req, person: { secret: current } })).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(await op({ ...req, sessionId: OTHER, person: { secret: current, via: 'pane' } })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(h.engine.ops.filter((o) => o.op === 'set_paused')).toHaveLength(0)
+
+    expect(await op({ ...req, person: { secret: current, via: 'pane' } })).toEqual({ ok: true, data: { paused: true } })
+    expect(h.engine.ops.filter((o) => o.op === 'set_paused')).toHaveLength(1)
+  })
+
+  test('every person-only op is gated', async () => {
+    const h = start()
+    const ref = 'slack:T0123ABCD/D0456EFGH/1700000000.000100'
+    const reqs = [
+      { op: 'decide_draft', draftId: 'd_1', action: 'send' },
+      { op: 'designate_assistant' },
+      { op: 'release_assistant' },
+      { op: 'set_paused', paused: false },
+      { op: 'inbox_action', ref, action: 'dismiss' },
+      { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
+      { op: 'set_setting', key: 'idleMinutes', value: 5 },
+    ]
+    for (const r of reqs) expect(await op({ ...r, sessionId: SID })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(h.engine.ops).toHaveLength(0)
+  })
+
+  test('previous is forwarded only when its secret matches (8.4 session.end)', async () => {
+    const h = start()
+    h.engine.respond = () => ({ ok: true, data: { secret: '', isAssistant: true, status: {} } })
+    const oldSecret = await register('old-session')
+    await register(SID, { sessionId: 'old-session', secret: 'wrong' })
+    await register(SID, { sessionId: 'old-session', secret: oldSecret })
+    const regs = h.engine.ops.filter((o) => o.op === 'register_session')
+    expect(regs.map((r) => 'previous' in r)).toEqual([false, false, true])
+  })
+
+  test('verifySecret compares hashes; a replaced hash refuses the old secret', () => {
+    const s = memorySessionSecrets()
+    expect(verifySecret(s, SID, 'a')).toBe(false)
+    s.set(SID, hashSecret('a'))
+    expect(verifySecret(s, SID, 'a')).toBe(true)
+    s.set(SID, hashSecret('b'))
+    expect(verifySecret(s, SID, 'a')).toBe(false)
+  })
+})
+
+describe('attach stream (4.3)', () => {
+  test('first line is hello, then engine events; an engine hello is not repeated', async () => {
+    const h = start()
+    const a = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    h.engine.emit(SID, { type: 'hello', routerVersion: 'x', accounts: [], warnings: [] })
+    h.engine.emit(SID, { type: 'warning', text: 'second machine' })
+    await waitFor(() => a.events.length === 2)
+    expect(a.events[0]).toMatchObject({ type: 'hello', routerVersion: '2.0.0-test' })
+    expect(a.events[1]).toEqual({ type: 'warning', text: 'second machine' })
+    expect(server!.assistantAttached()).toBe(true)
+    a.abort.abort()
+  })
+
+  test('a second session gets 409 assistant_attached naming the holder', async () => {
+    const h = start()
+    const first = attach(SID)
+    await waitFor(() => h.engine.attaches.length === 1)
+    const res = await attach(OTHER).ready
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'assistant_attached', sessionId: SID })
+    first.abort.abort()
+  })
+
+  test('two sessions attaching at once: exactly one wins', async () => {
+    const h = start()
+    const a = attach(SID)
+    const b = attach(OTHER)
+    const codes = [(await a.ready).status, (await b.ready).status].sort()
+    expect(codes).toEqual([200, 409])
+    expect(h.engine.attaches).toHaveLength(1)
+    a.abort.abort()
+    b.abort.abort()
+  })
+
+  test('an engine that refuses attach answers 409', async () => {
+    const h = start()
+    h.engine.refuseAttach = true
+    expect((await attach().ready).status).toBe(409)
+    expect(server!.assistantAttached()).toBe(false)
+  })
+
+  test('the same session re-attaching replaces its old stream', async () => {
+    const h = start()
+    const first = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    const second = attach()
+    await waitFor(() => h.engine.attaches.length === 2)
+    await first.done
+    expect(first.isEnded()).toBe(true)
+    expect(h.engine.streamClosed).toEqual([SID])
+    expect(second.isEnded()).toBe(false)
+    second.abort.abort()
+  })
+
+  test('detached from the engine is the last line; the stream closes without a second detach', async () => {
+    const h = start()
+    const a = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    h.engine.emit(SID, { type: 'detached', why: 'taken_over' })
+    await a.done
+    expect(a.events.at(-1)).toEqual({ type: 'detached', why: 'taken_over' })
+    expect(h.engine.streamClosed).toEqual([])
+    expect(h.engine.detaches).toEqual([])
+    expect(server!.assistantAttached()).toBe(false)
+  })
+
+  test('the client going away detaches as stream_closed, once', async () => {
+    const h = start()
+    const a = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    a.abort.abort()
+    await waitFor(() => h.engine.streamClosed.length === 1)
+    await Bun.sleep(50)
+    expect(h.engine.streamClosed).toEqual([SID])
+    expect(server!.assistantAttached()).toBe(false)
+  })
+
+  test('the router pings every heartbeat', async () => {
+    const h = start({ heartbeatMs: 30, silenceMs: 10_000 })
+    const a = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    await waitFor(() => a.events.filter((e) => e.type === 'ping').length >= 2)
+    a.abort.abort()
+  })
+
+  test('silence from attach.ts detaches as heartbeat (R16); ping ops keep it alive', async () => {
+    const h = start({ heartbeatMs: 1_000, silenceMs: 150 })
+    const a = attach()
+    await waitFor(() => h.engine.attaches.length === 1)
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(50)
+      await op({ op: 'ping', sessionId: SID })
+    }
+    expect(h.engine.detaches).toEqual([])
+    await waitFor(() => h.engine.detaches.length === 1)
+    expect(h.engine.detaches).toEqual([{ sessionId: SID, why: 'heartbeat' }])
+    await a.done
+    expect(h.engine.streamClosed).toEqual([])
+    expect(server!.assistantAttached()).toBe(false)
+  })
+
+  test('a malformed attach body is refused', async () => {
+    start()
+    const res = await request(t.paths.sock, 'POST', '/attach', { sessionId: SID, role: 'tools' })
+    expect(res.status).toBe(400)
+  })
+})

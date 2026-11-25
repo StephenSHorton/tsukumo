@@ -1,0 +1,127 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { chmodSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  checkEnvFileMode, EnvFileModeError, envName, envTokenStore, keychainAccount, keychainTokenStore, openTokenStore,
+  parseEnv, redact, type SecurityRunner,
+} from './secrets.ts'
+import { tempHome, type TempHome } from './router/testkit.ts'
+
+// Fake token values are built by concatenation so secret scanners don't flag them.
+const FAKE_USER = 'xox' + 'p-1111-2222-abcdef'
+const FAKE_APP = 'xa' + 'pp-1-A0123-4567-abcdef'
+
+let t: TempHome
+afterEach(() => t?.cleanup())
+
+function writeEnv(text: string, mode: number): void {
+  const path = join(t.home, '.env')
+  writeFileSync(path, text)
+  chmodSync(path, mode)
+}
+
+describe('names', () => {
+  test('Keychain accounts and env names are keyed by team id (9.1, 10.3)', () => {
+    expect(keychainAccount({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe('slack-user-token:T0123ABCD')
+    expect(keychainAccount({ kind: 'discord-token' })).toBe('discord-token')
+    expect(envName({ kind: 'slack-app-token', teamId: 'T0123ABCD' })).toBe('SLACK_APP_TOKEN_T0123ABCD')
+    expect(envName({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe('SLACK_USER_TOKEN_T0123ABCD')
+    expect(envName({ kind: 'discord-token' })).toBe('DISCORD_TOKEN')
+  })
+
+  test('a malformed team id never reaches a Keychain or env name', () => {
+    expect(() => keychainAccount({ kind: 'slack-user-token', teamId: 'T1 -w' })).toThrow()
+    expect(() => envName({ kind: 'slack-app-token', teamId: '../x' })).toThrow()
+  })
+})
+
+describe('.env store', () => {
+  test('parseEnv handles comments, quotes and export', () => {
+    const m = parseEnv('# c\n\nexport A=1\nB="two words"\nC=\'3\'\nnot a line\n')
+    expect([...m]).toEqual([['A', '1'], ['B', 'two words'], ['C', '3']])
+  })
+
+  test('reads tokens and lists Slack teams', async () => {
+    t = tempHome()
+    writeEnv(`SLACK_USER_TOKEN_T0123ABCD=${FAKE_USER}\nSLACK_APP_TOKEN_T0123ABCD=${FAKE_APP}\nSLACK_USER_TOKEN_bad-id=x\n`, 0o600)
+    const store = envTokenStore(t.home)
+    expect(await store.get({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe(FAKE_USER)
+    expect(await store.get({ kind: 'slack-app-token', teamId: 'T0123ABCD' })).toBe(FAKE_APP)
+    expect(await store.get({ kind: 'discord-token' })).toBeNull()
+    expect(await store.slackTeams()).toEqual(['T0123ABCD'])
+  })
+
+  test('no .env file means no tokens', async () => {
+    t = tempHome()
+    expect(await envTokenStore(t.home).slackTeams()).toEqual([])
+  })
+
+  test('refuses a group- or world-readable .env (9.1)', async () => {
+    t = tempHome()
+    writeEnv(`SLACK_USER_TOKEN_T0123ABCD=${FAKE_USER}\n`, 0o644)
+    expect(() => checkEnvFileMode(t.home)).toThrow(EnvFileModeError)
+    await expect(envTokenStore(t.home).get({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).rejects.toThrow(EnvFileModeError)
+    chmodSync(join(t.home, '.env'), 0o640)
+    expect(() => checkEnvFileMode(t.home)).toThrow(EnvFileModeError)
+    chmodSync(join(t.home, '.env'), 0o600)
+    expect(() => checkEnvFileMode(t.home)).not.toThrow()
+  })
+})
+
+describe('Keychain store', () => {
+  function runner(answers: Record<string, { code: number; stdout: string }>): { run: SecurityRunner; calls: string[][] } {
+    const calls: string[][] = []
+    return {
+      calls,
+      run: async (args) => {
+        calls.push(args)
+        return answers[args[0]!] ?? { code: 44, stdout: '' }
+      },
+    }
+  }
+
+  test('reads one item by service and account', async () => {
+    const r = runner({ 'find-generic-password': { code: 0, stdout: `${FAKE_USER}\n` } })
+    const store = keychainTokenStore(r.run)
+    expect(await store.get({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe(FAKE_USER)
+    expect(r.calls[0]).toEqual(['find-generic-password', '-s', 'tsukumo', '-a', 'slack-user-token:T0123ABCD', '-w'])
+  })
+
+  test('a missing item is null', async () => {
+    expect(await keychainTokenStore(runner({}).run).get({ kind: 'discord-token' })).toBeNull()
+  })
+
+  test('lists teams from attributes of tsukumo items only', async () => {
+    const dump = [
+      'keychain: "/x"\nattributes:\n    "acct"<blob>="slack-user-token:T0123ABCD"\n    "svce"<blob>="tsukumo"\n',
+      'keychain: "/x"\nattributes:\n    "acct"<blob>="slack-user-token:T0999ZZZZ"\n    "svce"<blob>="other"\n',
+      'keychain: "/x"\nattributes:\n    "acct"<blob>="slack-app-token:T0456EFGH"\n    "svce"<blob>="tsukumo"\n',
+    ].join('')
+    const r = runner({ 'dump-keychain': { code: 0, stdout: dump } })
+    expect(await keychainTokenStore(r.run).slackTeams()).toEqual(['T0123ABCD'])
+    expect(r.calls[0]).toEqual(['dump-keychain'])
+  })
+})
+
+describe('openTokenStore', () => {
+  test('defaults to the Keychain on macOS and .env elsewhere (10.3)', () => {
+    expect(openTokenStore({ home: '/h', platform: 'darwin', run: async () => ({ code: 1, stdout: '' }) }).backend).toBe('keychain')
+    expect(openTokenStore({ home: '/h', platform: 'linux' }).backend).toBe('env')
+    expect(openTokenStore({ home: '/h', platform: 'darwin', storeEnv: 'env' }).backend).toBe('env')
+    expect(() => openTokenStore({ home: '/h', platform: 'linux', storeEnv: 'keychain' })).toThrow()
+    expect(() => openTokenStore({ home: '/h', storeEnv: 'vault' })).toThrow()
+  })
+})
+
+describe('redact', () => {
+  test('masks Slack and Discord token shapes (9.1)', () => {
+    const discord = 'M' + 'TIzNDU2Nzg5MDEyMzQ1Njc4OTA.GabcDE.' + 'a'.repeat(30)
+    const out = redact(`user ${FAKE_USER} app ${FAKE_APP} bot ${'xox' + 'b-99-abc'} discord ${discord} end`)
+    expect(out).toBe('user [redacted] app [redacted] bot [redacted] discord [redacted] end')
+  })
+
+  test('leaves ordinary text alone', () => {
+    const text = 'slack:T0123ABCD/C0456EFGH/1700000000.000100 posted by U0789XYZ'
+    expect(redact(text)).toBe(text)
+  })
+})

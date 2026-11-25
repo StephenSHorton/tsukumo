@@ -1,0 +1,265 @@
+// HTTP over the router's unix socket (design v2, 4.3 and 4.4): status, the
+// assistant's attach stream with heartbeats, one-shot ops, stop.
+
+import { z } from 'zod'
+import type { Engine } from '../core/engine-api.ts'
+import type { Account } from '../core/types.ts'
+import {
+  IPC_LIMITS, type AttachRefused, type OpRequestOf, type OpResult, type RouterToAssistant,
+} from '../ipc/protocol.ts'
+import type { Logger } from './log.ts'
+import { dispatchOp, parseOpRequest, TEXT_CAPS, type OpHandlers } from './ops/index.ts'
+import { checkPersonOp, hashSecret, newSecret, verifySecret, type SessionSecrets } from './person-op.ts'
+
+export interface RouterServerOptions {
+  sock: string
+  engine: Engine
+  secrets: SessionSecrets
+  log: Logger
+  now: () => number
+  version: string
+  startedAt: number
+  /** Router → assistant ping interval (4.3). */
+  heartbeatMs?: number
+  /** Silence from attach.ts after which the assistant is detached (4.3). */
+  silenceMs?: number
+  /** Any op or attach: resets the idle-exit clock. */
+  onActivity: () => void
+  /** POST /stop. */
+  onStop: () => void
+}
+
+export interface RouterServer {
+  /** The engine has started: ops and attach are served from now on. */
+  setReady(): void
+  assistantAttached(): boolean
+  stop(): Promise<void>
+}
+
+const STOP_GRACE_MS = 1_000
+
+/** The session id the router uses for its own engine calls. */
+const ROUTER_SESSION = 'router'
+
+const attachSchema = z.object({
+  sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
+  role: z.literal('assistant'),
+  cwd: z.string().min(1).max(TEXT_CAPS.path),
+  pid: z.number().int().nonnegative(),
+  modVersion: z.string().max(TEXT_CAPS.short),
+}).strict()
+
+type CloseMode = 'stream_closed' | 'heartbeat' | 'engine_detached' | 'replaced' | 'router_stop'
+
+interface AttachStream {
+  sessionId: string
+  lastHeard: number
+  close(mode: CloseMode): void
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+export function startRouterServer(opts: RouterServerOptions): RouterServer {
+  const { engine, secrets, log, now } = opts
+  const heartbeatMs = opts.heartbeatMs ?? IPC_LIMITS.heartbeatMs
+  const silenceMs = opts.silenceMs ?? IPC_LIMITS.silenceMs
+  const streams = new Map<string, AttachStream>()
+  // The socket listens before the engine has started, so liveness checks see the pid at once (4.3).
+  let ready = false
+
+  async function status(): Promise<OpResult<'status'>> {
+    let r: OpResult<'status'>
+    try {
+      r = await engine.op({ op: 'status', sessionId: ROUTER_SESSION })
+    } catch (err) {
+      log('error', 'engine status failed', { err })
+      return { ok: false, error: 'internal' }
+    }
+    // Liveness checks compare this pid with the lock's, so the router answers it, not the engine.
+    return r.ok ? { ok: true, data: { ...r.data, pid: process.pid, startedAt: opts.startedAt, version: opts.version } } : r
+  }
+
+  const handlers: OpHandlers = {
+    status: () => status(),
+    ping: async (req) => {
+      const s = streams.get(req.sessionId)
+      if (s) s.lastHeard = now()
+      return { ok: true, data: {} }
+    },
+    register_session: async (req) => {
+      let forward: OpRequestOf<'register_session'> = req
+      if (req.previous && !verifySecret(secrets, req.previous.sessionId, req.previous.secret)) {
+        // Fail closed: the role does not carry over without the old secret.
+        log('warn', 'register_session: previous secret did not match; registering without it')
+        const { previous: _dropped, ...rest } = req
+        forward = rest
+      }
+      const r = await engine.op(forward)
+      if (!r.ok) return r
+      const secret = newSecret()
+      secrets.set(req.sessionId, hashSecret(secret))
+      return { ok: true, data: { ...r.data, secret } }
+    },
+  }
+
+  async function handleOp(req: Request): Promise<Response> {
+    opts.onActivity()
+    if (!ready) return json({ ok: false, error: 'starting' })
+    let body: unknown
+    try {
+      body = JSON.parse(await req.text())
+    } catch {
+      return json({ ok: false, error: 'invalid_request', detail: 'body is not JSON' }, 400)
+    }
+    const parsed = parseOpRequest(body)
+    if (!parsed.ok) return json({ ok: false, error: parsed.error, detail: parsed.detail })
+    const refusal = checkPersonOp(parsed.req, secrets)
+    if (refusal) {
+      log('warn', 'person-only op refused', { op: parsed.req.op })
+      return json(refusal)
+    }
+    try {
+      return json(await dispatchOp(parsed.req, engine, handlers))
+    } catch (err) {
+      log('error', 'op failed', { op: parsed.req.op, err })
+      return json({ ok: false, error: 'internal' })
+    }
+  }
+
+  async function handleAttach(req: Request): Promise<Response> {
+    opts.onActivity()
+    let parsed
+    try {
+      parsed = attachSchema.safeParse(JSON.parse(await req.text()))
+    } catch {
+      return json({ error: 'invalid_request' }, 400)
+    }
+    if (!parsed.success) return json({ error: 'invalid_request' }, 400)
+    if (!ready) return json({ error: 'starting' }, 503)
+    const { sessionId } = parsed.data
+    const st = await status()
+
+    // From here to streams.set nothing awaits, so two racing attaches can't both pass the guard.
+    for (const other of streams.values()) {
+      if (other.sessionId !== sessionId) return json({ error: 'assistant_attached', sessionId: other.sessionId } satisfies AttachRefused, 409)
+    }
+    streams.get(sessionId)?.close('replaced')
+    const accounts: Account[] = st.ok
+      ? st.data.accounts.map(({ platform, workspace, workspaceName, selfUserId, selfDm }) =>
+          ({ platform, workspace, workspaceName, selfUserId, ...(selfDm ? { selfDm } : {}) }))
+      : []
+    const hello: RouterToAssistant = {
+      type: 'hello', routerVersion: opts.version, accounts, warnings: st.ok ? st.data.warnings : [],
+    }
+
+    const encoder = new TextEncoder()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    let closed = false
+    let detachFromEngine: (() => void) | null = null
+    let pingTimer: ReturnType<typeof setInterval> | undefined
+    let silenceTimer: ReturnType<typeof setInterval> | undefined
+
+    const write = (e: RouterToAssistant): void => {
+      if (!closed) controller.enqueue(encoder.encode(JSON.stringify(e) + '\n'))
+    }
+
+    const entry: AttachStream = {
+      sessionId,
+      lastHeard: now(),
+      close(mode) {
+        if (closed) return
+        closed = true
+        clearInterval(pingTimer)
+        clearInterval(silenceTimer)
+        if (streams.get(sessionId) === entry) streams.delete(sessionId)
+        log('info', 'assistant stream closed', { mode })
+        if (mode === 'heartbeat') engine.detach(sessionId, 'heartbeat')
+        else if (mode !== 'engine_detached') detachFromEngine?.()
+        try {
+          controller.close()
+        } catch {
+          // already closed by the client
+        }
+      },
+    }
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+      cancel() {
+        entry.close('stream_closed')
+      },
+    })
+    write(hello)
+
+    try {
+      detachFromEngine = engine.attach(sessionId, (e) => {
+        // The router wrote hello already; the stream has exactly one.
+        if (e.type === 'hello') return
+        write(e)
+        if (e.type === 'detached') entry.close('engine_detached')
+      })
+    } catch (err) {
+      closed = true
+      log('warn', 'engine refused attach', { err })
+      const holder = st.ok ? st.data.assistant?.sessionId : undefined
+      return json({ error: 'assistant_attached', sessionId: holder ?? '' } satisfies AttachRefused, 409)
+    }
+    if (closed) return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } })
+
+    streams.set(sessionId, entry)
+    pingTimer = setInterval(() => write({ type: 'ping', at: now() }), heartbeatMs)
+    silenceTimer = setInterval(() => {
+      if (now() - entry.lastHeard >= silenceMs) entry.close('heartbeat')
+    }, Math.max(10, Math.min(heartbeatMs, silenceMs) / 3))
+    req.signal.addEventListener('abort', () => entry.close('stream_closed'))
+    log('info', 'assistant attached', { pid: parsed.data.pid, modVersion: parsed.data.modVersion })
+    return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } })
+  }
+
+  const previousUmask = process.umask(0o177)
+  let server: ReturnType<typeof Bun.serve>
+  try {
+    server = Bun.serve({
+      unix: opts.sock,
+      // Attach streams stay quiet up to a heartbeat; Bun's 10 s default would cut them.
+      // Bun's types omit idleTimeout for unix sockets, but Bun 1.4 honours it there.
+      ...({ idleTimeout: 0 } as object),
+      maxRequestBodySize: IPC_LIMITS.maxRequestBytes,
+      async fetch(req) {
+        const path = new URL(req.url).pathname
+        if (req.method === 'GET' && path === '/status') {
+          const r = await status()
+          return r.ok ? json(r.data) : json({ error: r.error, pid: process.pid }, 503)
+        }
+        if (req.method === 'POST' && path === '/op') return handleOp(req)
+        if (req.method === 'POST' && path === '/attach') return handleAttach(req)
+        if (req.method === 'POST' && path === '/stop') {
+          queueMicrotask(opts.onStop)
+          return json({ ok: true })
+        }
+        return json({ error: 'not_found' }, 404)
+      },
+      error(err) {
+        log('error', 'request failed', { err })
+        return json({ ok: false, error: 'internal' }, 500)
+      },
+    })
+  } finally {
+    process.umask(previousUmask)
+  }
+
+  return {
+    setReady: () => void (ready = true),
+    assistantAttached: () => streams.size > 0,
+    async stop() {
+      for (const s of [...streams.values()]) s.close('router_stop')
+      // Graceful first, so in-flight answers (including /stop's own) are flushed.
+      await Promise.race([server.stop(), Bun.sleep(STOP_GRACE_MS)])
+      await server.stop(true)
+    },
+  }
+}

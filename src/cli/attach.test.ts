@@ -1,0 +1,146 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
+import { probeStatus, request } from '../ipc/client.ts'
+import { ATTACH_EXIT, type RouterToAssistant } from '../ipc/protocol.ts'
+import { runRouter, type RunningRouter } from '../router/main.ts'
+import { memorySessionSecrets } from '../router/person-op.ts'
+import { fakeEngine, memoryLog, tempHome, waitFor, type FakeEngine, type TempHome } from '../router/testkit.ts'
+import { runAttach, type AttachOptions } from './attach.ts'
+
+const SID = 'sess-0001'
+const ATTACH = join(import.meta.dir, 'attach.ts')
+
+let t: TempHome
+let router: RunningRouter | null = null
+let engine: FakeEngine
+const running: Array<{ stop(): void }> = []
+afterEach(async () => {
+  for (const r of running.splice(0)) r.stop()
+  await router?.stop()
+  router = null
+  if (t && (await probeStatus(t.paths.sock))) {
+    await request(t.paths.sock, 'POST', '/stop', undefined).catch(() => {})
+    for (let i = 0; i < 50 && (await probeStatus(t.paths.sock)); i++) await Bun.sleep(20)
+  }
+  t?.cleanup()
+})
+
+async function startRouter(over: { heartbeatMs?: number; silenceMs?: number } = {}): Promise<void> {
+  engine = fakeEngine()
+  router = await runRouter({
+    home: t.home, log: memoryLog().log, ...over,
+    deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }),
+  })
+}
+
+function attachOpts(over: Partial<AttachOptions> = {}): AttachOptions & { lines: string[] } {
+  const lines: string[] = []
+  return {
+    lines,
+    paths: t.paths, sessionId: SID, cwd: '/home/x', modVersion: 't', pid: 1,
+    out: (l) => (lines.push(l), true),
+    parentAlive: () => true,
+    spawner: () => {},
+    backoff: { initialMs: 20, maxMs: 50 },
+    checkMs: 20,
+    ...over,
+  }
+}
+
+const events = (lines: string[]): RouterToAssistant[] => lines.map((l) => JSON.parse(l))
+
+describe('runAttach', () => {
+  test('relays the stream as ndjson lines; detached exits 4 (no respawn)', async () => {
+    t = tempHome()
+    await startRouter()
+    const o = attachOpts()
+    const code = runAttach(o)
+    await waitFor(() => engine.attaches.length === 1)
+    engine.emit(SID, { type: 'warning', text: 'second machine' })
+    engine.emit(SID, { type: 'detached', why: 'released' })
+    expect(await code).toBe(ATTACH_EXIT.detached)
+    expect(events(o.lines).map((e) => e.type)).toEqual(['hello', 'warning', 'detached'])
+  })
+
+  test('another session is the assistant: exits 3', async () => {
+    t = tempHome()
+    await startRouter()
+    const holder = runAttach(attachOpts({ sessionId: 'sess-0002' }))
+    await waitFor(() => engine.attaches.length === 1)
+    expect(await runAttach(attachOpts())).toBe(ATTACH_EXIT.assistantAttached)
+    engine.emit('sess-0002', { type: 'detached', why: 'released' })
+    await holder
+  })
+
+  test('parent gone: exits 0', async () => {
+    t = tempHome()
+    await startRouter()
+    let alive = true
+    const code = runAttach(attachOpts({ parentAlive: () => alive }))
+    await waitFor(() => engine.attaches.length === 1)
+    alive = false
+    expect(await code).toBe(ATTACH_EXIT.parentGone)
+  })
+
+  test('stdout closed: exits 0', async () => {
+    t = tempHome()
+    await startRouter()
+    const code = runAttach(attachOpts({ out: () => false }))
+    expect(await code).toBe(ATTACH_EXIT.parentGone)
+  })
+
+  test('sends ping ops so the router does not detach a live link', async () => {
+    t = tempHome()
+    await startRouter({ heartbeatMs: 10_000, silenceMs: 200 })
+    const code = runAttach(attachOpts({ heartbeatMs: 40, silenceMs: 10_000 }))
+    await waitFor(() => engine.attaches.length === 1)
+    await Bun.sleep(500)
+    expect(engine.detaches).toEqual([])
+    engine.emit(SID, { type: 'detached', why: 'released' })
+    expect(await code).toBe(ATTACH_EXIT.detached)
+  })
+
+  test('a silent stream (no pings) is dropped and re-attached (R16)', async () => {
+    t = tempHome()
+    await startRouter({ heartbeatMs: 60_000 })
+    const code = runAttach(attachOpts({ silenceMs: 150 }))
+    await waitFor(() => engine.attaches.length >= 2, 3_000)
+    engine.emit(SID, { type: 'detached', why: 'released' })
+    expect(await code).toBe(ATTACH_EXIT.detached)
+  })
+
+  test('the router going away: reconnects to a new one (R15)', async () => {
+    t = tempHome()
+    await startRouter()
+    const first = engine
+    let alive = true
+    const code = runAttach(attachOpts({ parentAlive: () => alive }))
+    await waitFor(() => first.attaches.length === 1)
+    await router!.stop()
+    await startRouter()
+    await waitFor(() => engine.attaches.length === 1, 3_000)
+    alive = false
+    expect(await code).toBe(ATTACH_EXIT.parentGone)
+  })
+})
+
+describe('attach.ts process', () => {
+  test('starts the router on demand and prints only ndjson event lines', async () => {
+    t = tempHome()
+    const p = Bun.spawn([process.execPath, ATTACH, '--session', SID, '--cwd', '/home/x'], {
+      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home },
+    })
+    running.push({ stop: () => p.kill() })
+    const reader = (p.stdout as ReadableStream<Uint8Array>).getReader()
+    let text = ''
+    while (!text.includes('\n')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      text += new TextDecoder().decode(value)
+    }
+    const first = JSON.parse(text.split('\n')[0]!)
+    expect(first.type).toBe('hello')
+    p.kill()
+    await p.exited
+  }, 20_000)
+})
