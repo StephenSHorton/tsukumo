@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/{{TSUKUMO_HOME}}/.env)",
+      "Edit(/{{TSUKUMO_HOME}}/.env)",
+      "Read(/{{TSUKUMO_HOME}}/state.db*)",
+      "Edit(/{{TSUKUMO_HOME}}/state.db*)",
+      "Read(/{{TSUKUMO_HOME}}/router.sock)",
+      "Edit(/{{TSUKUMO_HOME}}/assistant/.claude/settings.json)",
+      "Bash(cat {{TSUKUMO_HOME}}/.env:*)",
+      "Bash(sqlite3:*)",
+      "Bash(curl --unix-socket:*)",
+      "Bash(security find-generic-password:*)",
+      "Bash(security dump-keychain:*)",
+      "Bash(bun {{CHECKOUT}}/src/cli/call.ts:*)",
+      "Bash(bun run {{CHECKOUT}}/src/cli/call.ts:*)",
+      "Bash(bun {{CHECKOUT}}/src/cli/attach.ts:*)",
+      "Bash(bun run {{CHECKOUT}}/src/cli/attach.ts:*)",
+      "Bash(bun src/cli/call.ts:*)",
+      "Bash(bun run src/cli/call.ts:*)",
+      "Bash(bun src/cli/attach.ts:*)",
+      "Bash(bun run src/cli/attach.ts:*)"
+    ]
+  }
+}
