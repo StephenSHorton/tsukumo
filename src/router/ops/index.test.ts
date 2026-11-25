@@ -1,0 +1,119 @@
+import { describe, expect, test } from 'bun:test'
+import type { OpRequest } from '../../ipc/protocol.ts'
+import { fakeEngine } from '../testkit.ts'
+import { dispatchOp, OP_SCHEMAS, parseOpRequest, TEXT_CAPS } from './index.ts'
+
+const SID = 'sess-0001'
+const CONV = 'slack:T0123ABCD/D0456EFGH'
+const MSG = 'slack:T0123ABCD/D0456EFGH/1700000000.000100'
+const WAKE = 'w_0123456789ABCDEFGHJKMNPQRS'
+
+/** One valid request per op. */
+const SAMPLES: OpRequest[] = [
+  { op: 'register_session', sessionId: SID, cwd: '/home/x/assistant', label: 'assistant', previous: { sessionId: 'old', secret: 's' } },
+  { op: 'list_conversations', sessionId: SID, platform: 'slack', workspace: 'slack:T0123ABCD', query: 'gen' },
+  { op: 'get_messages', sessionId: SID, conversation: CONV, thread: MSG, limit: 20, before: MSG },
+  { op: 'get_message', sessionId: SID, ref: MSG },
+  { op: 'send_as_me', sessionId: SID, turnOrigin: { kind: 'wake', wakeId: WAKE }, platform: 'slack', conversation: CONV, replyTo: MSG, text: 'hi' },
+  { op: 'skip', sessionId: SID, ref: MSG, note: 'thanks only' },
+  { op: 'defer', sessionId: SID, ref: MSG, minutes: 60 },
+  { op: 'notify_person', sessionId: SID, ref: MSG, summary: 'asks about the release' },
+  { op: 'list_drafts', sessionId: SID, state: 'pending' },
+  { op: 'withdraw_draft', sessionId: SID, draftId: 'd_01' },
+  { op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send', text: 'edited' },
+  { op: 'designate_assistant', sessionId: SID, person: { secret: 's', via: 'command' }, takeOver: true },
+  { op: 'release_assistant', sessionId: SID, person: { secret: 's', via: 'command' } },
+  { op: 'set_paused', sessionId: SID, person: { secret: 's', via: 'command' }, paused: true },
+  { op: 'inbox_action', sessionId: SID, person: { secret: 's', via: 'pane' }, ref: MSG, action: 'deliver' },
+  { op: 'set_policy', sessionId: SID, person: { secret: 's', via: 'command' },
+    scope: { kind: 'sender', platform: 'slack', workspace: 'slack:T0123ABCD', userId: 'U0789XYZ' }, tier: 'auto' },
+  { op: 'get_policy', sessionId: SID },
+  { op: 'set_setting', sessionId: SID, person: { secret: 's', via: 'command' }, key: 'catchupHours', value: 12 },
+  { op: 'list_sessions', sessionId: SID },
+  { op: 'ack_wake', sessionId: SID, wakeId: WAKE, state: 'started', turnId: 'turn-1' },
+  { op: 'turn_downgrade', sessionId: SID, wakeId: WAKE, why: 'peer text' },
+  { op: 'assistant_ready', sessionId: SID },
+  { op: 'ping', sessionId: SID },
+  { op: 'status', sessionId: SID },
+]
+
+describe('op validation (4.4)', () => {
+  test('a sample of every op parses unchanged', () => {
+    expect(new Set<string>(SAMPLES.map((s) => s.op))).toEqual(new Set(Object.keys(OP_SCHEMAS)))
+    for (const s of SAMPLES) expect(parseOpRequest(structuredClone(s))).toEqual({ ok: true, req: s })
+  })
+
+  test('unknown op, non-object body and missing sessionId are refused', () => {
+    expect(parseOpRequest({ op: 'delete_message', sessionId: SID })).toMatchObject({ ok: false, error: 'unknown_op' })
+    expect(parseOpRequest({ op: 'constructor', sessionId: SID })).toMatchObject({ ok: false, error: 'unknown_op' })
+    expect(parseOpRequest([])).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(parseOpRequest({ op: 'ping' })).toMatchObject({ ok: false, error: 'invalid_request' })
+  })
+
+  test('unknown fields are refused, not passed through', () => {
+    expect(parseOpRequest({ op: 'ping', sessionId: SID, extra: 1 })).toMatchObject({ ok: false })
+  })
+
+  test('refs failing validation are rejected (R21)', () => {
+    for (const ref of ['slack:T0123ABCD/../etc/1700000000.000100', 'slack:T0123ABCD/D0456EFGH/1', CONV, '']) {
+      expect(parseOpRequest({ op: 'get_message', sessionId: SID, ref }).ok).toBe(false)
+    }
+    expect(parseOpRequest({ op: 'get_messages', sessionId: SID, conversation: MSG }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'ping', sessionId: '../x' }).ok).toBe(false)
+  })
+
+  test('send_as_me: platform must match the conversation, text is capped', () => {
+    const base = { op: 'send_as_me', sessionId: SID, platform: 'slack', conversation: CONV, text: 'hi' }
+    expect(parseOpRequest({ ...base, platform: 'discord' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, text: 'x'.repeat(TEXT_CAPS.postText + 1) }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, text: '' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, files: ['relative/path'] }).ok).toBe(false)
+  })
+
+  test('wake ids and turn origins are checked', () => {
+    expect(parseOpRequest({ op: 'ack_wake', sessionId: SID, wakeId: 'w_short', state: 'started' }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'admin' } }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'wake', wakeId: 'nope' } }).ok).toBe(false)
+  })
+
+  test('person op needs via command|pane', () => {
+    const r = parseOpRequest({ op: 'set_paused', sessionId: SID, paused: true, person: { secret: 's', via: 'tool' } })
+    expect(r.ok).toBe(false)
+  })
+
+  test('set_setting: known keys with a value of the right type only', () => {
+    const base = { op: 'set_setting', sessionId: SID }
+    expect(parseOpRequest({ ...base, key: 'idleMinutes', value: 30 }).ok).toBe(true)
+    expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'never' }).ok).toBe(true)
+    expect(parseOpRequest({ ...base, key: 'idleMinutes', value: '30' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'idleMinutes' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'sometimes' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: '__proto__', value: 1 }).ok).toBe(false)
+  })
+
+  test('set_policy: sender ids and workspace platform are checked', () => {
+    const base = { op: 'set_policy', sessionId: SID, tier: 'auto' }
+    expect(parseOpRequest({ ...base, scope: { kind: 'sender', platform: 'slack', workspace: 'slack:T0123ABCD', userId: 'u-1' } }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, scope: { kind: 'sender', platform: 'discord', workspace: 'slack:T0123ABCD', userId: 'U0789XYZ' } }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, scope: { kind: 'kind', platform: 'slack', conversationKind: 'self_dm' } }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, tier: null, scope: { kind: 'default', platform: 'slack' } }).ok).toBe(true)
+  })
+
+  test('error details name fields, never echo the values', () => {
+    const secretish = 'xox' + 'p-should-not-echo'
+    const r = parseOpRequest({ op: 'get_message', sessionId: SID, ref: secretish })
+    expect(r.ok).toBe(false)
+    expect(JSON.stringify(r)).not.toContain(secretish)
+  })
+})
+
+describe('dispatch', () => {
+  test('a router handler wins; other ops go to the engine', async () => {
+    const engine = fakeEngine()
+    const handled = await dispatchOp({ op: 'ping', sessionId: SID }, engine, { ping: async () => ({ ok: true, data: {} }) })
+    expect(handled.ok).toBe(true)
+    expect(engine.ops).toHaveLength(0)
+    await dispatchOp({ op: 'list_sessions', sessionId: SID }, engine, {})
+    expect(engine.ops.map((o) => o.op)).toEqual(['list_sessions'])
+  })
+})
