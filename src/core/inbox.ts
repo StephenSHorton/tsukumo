@@ -71,12 +71,13 @@ export class Inbox {
 
   /**
    * Forms the next wake for `sessionId` when none is outstanding (7.3: one wake
-   * in state `sent`). Returns the wake and its items, or null.
+   * in state `sent`), from the queued items `deliverable` allows (the others
+   * wait, e.g. for their workspace's adapter). Returns the wake and its items, or null.
    */
-  formWake(sessionId: string): { wake: WakeRow; items: InboxRow[] } | null {
+  formWake(sessionId: string, deliverable: (row: InboxRow) => boolean = () => true): { wake: WakeRow; items: InboxRow[] } | null {
     return this.repo.transaction(() => {
       if (this.repo.wakes.listByState(['sent']).length > 0) return null
-      const batch = nextBatch(this.repo.inbox.listByState(['queued']))
+      const batch = nextBatch(this.repo.inbox.listByState(['queued']).filter(deliverable))
       if (batch.length === 0) return null
       const wakeId = newWakeId()
       const items = batch.flatMap((r) => this.move(r.ref, ['queued'], 'delivered', { wakeId })?.after ?? [])

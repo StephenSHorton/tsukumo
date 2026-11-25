@@ -27,25 +27,36 @@ export interface TimerResult {
 }
 
 /**
- * Runs every timer that is due at `now`. `detached` maps a session id to when
- * it detached; an entry is removed once its grace has run.
+ * A session's detach grace (4.3). `reattached`: the same session came back
+ * within it. That keeps its `started` wakes (never redelivered), but a wake
+ * still `sent` from before the detach goes back to queued when the grace ends
+ * unless it starts first: the old stream may never have written it.
  */
-export function runDueTimers(repo: Repo, inbox: Inbox, now: number, detached: Map<string, number>): TimerResult {
+export interface DetachGrace { at: number; reattached: boolean }
+
+/**
+ * Runs every timer that is due at `now`. `detached` maps a session id to its
+ * grace; an entry is removed once its grace has run.
+ */
+export function runDueTimers(repo: Repo, inbox: Inbox, now: number, detached: Map<string, DetachGrace>): TimerResult {
   const out: TimerResult = { stranded: [], due: [], reactions: [] }
-  const graceOver = (sessionId: string): number | null => {
-    const at = detached.get(sessionId)
-    return at !== undefined && now >= at + TIMER_MS.detachGrace ? at : null
+  const graceOver = (sessionId: string): DetachGrace | null => {
+    const g = detached.get(sessionId)
+    return g !== undefined && now >= g.at + TIMER_MS.detachGrace ? g : null
   }
 
   for (const w of repo.wakes.listByState(['sent'])) {
-    if (now < w.createdAt + TIMER_MS.sentExpiry && graceOver(w.sessionId) === null) continue
+    const g = graceOver(w.sessionId)
+    // A wake formed after the detach went to the new stream; the grace is not about it.
+    const lostInDetach = g !== null && w.createdAt <= g.at
+    if (now < w.createdAt + TIMER_MS.sentExpiry && !lostInDetach) continue
     inbox.moveWake(w.wakeId, 'sent', 'expired', {}, ['delivered'], 'queued')
   }
 
   for (const w of repo.wakes.listByState(['started'])) {
-    const at = graceOver(w.sessionId)
+    const g = graceOver(w.sessionId)
     // A wake started after the detach means the session is still there (R13).
-    if (at === null || (w.startedAt ?? 0) > at) continue
+    if (g === null || g.reattached || (w.startedAt ?? 0) > g.at) continue
     const moved = inbox.moveWake(w.wakeId, 'started', 'completed', { completedAt: now }, ['started'], 'unanswered')
     for (const m of moved ?? []) out.stranded.push(m.after.ref)
   }
@@ -69,11 +80,11 @@ export function runDueTimers(repo: Repo, inbox: Inbox, now: number, detached: Ma
 }
 
 /** When the next timer is due, or null when nothing is waiting. */
-export function nextDueAt(repo: Repo, detached: ReadonlyMap<string, number>): number | null {
+export function nextDueAt(repo: Repo, detached: ReadonlyMap<string, DetachGrace>): number | null {
   const times: number[] = [
     ...repo.wakes.listByState(['sent']).map((w) => w.createdAt + TIMER_MS.sentExpiry),
     ...repo.wakes.listByState(['appended']).map((w) => w.updatedAt + TIMER_MS.appendedLost),
-    ...[...detached.values()].map((at) => at + TIMER_MS.detachGrace),
+    ...[...detached.values()].map((g) => g.at + TIMER_MS.detachGrace),
     ...repo.inbox.listDeferred().flatMap((i) => (i.deferUntil === null ? [] : [i.deferUntil])),
     ...repo.ourReactions.listAddedBefore(Number.MAX_SAFE_INTEGER).map((r) => r.addedAt + TIMER_MS.reactionHardStop),
   ]

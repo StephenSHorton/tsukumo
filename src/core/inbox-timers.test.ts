@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { openRepo } from '../store/repo.ts'
 import type { Repo } from '../store/repo-api.ts'
 import { Inbox } from './inbox.ts'
-import { nextDueAt, runDueTimers, TIMER_MS } from './inbox-timers.ts'
+import { type DetachGrace, nextDueAt, runDueTimers, TIMER_MS } from './inbox-timers.ts'
 
 const CONV = 'slack:T0123ABCD/D0456EFGH'
 const R1 = `${CONV}/1700000001.000100`
@@ -15,7 +15,7 @@ let dir: string
 let repo: Repo
 let inbox: Inbox
 const clock = { t: T0 }
-let detached: Map<string, number>
+let detached: Map<string, DetachGrace>
 
 beforeEach(() => {
   clock.t = T0
@@ -51,7 +51,7 @@ describe('wake expiry and the detach grace (4.3, 7.3)', () => {
 
   test('detach: a sent wake goes back after 2 min', () => {
     inbox.formWake('s1')
-    detached.set('s1', clock.t)
+    detached.set('s1', { at: clock.t, reattached: false })
     clock.t += TIMER_MS.detachGrace
     run()
     expect(state()).toBe('queued')
@@ -62,7 +62,7 @@ describe('wake expiry and the detach grace (4.3, 7.3)', () => {
     const { wake } = inbox.formWake('s1')!
     inbox.moveWake(wake.wakeId, 'sent', 'started', { startedAt: clock.t }, ['delivered'], 'started')
     clock.t += 1_000
-    detached.set('s1', clock.t)
+    detached.set('s1', { at: clock.t, reattached: false })
     clock.t += TIMER_MS.detachGrace
     expect(run().stranded).toEqual([R1])
     expect(repo.wakes.get(wake.wakeId)!.state).toBe('completed')
@@ -71,7 +71,7 @@ describe('wake expiry and the detach grace (4.3, 7.3)', () => {
 
   test('R13: a start that lands after the detach and before the timer keeps the item started', () => {
     const { wake } = inbox.formWake('s1')!
-    detached.set('s1', clock.t)
+    detached.set('s1', { at: clock.t, reattached: false })
     clock.t += 1_000
     inbox.moveWake(wake.wakeId, 'sent', 'started', { startedAt: clock.t }, ['delivered'], 'started')
     clock.t += TIMER_MS.detachGrace
@@ -79,9 +79,37 @@ describe('wake expiry and the detach grace (4.3, 7.3)', () => {
     expect(state()).toBe('started')
   })
 
+  test('re-attached within the grace: a sent wake from before the detach still goes back; a started one stays', () => {
+    const { wake: sent } = inbox.formWake('s1')!
+    detached.set('s1', { at: clock.t, reattached: true })
+    clock.t += TIMER_MS.detachGrace
+    run()
+    expect(repo.wakes.get(sent.wakeId)!.state).toBe('expired')
+    expect(state()).toBe('queued')
+  })
+
+  test('re-attached within the grace: a wake started before the detach is not stranded (R9)', () => {
+    const { wake } = inbox.formWake('s1')!
+    inbox.moveWake(wake.wakeId, 'sent', 'started', { startedAt: clock.t }, ['delivered'], 'started')
+    clock.t += 1_000
+    detached.set('s1', { at: clock.t, reattached: true })
+    clock.t += TIMER_MS.detachGrace
+    expect(run().stranded).toEqual([])
+    expect(state()).toBe('started')
+  })
+
+  test('a sent wake formed after the detach is not expired by its grace', () => {
+    detached.set('s1', { at: clock.t, reattached: true })
+    clock.t += 1_000
+    inbox.formWake('s1')
+    clock.t += TIMER_MS.detachGrace
+    run()
+    expect(state()).toBe('delivered')
+  })
+
   test('another session\'s detach does not touch this one', () => {
     inbox.formWake('s1')
-    detached.set('s2', clock.t)
+    detached.set('s2', { at: clock.t, reattached: false })
     clock.t += TIMER_MS.detachGrace
     run()
     expect(state()).toBe('delivered')
@@ -124,6 +152,6 @@ test('the router\'s 👀 is removed at the 15 min hard stop (6.2)', () => {
 test('nextDueAt is the earliest of every timer, null when idle', () => {
   expect(nextDueAt(repo, detached)).toBeNull()
   inbox.formWake('s1')
-  detached.set('s1', T0 + 5)
+  detached.set('s1', { at: T0 + 5, reattached: false })
   expect(nextDueAt(repo, detached)).toBe(T0 + 5 + TIMER_MS.detachGrace)
 })

@@ -18,7 +18,7 @@ import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale, type PostMeta, type PostOutcome, type PostTarget } from './drafts.ts'
 import { decide } from './gate.ts'
 import { Inbox, OPEN_STATES, randomBase32, UNRESOLVED_STATES } from './inbox.ts'
-import { nextDueAt, runDueTimers } from './inbox-timers.ts'
+import { type DetachGrace, nextDueAt, runDueTimers } from './inbox-timers.ts'
 import { resolveTier } from './policy.ts'
 import { compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type {
@@ -134,8 +134,8 @@ class CoreEngineImpl implements CoreEngine {
   private readonly downSnapshots = new Map<string, Map<string, string>>()
   private readonly warnings = new Set<string>()
   private assistant: Attached | null = null
-  /** Session id → when it detached; the grace runs from there (4.3). */
-  private readonly detached = new Map<string, number>()
+  /** Session id → its detach grace (4.3). */
+  private readonly detached = new Map<string, DetachGrace>()
   /** After `ack_wake dropped`: no wake until `assistant_ready` (7.3). */
   private waitingReady = false
   /** Items stranded by a session gone past the grace; toasted on the next attach. */
@@ -182,7 +182,7 @@ class CoreEngineImpl implements CoreEngine {
     // A crash mid-post leaves rows `posting`; they go through the lookup (7.4).
     for (const p of this.repo.agentPosts.listByState('posting')) this.repo.agentPosts.markUnknown(p.id)
     // Sessions from before the restart get the detach grace from now (4.3).
-    for (const w of this.repo.wakes.listByState(['sent', 'started'])) this.detached.set(w.sessionId, this.now())
+    for (const w of this.repo.wakes.listByState(['sent', 'started'])) this.detached.set(w.sessionId, { at: this.now(), reattached: false })
 
     for (const adapter of this.pending) {
       try {
@@ -521,19 +521,52 @@ class CoreEngineImpl implements CoreEngine {
   private pump(): void {
     const a = this.assistant
     if (!a || this.stopped || this.paused() || this.waitingReady) return
-    const formed = this.inbox.formWake(a.sessionId)
+    const formed = this.inbox.formWake(a.sessionId, (row) => this.deliverable(row))
     if (!formed) return
     this.track(this.deliverWake(a, formed.wake.wakeId, formed.items))
   }
 
+  /** An item can go out only while its workspace's adapter is up and its message and conversation are stored. */
+  private deliverable(row: InboxRow): boolean {
+    return this.adapterFor(row.conversation) !== undefined && this.conversationRow(row.conversation) !== null
+      && this.repo.messages.get(row.ref) !== null
+  }
+
+  /**
+   * Writes a formed wake to the stream it was formed for. A wake that is not
+   * written is undone at once, so it never holds the one `sent` slot (7.3):
+   * items go back to `queued`, or to `unanswered` when building the prompt threw
+   * (so one broken item cannot block every wake behind it).
+   */
   private async deliverWake(a: Attached, wakeId: string, items: InboxRow[]): Promise<void> {
+    let event: Extract<RouterToAssistant, { type: 'wake' }> | null
+    try {
+      event = await this.buildWake(wakeId, items)
+    } catch (err) {
+      this.log('error', 'could not build a wake; its items are left unanswered', { wakeId, err })
+      return this.undoWake(wakeId, 'unanswered')
+    }
+    if (event === null) return this.undoWake(wakeId, 'queued')
+    // A detach or re-attach meanwhile: this stream never saw it.
+    if (this.assistant !== a) return this.undoWake(wakeId, 'queued')
+    try {
+      a.sink(event)
+    } catch (err) {
+      this.log('warn', 'assistant sink failed', { err })
+      this.undoWake(wakeId, 'queued')
+    }
+  }
+
+  private undoWake(wakeId: string, itemsTo: 'queued' | 'unanswered'): void {
+    this.inbox.moveWake(wakeId, 'sent', 'expired', {}, ['delivered'], itemsTo)
+    this.pump()
+  }
+
+  private async buildWake(wakeId: string, items: InboxRow[]): Promise<Extract<RouterToAssistant, { type: 'wake' }> | null> {
     const first = items[0]!
     const adapter = this.adapterFor(first.conversation)
     const conversation = this.conversationRow(first.conversation)
-    if (!adapter || !conversation) {
-      this.log('error', 'wake for an unknown conversation', { wakeId })
-      return
-    }
+    if (!adapter || !conversation) return null
     const context = await this.wakeContext(adapter, conversation, first)
     const promptItems: PromptItem[] = items.flatMap((row) => {
       const stored = this.repo.messages.get(row.ref)
@@ -546,12 +579,11 @@ class CoreEngineImpl implements CoreEngine {
         ...(row.deferUntil !== null && { deferred: { at: row.deferUntil, ...(row.note !== null && { note: row.note }) } }),
       }]
     })
-    if (promptItems.length === 0) return
+    if (promptItems.length === 0) return null
     const tier = first.tier
     const prompt = buildWakePrompt({ wakeId, account: adapter.account, conversation, tier, items: promptItems, context })
     const wakeItems: WakeItem[] = promptItems.map(({ msg, reason, tier: t, postedBy }) => ({ msg, reason, tier: t, ...(postedBy !== undefined && { postedBy }) }))
-    // A detach meanwhile leaves the wake `sent`; the grace puts it back (4.3).
-    if (this.assistant === a) a.sink({ type: 'wake', wakeId, conversation, tier, items: wakeItems, prompt })
+    return { type: 'wake', wakeId, conversation, tier, items: wakeItems, prompt }
   }
 
   private postedBy(msg: ChatMessage): string | undefined {
@@ -601,7 +633,9 @@ class CoreEngineImpl implements CoreEngine {
       this.repo.sessions.upsert({ sessionId, role: 'tools', cwd: '', label: null, branch: null, secretHash: '', attachedAt: null, lastSeen: this.now() })
     }
     this.repo.sessions.setRole(sessionId, 'assistant', this.now())
-    this.detached.delete(sessionId)
+    // Re-attaching is not confirming: a wake still `sent` keeps its grace (4.3).
+    const grace = this.detached.get(sessionId)
+    if (grace) this.detached.set(sessionId, { ...grace, reattached: true })
     // A drop's wait belongs to the stream that saw it; a new attach starts clean (7.3).
     this.waitingReady = false
     const entry: Attached = { sessionId, sink, attachedAt: this.now() }
@@ -634,7 +668,7 @@ class CoreEngineImpl implements CoreEngine {
       this.inbox.revoke(sessionId)
       this.repo.sessions.setRole(sessionId, 'tools', null)
     } else {
-      this.detached.set(sessionId, this.now())
+      this.detached.set(sessionId, { at: this.now(), reattached: false })
     }
     this.scheduleTimers()
   }

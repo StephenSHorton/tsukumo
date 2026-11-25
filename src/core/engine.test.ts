@@ -4,7 +4,7 @@ import { RateLimited, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
 import {
-  ALICE, ASSISTANT, BOB, CHAN, DM, PERSON, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
+  ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
 } from './engine.testkit.ts'
 
 let h: Harness
@@ -77,6 +77,50 @@ describe('wakes and batching (7.3)', () => {
     await h.engine.idle()
     await h.start_()
     expect(h.wakes().map((w) => w.items.length)).toEqual([1, 1])
+  })
+})
+
+describe('undeliverable wakes never hold the slot (7.3)', () => {
+  const DEAD_WS = 'slack:T9999ZZZZ'
+  const DEAD_DM = `${DEAD_WS}/D0999ZZZZ`
+  const queueDead = (): void => {
+    const m = { ...msg(DM, 1), ref: `${DEAD_DM}/${ref(DM, 1).split('/').at(-1)}`, workspace: DEAD_WS, conversation: DEAD_DM }
+    h.repo.messages.upsertWithWatermark({
+      msg: m, author: 'other', via: 'live', dedupeKey: 'dead-1',
+      conversation: { ref: DEAD_DM, platform: 'slack', workspace: DEAD_WS, kind: 'dm', name: 'DM with Carol' },
+      inbox: {
+        ref: m.ref, conversation: DEAD_DM, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null,
+        deferUntil: null, note: null, overdueNotified: false, createdAt: 0,
+      },
+    })
+  }
+
+  test('an item whose workspace has no adapter waits; other workspaces still wake', async () => {
+    queueDead()
+    await h.register(ASSISTANT)
+    h.attach()
+    await h.live(msg(DM, 2))
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 2)]])
+    expect(h.repo.inbox.listByState(['queued']).map((r) => r.conversation)).toEqual([DEAD_DM])
+  })
+
+  test('a wake whose prompt cannot be built is undone: its items unanswered, the next message wakes', async () => {
+    await h.register(ASSISTANT)
+    const list = h.repo.messages.list.bind(h.repo.messages)
+    let broken = true
+    h.repo.messages.list = (c, o) => {
+      if (broken) {
+        broken = false
+        throw new Error('disk error')
+      }
+      return list(c, o)
+    }
+    h.attach()
+    await h.live(msg(DM, 1))
+    expect(h.wakes()).toHaveLength(0)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('unanswered')
+    await h.live(msg(GDM, 2))
+    expect(h.wakes()).toHaveLength(1)
   })
 })
 
@@ -192,6 +236,61 @@ describe('attach, detach and take-over (4.3)', () => {
     await h.advance(5 * 60_000)
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('started')
     expect(h.wakes()).toHaveLength(1)
+  })
+
+  test('4.3: a re-attach alone does not cancel the grace of a wake still sent; it goes back and out again', async () => {
+    const close = h.attach()
+    await h.live(msg(DM, 1))
+    const first = h.wakes()[0]!.wakeId
+    close()
+    await h.advance(30_000)
+    h.attach()
+    await h.engine.idle()
+    expect(h.wakes()).toHaveLength(1)
+    await h.advance(90_000)
+    expect(h.repo.wakes.get(first)!.state).toBe('expired')
+    expect(h.wakes()).toHaveLength(2)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('delivered')
+    // Not stalled: the new wake starts and the next message wakes after it.
+    await h.start_()
+    await h.live(msg(GDM, 2))
+    expect(h.wakes()).toHaveLength(3)
+  })
+
+  test('4.3: after a router restart, a wake left sent goes out again soon after the re-attach', async () => {
+    const dir = h.dir
+    h.attach()
+    await h.live(msg(DM, 1))
+    await h.engine.stop()
+    h.repo.close()
+    h = harness({ dir })
+    await h.start()
+    await h.register(ASSISTANT)
+    h.attach()
+    await h.advance(2 * 60_000)
+    expect(h.wakes()).toHaveLength(1)
+    expect(h.wakes()[0]!.items.map((i) => i.msg.ref)).toEqual([ref(DM, 1)])
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('a wake whose stream changed while its context was fetched is undone and sent to the new stream', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const history = h.adapter.history.bind(h.adapter)
+    h.adapter.history = async function* (c, o) {
+      await gate
+      yield* history(c, o)
+    }
+    const close = h.attach()
+    h.adapter.emit({ type: 'message', eventId: 'ev-held', msg: msg(DM, 1), via: 'live' })
+    await Bun.sleep(0)
+    close()
+    h.attach()
+    release()
+    await h.engine.idle()
+    expect(h.wakes()).toHaveLength(1)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('delivered')
+    expect(h.repo.wakes.listByState(['sent'])).toHaveLength(1)
   })
 
   test('R14: started items of a session gone past the grace → unanswered, toast on the next attach', async () => {
