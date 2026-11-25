@@ -12,7 +12,7 @@ import {
   PERSON_OPS, type OpName, type OpRequest, type OpRequestOf, type OpResult,
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
-import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
+import type { AgentPostRow, DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
 import { runCatchup } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale, type PostMeta, type PostOutcome, type PostTarget } from './drafts.ts'
@@ -938,10 +938,21 @@ class CoreEngineImpl implements CoreEngine {
     for (const p of this.repo.agentPosts.listByState('unknown')) {
       if (workspaceOf(p.conversation) !== adapter.account.workspace) continue
       const ref = await this.withLock(p.conversation, () => this.lookupOwnPost(adapter, p.id))
-      if (ref === null || p.partOf !== null) continue
-      if (p.draftId !== null) this.desk.recovered(p.draftId, ref, p.conversation === adapter.account.selfDm)
-      else if (p.replyTo !== null) this.answered(p.replyTo)
+      if (ref === null) continue
+      if (p.draftId !== null) this.recoveredDraftPost(adapter, p)
+      else if (p.partOf === null && p.replyTo !== null) this.answered(p.replyTo)
     }
+  }
+
+  /** A recovered part of a draft's send (sent only if every part is out) or of its preview. */
+  private recoveredDraftPost(adapter: Adapter, p: AgentPostRow): void {
+    const draft = this.repo.drafts.get(p.draftId!)
+    const firstId = p.partOf ?? p.id
+    const posted = this.repo.agentPosts.listByState('posted').filter((r) => r.id === firstId || r.partOf === firstId)
+    const first = posted.find((r) => r.id === firstId)
+    if (!draft || !first?.ref) return
+    if (p.conversation === adapter.account.selfDm) this.desk.recovered(draft.id, { preview: first.ref })
+    else this.desk.recovered(draft.id, { sent: first.ref, complete: posted.length === splitText(draft.text, adapter.maxPostChars).length })
   }
 
   private async sendAsMe(req: OpRequestOf<'send_as_me'>): Promise<OpResult<'send_as_me'>> {

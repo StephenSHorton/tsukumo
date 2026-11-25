@@ -220,8 +220,9 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const left = new Map<string, number>()
   for (const read of plan) left.set(read.conversation, (left.get(read.conversation) ?? 0) + 1)
   const failedIn = new Set<string>()
+  let done = 0
   io.progress(ws, 0, plan.length)
-  for (const [i, read] of plan.entries()) {
+  for (const read of plan) {
     const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
     if (r.outcome === 'stopped') return
     if (r.outcome === 'auth') {
@@ -237,7 +238,8 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
     left.set(read.conversation, remaining)
     const start = starts.get(read.conversation)
     if (remaining === 0 && start !== undefined && !failedIn.has(read.conversation)) clearPending(io.repo, platform, ws, read.conversation, start)
-    io.progress(ws, i + 1, plan.length)
+    // A failed read is not done: status shows it short, beside the warning saying why.
+    if (r.outcome !== 'failed') io.progress(ws, ++done, plan.length)
   }
 }
 

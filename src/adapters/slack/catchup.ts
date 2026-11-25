@@ -47,15 +47,17 @@ export async function historyRaw(web: SlackWeb, token: string, channel: string, 
  */
 export async function repliesRaw(web: SlackWeb, token: string, channel: string, rootTs: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
   const params = { channel, ts: rootTs, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
-  let all: RawMessage[]
+  const after = opts.oldest
+  // Counted after the `oldest` filter: the root can come back whatever `oldest` says, and a
+  // caller paging forward must not take a full page with it for a short one.
+  const pick = (p: Page) => (p.messages ?? []).filter((m) => after === undefined || (m.ts ?? '') > after)
+  let kept: RawMessage[]
   try {
-    all = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, (p) => p.messages ?? [])) as RawMessage[]
+    kept = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, pick)) as RawMessage[]
   } catch (err) {
     if (err instanceof SlackApiError && err.slackError === 'thread_not_found') return []
     throw err
   }
-  const after = opts.oldest
-  const kept = after === undefined ? all : all.filter((m) => (m.ts ?? '') > after)
   return kept.sort(byTs).slice(0, opts.limit)
 }
 

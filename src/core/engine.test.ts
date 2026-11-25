@@ -728,6 +728,19 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
+  test('7.4: a split draft send cut by a crash after its first part is failed at restart, not sent', async () => {
+    const text = `${'a'.repeat(3_000)}\n\n${'b'.repeat(3_000)}`
+    const { draftId } = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text })
+    h.adapter.scriptPost({ kind: 'hold' })
+    void h.engine.op({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId: draftId!, action: 'send' })
+    await h.adapter.nextHeld()
+    const again = await crashAndRestart()
+    expect(again.repo.drafts.get(draftId!)!.state).toBe('failed')
+    const [view] = await again.data({ op: 'list_drafts', sessionId: ASSISTANT, state: 'failed' })
+    expect(view!.error).toBe('only part of the text was posted')
+    again.repo.close()
+  })
+
   test('7.4: a self-DM preview cut by a crash is linked at restart, so a ✅ on it sends the draft', async () => {
     h.adapter.scriptPost({ kind: 'hold' })
     void send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
@@ -1141,7 +1154,7 @@ describe('catch-up (7.5)', () => {
     expect([2, 3].map((n) => x.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
   })
 
-  test('7.5: a read that fails for good does not stop the later reads, and progress still completes', async () => {
+  test('7.5: a read that fails for good does not stop the later reads, and progress counts it as not done', async () => {
     const adapter = new (class extends FakeAdapter {
       override async *replies(t: string, o: { oldest?: string; limit: number }) {
         if (t === ref(CHAN, 1)) throw new Error('conversations.replies: thread_not_found')
@@ -1157,7 +1170,7 @@ describe('catch-up (7.5)', () => {
     expect(x.repo.inbox.get(ref(GDM, 3))?.state).toBe('queued')
     const st = await x.data({ op: 'status', sessionId: ASSISTANT })
     expect(st.accounts[0]!.catchup).toEqual({ done: expect.any(Number), total: expect.any(Number) })
-    expect(st.accounts[0]!.catchup!.done).toBe(st.accounts[0]!.catchup!.total)
+    expect(st.accounts[0]!.catchup!.done).toBe(st.accounts[0]!.catchup!.total - 1)
   })
 
   test('7.5: a catch-up cut short keeps its start; a live message moving the watermark does not hide the span', async () => {

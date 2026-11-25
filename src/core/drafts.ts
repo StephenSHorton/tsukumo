@@ -313,16 +313,24 @@ export class DraftDesk {
    * (7.4): what the interrupted send or preview would have done happens now,
    * so the draft is not sent twice and a ✅ on its preview is recognised.
    */
-  recovered(id: string, ref: string, isPreview: boolean): void {
+  recovered(id: string, post: { preview: string } | { sent: string; complete: boolean }): void {
     const d = this.drafts.get(id)
     if (!d) return
-    if (isPreview) {
-      if (d.selfDmRef === null) this.drafts.setPreview(id, ref)
+    if ('preview' in post) {
+      if (d.selfDmRef === null) this.drafts.setPreview(id, post.preview)
       return
     }
     if (d.state !== 'pending' && d.state !== 'failed') return
     // send() records the decider before posting; a row from before that has none.
-    this.sent(id, ref, d.decidedBy ?? 'pane')
+    const decidedBy = d.decidedBy ?? 'pane'
+    if (post.complete) {
+      this.sent(id, post.sent, decidedBy)
+      return
+    }
+    // As a live send cut short: failed with why, never sent (the person sees what went out).
+    this.errors.set(id, 'only part of the text was posted')
+    const f = this.drafts.markFailed(id, decidedBy)
+    if (f) this.changed(f, null)
   }
 
   discard(id: string, decidedBy: DraftDecider): DecideResult {

@@ -266,6 +266,17 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(api.callsTo('conversations.history')[0]?.params).toMatchObject({ channel: DM, oldest: '1700000000.000000', include_all_metadata: 'true' })
   })
 
+  test('replies after `oldest`: an old root sent back is not counted toward the limit; a deleted root reads as empty', async () => {
+    const root = { ts: '1700000000.000100', thread_ts: '1700000000.000100', user: OTHER, text: 'old root' }
+    const reply = (n: number) => ({ ts: `17000001${String(n).padStart(2, '0')}.000000`, thread_ts: root.ts, user: OTHER, text: `r${n}` })
+    const { adapter } = await started((a) => a.on('conversations.replies', (p) => p.ts === root.ts
+      ? (p.cursor ? { ok: true, messages: [root, reply(3)] } : { ok: true, messages: [root, reply(1), reply(2)], response_metadata: { next_cursor: 'c2' } })
+      : slackError('thread_not_found')))
+    const got = await collect(adapter.replies(msgRef(CHANNEL, root.ts), { oldest: '1700000050.000000', limit: 3 }))
+    expect(got.map((m) => m.text)).toEqual(['r1', 'r2', 'r3'])
+    expect(await collect(adapter.replies(msgRef(CHANNEL, '1700000009.000100'), { oldest: '1700000050.000000', limit: 3 }))).toEqual([])
+  })
+
   test('catchUp adds replies under roots whose latest_reply is newer, merged in ts order', async () => {
     const oldest = '1700000100.000000'
     const { adapter, api } = await started((a) => a
