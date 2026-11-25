@@ -14,7 +14,7 @@ import {
 } from './commands'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
-import { isCommandOrigin, isGatePersonOrigin, isTypedInput, originAtStart, rememberPrompt } from './origin'
+import { isCommandOrigin, isGatePersonOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin } from './origin'
 import { band } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
 import type { Ui } from './pane/row'
@@ -378,10 +378,19 @@ async function onPromptSubmit($: EngineInterface, e: PromptSubmitInput) {
   }
   if (isTypedInput(kind) && (await read($, dropPendingAtom))) {
     await update($, dropPendingAtom, () => false)
-    await op($, { op: 'assistant_ready' })
-    void pumpSubmit($)
+    void readyThenPump($)
   }
   if (e.turnId !== undefined && !isTypedInput(kind)) await downgradeIfWake($, e.turnId, kind)
+}
+
+/**
+ * After a drop, the person's input clears the Stop (7.3): tell the router, then
+ * submit what waits. Not awaited by the prompt hook: call.ts can take up to 25 s
+ * when it has to start the router, and the person's prompt must not wait on it.
+ */
+async function readyThenPump($: EngineInterface) {
+  await op($, { op: 'assistant_ready' })
+  await pumpSubmit($)
 }
 
 /** Text from anyone but the person joined a running wake turn: from now on it is `other` (U4). */
@@ -438,18 +447,17 @@ async function onTurnComplete($: EngineInterface, turnId: string) {
   if (wantAttach && !stopChild && !respawnTimer) startAttach($)
 }
 
-/** The origin a tool call carries: a subagent's or an engine fork's is `other`, as is a call outside any known turn. */
-async function currentOrigin($: EngineInterface, agentId: string | undefined): Promise<TurnOrigin> {
-  if (agentId !== undefined) return { kind: 'other', detail: 'a subagent or engine fork' }
-  await originReady
-  return (await read($, turnAtom))?.origin ?? { kind: 'other', detail: 'no known turn' }
+async function currentOrigin($: EngineInterface, agentId: string | undefined, caller: string): Promise<TurnOrigin> {
+  // Only the model's own main-loop call waits for the turn's origin.
+  if (caller === 'engine' && agentId === undefined) await originReady
+  return toolCallOrigin(caller, agentId, (await read($, turnAtom))?.origin)
 }
 
-async function runTool($: EngineInterface, name: string, input: Readonly<Record<string, unknown>>): Promise<string> {
+async function runTool($: EngineInterface, name: string, input: Readonly<Record<string, unknown>>, caller: string): Promise<string> {
   const built = buildOp(name, input)
   if (!built.ok) return JSON.stringify({ error: built.error })
   const agentId = typeof input.agentId === 'string' ? input.agentId : undefined
-  const turnOrigin = await currentOrigin($, agentId)
+  const turnOrigin = await currentOrigin($, agentId, caller)
   return resultText(built.body.op, await op($, built.body as Extract<OpBody, { op: OpName }>, { turnOrigin }))
 }
 
@@ -716,8 +724,8 @@ export const register: Register = (on, pluginOptions) => {
   })
 
   // One hook for every tool this plugin registered; the name picks the op (tools.ts).
-  on('tool.run', { tool: TOOL_PREFIX_RE }, async ($, e) => ({
-    result: await runTool($, String(e.tool).replace(TOOL_PREFIX_RE, ''), e as unknown as Readonly<Record<string, unknown>>),
+  on('tool.run', { tool: TOOL_PREFIX_RE }, async ($, e, next) => ({
+    result: await runTool($, String(e.tool).replace(TOOL_PREFIX_RE, ''), e as unknown as Readonly<Record<string, unknown>>, next.origin.plugin),
   })).catch(() => ({ result: JSON.stringify({ error: 'the Tsukumo tool failed in the mod' }) }))
 
   on('command.run', { command: 'tsukumo' }, async ($, e) => ({ text: await runCommand($, e.args, e.origin.kind) }))

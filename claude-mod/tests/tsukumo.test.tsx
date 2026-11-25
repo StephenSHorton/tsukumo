@@ -5,7 +5,7 @@ import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 import { parseCommand } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
-import { originAtStart, wakeIdIn } from '../hooks/origin'
+import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
 import { withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText } from '../hooks/tools'
 import type { DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
@@ -79,6 +79,8 @@ type Setup = {
   submit?: (e: PromptSubmitInput) => PromptSubmitResult | Promise<PromptSubmitResult>
   /** What the fake router answers; the default answers each op plausibly. */
   answer?: (req: Request) => OpResult | undefined
+  /** Holds call.ts for a request until it resolves (a slow router start). */
+  hold?: (req: Request) => Promise<void> | undefined
   /** The attach child's stdout, chunk by chunk; then it waits for `hold` and exits with `code`. */
   attach?: { chunks: string[]; hold?: Promise<void>; code?: number }
 }
@@ -106,11 +108,12 @@ function world(on: On, setup: Setup = {}) {
     toasts.push(e.text)
     return { value: undefined }
   })
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     argvs.push([...e.argv])
     if (e.argv[0] === 'git') return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
     const req = JSON.parse(e.init?.stdin ?? '{}') as Request
     requests.push(req)
+    await setup.hold?.(req)
     const answer = setup.answer?.(req) ?? defaultAnswer(req)
     return { value: { exitCode: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: '' } } as never
   })
@@ -330,6 +333,32 @@ describe('the assistant link', () => {
     expect(w.ops('assistant_ready').length).toBe(1)
   })
 
+  test('after a drop the typed prompt enters at once; a slow assistant_ready goes behind it', async ($, on) => {
+    let routerUp!: () => void
+    const slowReady = new Promise<void>((r) => (routerUp = r))
+    const submitted: string[] = []
+    let dropped = false
+    const w = world(on, {
+      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      submit: e => {
+        submitted.push(e.text)
+        if (e.origin.kind === 'plugin' && !dropped) {
+          dropped = true
+          return { drop: 'a Stop stands' }
+        }
+        return { text: e.text }
+      },
+      hold: req => (req.op === 'assistant_ready' ? slowReady : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await typed($, 'carry on')
+    expect(submitted.at(-1)).toBe('carry on')
+    routerUp()
+    await w.clock.settle()
+    expect(w.ops('assistant_ready').length).toBe(1)
+  })
+
   test('a refused submit falls back to append: ack appended and a toast (7.3)', async ($, on) => {
     const session = mock.session(on)
     const w = world(on, {
@@ -481,6 +510,17 @@ describe('turn origin', () => {
     await w.clock.settle()
     await $.tool.run(send as never)
     expect(w.ops('send_as_me')[0]?.turnOrigin).toEqual(expect.objectContaining({ kind: 'other' }))
+  })
+
+  test('a tool call another plugin made ($.tool.call) is other, even in a person or wake turn (8.4 fail closed)', () => {
+    const person = { kind: 'person' } as const
+    const wake = { kind: 'wake', wakeId: WAKE } as const
+    expect(toolCallOrigin('engine', undefined, person)).toEqual(person)
+    expect(toolCallOrigin('engine', undefined, wake)).toEqual(wake)
+    expect(toolCallOrigin('other-mod', undefined, person)).toEqual({ kind: 'other', detail: 'called by other-mod' })
+    expect(toolCallOrigin('hook:tool.check', undefined, wake)).toEqual(expect.objectContaining({ kind: 'other' }))
+    expect(toolCallOrigin('engine', 'a1', person)).toEqual(expect.objectContaining({ kind: 'other' }))
+    expect(toolCallOrigin('engine', undefined, undefined)).toEqual(expect.objectContaining({ kind: 'other' }))
   })
 
   test('a subagent call, or one outside any turn, is other', async ($, on) => {

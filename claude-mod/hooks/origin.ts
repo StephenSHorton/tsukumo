@@ -52,3 +52,15 @@ export function originAtStart(text: string, prompts: readonly PersonPrompt[]): T
   if (prompts.some(p => p.text === text)) return { kind: 'person' }
   return { kind: 'other', detail: 'not started by a wake or a typed prompt' }
 }
+
+/**
+ * The origin a tool call carries (8.4, fail closed): only the model's own call
+ * in the main loop (`caller`, from next.origin.plugin, is the engine) gets the
+ * turn's origin. A call another plugin or hook made with `$.tool.call`, a
+ * subagent's, an engine fork's and a call outside any known turn are `other`.
+ */
+export function toolCallOrigin(caller: string, agentId: string | undefined, turn: TurnOrigin | undefined): TurnOrigin {
+  if (caller !== 'engine') return { kind: 'other', detail: `called by ${caller}` }
+  if (agentId !== undefined) return { kind: 'other', detail: 'a subagent or engine fork' }
+  return turn ?? { kind: 'other', detail: 'no known turn' }
+}
