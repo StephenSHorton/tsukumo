@@ -82,6 +82,26 @@ describe('router lifecycle (4.3)', () => {
     expect(await run()).toBeNull()
   })
 
+  test('while the engine is still stopping, the socket answers: a second starter finds it alive, not stale', async () => {
+    t = tempHome()
+    let finishStop!: () => void
+    const engine = fakeEngine()
+    engine.stop = () => new Promise<void>((r) => (finishStop = r))
+    let clock = Date.now()
+    const r = await run({ now: () => clock, deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }) })
+    const stopping = r!.stop()
+    await waitFor(() => finishStop !== undefined)
+    clock += 60_000 // well past the lock's start grace
+    expect((await socketStatus())?.pid).toBe(process.pid)
+    expect(await run({ now: () => clock })).toBeNull()
+    const op = await request(t.paths.sock, 'POST', '/op', { op: 'ping', sessionId: 's1' })
+    expect(await op.json()).toMatchObject({ ok: false, error: 'stopping' })
+    finishStop()
+    await stopping
+    expect(existsSync(t.paths.lock)).toBe(false)
+    expect(existsSync(t.paths.sock)).toBe(false)
+  })
+
   test('POST /stop stops it', async () => {
     t = tempHome()
     const r = await run()

@@ -81,8 +81,12 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
       clearInterval(idleTimer)
       clearInterval(pruneTimer)
       try {
-        await server.stop()
+        // The engine (adapters, catch-up) stops while the socket still answers
+        // /status with our pid: a starter meanwhile sees a live router, not a
+        // stale lock to break, so two routers never share the Slack app (4.3).
+        server.setStopping()
         await deps.engine.stop()
+        await server.stop()
         deps.close?.()
       } catch (err) {
         log('error', 'error while stopping', { err })

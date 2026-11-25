@@ -132,6 +132,17 @@ describe('adapter start failures (4.3)', () => {
   })
 })
 
+describe('stop (4.3)', () => {
+  test('adapters stop before the drain, and no op but status runs on a stopping engine', async () => {
+    await h.engine.stop()
+    expect(h.adapter.started).toBe(false)
+    expect(await h.engine.op({ op: 'send_as_me', sessionId: ASSISTANT, platform: 'slack', conversation: DM, text: 'x', turnOrigin: { kind: 'person' } }))
+      .toEqual({ ok: false, error: 'stopping' })
+    expect((await h.engine.op({ op: 'status', sessionId: ASSISTANT })).ok).toBe(true)
+    expect(h.adapter.posts).toHaveLength(0)
+  })
+})
+
 describe('undeliverable wakes never hold the slot (7.3)', () => {
   const DEAD_WS = 'slack:T9999ZZZZ'
   const DEAD_DM = `${DEAD_WS}/D0999ZZZZ`
@@ -1002,6 +1013,52 @@ describe('catch-up (7.5)', () => {
     await x.start()
     expect([2, 3, 4].map((n) => x.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued', 'delivered'])
     expect(x.repo.messages.get(ref(DM, 2))!.via).toBe('catchup')
+  })
+
+  /** history() of the DM throws `fail(n)` while it returns an error for call n (1-based). */
+  function failingDmHistory(fail: (n: number) => Error | null): FakeAdapter {
+    let n = 0
+    return new (class extends FakeAdapter {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        if (c === DM) {
+          const err = fail(++n)
+          if (err) throw err
+        }
+        yield* super.history(c, o)
+      }
+    })(account)
+  }
+
+  test('7.5 step 10: a read rate limited again and again pauses and retries; nothing is skipped', async () => {
+    const adapter = failingDmHistory((n) => (n <= 4 ? new RateLimited(5_000) : null))
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    for (const n of [2, 3]) adapter.seedMessage(msg(DM, n))
+    await x.start()
+    expect(x.sleeps.filter((ms) => ms === 5_000)).toHaveLength(4)
+    expect([2, 3].map((n) => x.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
+  })
+
+  test('7.5: a catch-up cut short keeps its start; a live message moving the watermark does not hide the span', async () => {
+    let x: Harness
+    const adapter = failingDmHistory((n) => {
+      if (n === 2) void x.engine.stop()
+      return new TransientBeforeSend('offline')
+    })
+    x = fresh(adapter)
+    storeLive(x, 1)
+    await x.start()
+    expect(x.repo.inbox.get(ref(DM, 2))).toBeNull()
+    // Later, a live message is stored while catch-up has still not read the gap.
+    x.repo.messages.upsertWithWatermark({ msg: msg(DM, 5), author: 'other', via: 'live', conversation: conv(DM), dedupeKey: 'k5' })
+    const dir = x.dir
+    x.repo.close()
+    const y = harness({ dir })
+    for (const n of [2, 3, 5]) y.adapter.seedMessage(msg(DM, n))
+    await y.start()
+    expect([2, 3].map((n) => y.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
+    expect(y.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
+    h = y
   })
 
   test('R3: a crash between receipt and storage leaves the watermark behind; the restart catches the message', async () => {

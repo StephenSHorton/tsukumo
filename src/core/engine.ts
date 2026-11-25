@@ -156,6 +156,9 @@ class CoreEngineImpl implements CoreEngine {
   private readonly parked = new Map<string, Array<{ adapter: Adapter; ev: NormalizedEvent }>>()
   private cancelTimer: (() => void) | null = null
   private stopped = false
+  /** Resolves when stop() begins, so waits in catch-up end early. */
+  private readonly stopSignal: Promise<void>
+  private signalStop!: () => void
 
   constructor(deps: EngineDeps) {
     this.repo = deps.repo
@@ -168,6 +171,7 @@ class CoreEngineImpl implements CoreEngine {
     this.sleep = deps.sleep ?? ((ms) => Bun.sleep(ms))
     this.version = deps.version ?? '0.0.0'
     this.pending = [...deps.adapters]
+    this.stopSignal = new Promise((r) => (this.signalStop = r))
     this.inbox = new Inbox(this.repo, this.now)
     this.desk = new DraftDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
@@ -241,11 +245,15 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
+  /**
+   * Stops hearing first (adapters, catch-up between reads, timers), then
+   * drains what is in flight, so a stop is short and nothing new starts.
+   */
   async stop(): Promise<void> {
     this.stopped = true
+    this.signalStop()
     this.cancelTimer?.()
     this.cancelTimer = null
-    await this.idle()
     for (const a of this.adapters.values()) {
       try {
         await a.stop()
@@ -253,6 +261,7 @@ class CoreEngineImpl implements CoreEngine {
         this.log('warn', 'adapter stop failed', { err })
       }
     }
+    await this.idle()
   }
 
   async idle(): Promise<void> {
@@ -1003,12 +1012,15 @@ class CoreEngineImpl implements CoreEngine {
         })
       },
       progress: (ws, done, total) => this.accountState.set(ws, { ...(this.accountState.get(ws) ?? { state: 'connecting' }), catchup: { done, total } }),
+      stopped: () => this.stopped,
+      wait: (ms) => Promise.race([this.sleep(ms), this.stopSignal]),
     }, adapter, snapshot)
   }
 
   // ---------------------------------------------------------------------- ops
 
   op<K extends OpName>(req: OpRequestOf<K>): Promise<OpResult<K>> {
+    if (this.stopped && req.op !== 'status') return Promise.resolve(fail('stopping') as OpResult<K>)
     return this.runOp(req as OpRequest).then(
       (r) => r as OpResult<K>,
       (err: unknown) => {

@@ -32,6 +32,11 @@ export interface RouterServerOptions {
 export interface RouterServer {
   /** The engine has started: ops and attach are served from now on. */
   setReady(): void
+  /**
+   * The router is stopping: ops and attach are refused, but GET /status still
+   * answers with this pid, so no starter takes the lock as stale meanwhile (4.3).
+   */
+  setStopping(): void
   assistantAttached(): boolean
   stop(): Promise<void>
 }
@@ -68,6 +73,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   const streams = new Map<string, AttachStream>()
   // The socket listens before the engine has started, so liveness checks see the pid at once (4.3).
   let ready = false
+  let stopping = false
 
   async function status(): Promise<OpResult<'status'>> {
     let r: OpResult<'status'>
@@ -106,6 +112,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
 
   async function handleOp(req: Request): Promise<Response> {
     opts.onActivity()
+    if (stopping) return json({ ok: false, error: 'stopping' })
     if (!ready) return json({ ok: false, error: 'starting' })
     let body: unknown
     try {
@@ -137,6 +144,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
       return json({ error: 'invalid_request' }, 400)
     }
     if (!parsed.success) return json({ error: 'invalid_request' }, 400)
+    if (stopping) return json({ error: 'stopping' }, 503)
     if (!ready) return json({ error: 'starting' }, 503)
     const { sessionId } = parsed.data
     const st = await status()
@@ -254,6 +262,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
 
   return {
     setReady: () => void (ready = true),
+    setStopping: () => void (stopping = true),
     assistantAttached: () => streams.size > 0,
     async stop() {
       for (const s of [...streams.values()]) s.close('router_stop')
