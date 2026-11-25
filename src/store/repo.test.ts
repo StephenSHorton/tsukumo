@@ -1,0 +1,594 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { SETTING_DEFAULTS, type ChatMessage, type Conversation } from '../core/types.ts'
+import { openRepo } from './repo.ts'
+import type { DraftRow, InboxRow, NewAgentPost, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
+
+const T0 = 1_800_000_000_000
+const WS = 'slack:T0123ABCD'
+const WS2 = 'slack:T0999WXYZ'
+const DM = `${WS}/D0456EFGH`
+const CHAN = `${WS}/C0456EFGH`
+const SELF_DM = `${WS}/D0111AAAA`
+const ts = (n: number): string => `1700000000.${String(n).padStart(6, '0')}`
+const m = (conv: string, n: number): string => `${conv}/${ts(n)}`
+
+let dir: string
+let clock: { t: number }
+let repo: Repo
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'tsukumo-repo-'))
+  clock = { t: T0 }
+  repo = openRepo(join(dir, 'state.db'), { now: () => clock.t })
+})
+
+afterEach(() => {
+  repo.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+const dmConv: Conversation = { ref: DM, platform: 'slack', workspace: WS, kind: 'dm', name: 'DM with Someone' }
+const chanConv: Conversation = { ref: CHAN, platform: 'slack', workspace: WS, kind: 'channel', name: '#general' }
+
+function chat(ref: string, over: Partial<ChatMessage> = {}): ChatMessage {
+  const conversation = ref.slice(0, ref.lastIndexOf('/'))
+  return {
+    ref, platform: 'slack', workspace: WS, conversation, conversationKind: 'dm', isThreadRoot: false,
+    authorId: 'U0789XYZ', authorName: 'Someone', fromSelf: false, isBot: false, text: 'hello', mentions: [], files: [],
+    at: T0 - 1000, ...over,
+  }
+}
+
+function inboxRow(ref: string, over: Partial<InboxRow> = {}): Omit<InboxRow, 'updatedAt'> {
+  return {
+    ref, conversation: ref.slice(0, ref.lastIndexOf('/')), thread: null, reason: 'dm', tier: 'draft', state: 'queued',
+    wakeId: null, deferUntil: null, note: null, overdueNotified: false, createdAt: T0, ...over,
+  }
+}
+
+function store(ref: string, over: Partial<StoreMessageInput> = {}, msg: Partial<ChatMessage> = {}): { inboxInserted: boolean } {
+  return repo.messages.upsertWithWatermark({
+    msg: chat(ref, msg), author: 'other', via: 'live', conversation: dmConv, dedupeKey: `slack:key:${ref}`, ...over,
+  })
+}
+
+describe('meta', () => {
+  test('get/set', () => {
+    expect(repo.meta.get('missing')).toBeNull()
+    repo.meta.set('k', 'v1')
+    repo.meta.set('k', 'v2')
+    expect(repo.meta.get('k')).toBe('v2')
+    expect(repo.meta.get('schema_version')).toBe('1')
+  })
+})
+
+describe('accounts', () => {
+  test('upsert, get, list, touch only moves forward', () => {
+    repo.accounts.upsert({
+      platform: 'slack', workspace: WS, workspaceName: 'Acme', selfUserId: 'U0123SELF', selfDm: SELF_DM,
+      connectedAt: T0, lastEventAt: null,
+    })
+    repo.accounts.upsert({
+      platform: 'slack', workspace: WS2, workspaceName: 'Other', selfUserId: 'U0456SELF', connectedAt: null, lastEventAt: null,
+    })
+    expect(repo.accounts.get(WS)?.selfDm).toBe(SELF_DM)
+    expect(repo.accounts.get(WS2)).toEqual({
+      platform: 'slack', workspace: WS2, workspaceName: 'Other', selfUserId: 'U0456SELF', connectedAt: null, lastEventAt: null,
+    })
+    expect(repo.accounts.list().map((a) => a.workspace)).toEqual([WS, WS2])
+    repo.accounts.touch(WS, T0 + 5)
+    repo.accounts.touch(WS, T0 + 1)
+    expect(repo.accounts.get(WS)?.lastEventAt).toBe(T0 + 5)
+    expect(repo.accounts.get('slack:T0NOPE')).toBeNull()
+  })
+})
+
+describe('conversations', () => {
+  test('upsert updates kind and name but never the watermark', () => {
+    store(m(DM, 5))
+    repo.conversations.upsert({ ...dmConv, name: 'Renamed' }, T0 + 9)
+    expect(repo.conversations.get(DM)).toEqual({
+      ref: DM, workspace: WS, kind: 'dm', name: 'Renamed', watermark: ts(5), updatedAt: T0 + 9,
+    })
+  })
+
+  test('snapshotWatermarks is per workspace (R23) and skips conversations with none', () => {
+    store(m(DM, 3))
+    repo.conversations.upsert(chanConv, T0)
+    const other: Conversation = { ref: `${WS2}/D0456EFGH`, platform: 'slack', workspace: WS2, kind: 'dm', name: 'x' }
+    repo.messages.upsertWithWatermark({
+      msg: chat(`${WS2}/D0456EFGH/${ts(9)}`, { workspace: WS2 }), author: 'other', via: 'live', conversation: other, dedupeKey: 'k2',
+    })
+    expect([...repo.conversations.snapshotWatermarks(WS)]).toEqual([[DM, ts(3)]])
+    expect([...repo.conversations.snapshotWatermarks(WS2)]).toEqual([[other.ref, ts(9)]])
+    expect(repo.conversations.list(WS).map((c) => c.ref)).toEqual([CHAN, DM])
+    expect(repo.conversations.list()).toHaveLength(3)
+  })
+})
+
+describe('messages.upsertWithWatermark (7.5 step 6)', () => {
+  test('stores the message, moves the watermark, writes the dedupe key, inserts the inbox row', () => {
+    const r = store(m(DM, 2), { inbox: inboxRow(m(DM, 2)) })
+    expect(r.inboxInserted).toBe(true)
+    expect(repo.messages.get(m(DM, 2))?.text).toBe('hello')
+    expect(repo.conversations.get(DM)?.watermark).toBe(ts(2))
+    expect(repo.seenEvents.has(`slack:key:${m(DM, 2)}`)).toBe(true)
+    expect(repo.inbox.get(m(DM, 2))?.updatedAt).toBe(T0)
+  })
+
+  test('the watermark only moves forward', () => {
+    store(m(DM, 7))
+    store(m(DM, 3))
+    expect(repo.conversations.get(DM)?.watermark).toBe(ts(7))
+    store(m(DM, 8))
+    expect(repo.conversations.get(DM)?.watermark).toBe(ts(8))
+  })
+
+  test('Discord watermarks compare as numbers, not text', () => {
+    const conv: Conversation = {
+      ref: 'discord:123456789012345678/223456789012345678', platform: 'discord', workspace: 'discord:123456789012345678',
+      kind: 'channel', name: '#general',
+    }
+    const put = (id: string): void => void repo.messages.upsertWithWatermark({
+      msg: { ...chat(`${conv.ref}/${id}`), platform: 'discord', workspace: conv.workspace },
+      author: 'other', via: 'live', conversation: conv, dedupeKey: id,
+    })
+    put('99999999999999999') // 17 digits
+    put('100000000000000000') // 18 digits, newer
+    put('99999999999999998')
+    expect(repo.conversations.get(conv.ref)?.watermark).toBe('100000000000000000')
+  })
+
+  test('one wake per message: a second store of the same ref inserts no inbox row (R1)', () => {
+    expect(store(m(DM, 2), { inbox: inboxRow(m(DM, 2)) }).inboxInserted).toBe(true)
+    expect(store(m(DM, 2), { via: 'catchup', inbox: inboxRow(m(DM, 2)) }).inboxInserted).toBe(false)
+    expect(repo.inbox.listByState(['queued'])).toHaveLength(1)
+  })
+
+  test('a throw after it in the same transaction leaves no watermark, key, message or inbox row (R3)', () => {
+    expect(() =>
+      repo.transaction(() => {
+        store(m(DM, 4), { inbox: inboxRow(m(DM, 4)) })
+        throw new Error('crash before commit')
+      }),
+    ).toThrow('crash before commit')
+    expect(repo.messages.get(m(DM, 4))).toBeNull()
+    expect(repo.conversations.get(DM)).toBeNull()
+    expect(repo.seenEvents.has(`slack:key:${m(DM, 4)}`)).toBe(false)
+    expect(repo.inbox.get(m(DM, 4))).toBeNull()
+  })
+
+  test('refuses a message whose conversation differs from the given one', () => {
+    expect(() => store(m(CHAN, 1))).toThrow(/differ/)
+  })
+
+  test('a re-store keeps deleted and the first via, and refreshes content', () => {
+    store(m(DM, 1))
+    expect(repo.messages.markDeleted(m(DM, 1))).toBe(true)
+    expect(repo.messages.markDeleted(m(DM, 1))).toBe(false)
+    store(m(DM, 1), { via: 'catchup' }, { text: 'changed', files: [{ name: 'a.png', size: 3 }] })
+    const got = repo.messages.get(m(DM, 1))!
+    expect(got).toMatchObject({ deleted: true, via: 'live', text: 'changed', files: [{ name: 'a.png', size: 3 }] })
+  })
+})
+
+describe('messages read and edit', () => {
+  beforeEach(() => {
+    repo.conversations.upsert(chanConv, T0)
+    const put = (n: number, over: Partial<ChatMessage>): void => void repo.messages.upsertWithWatermark({
+      msg: chat(m(CHAN, n), { conversationKind: 'channel', at: T0 + n, ...over }), author: 'other', via: 'live',
+      conversation: chanConv, dedupeKey: `k${n}`,
+    })
+    put(1, {})
+    put(2, { thread: m(CHAN, 2), isThreadRoot: true }) // a root with replies
+    put(3, { thread: m(CHAN, 2) })
+    put(4, {})
+    put(5, { thread: m(CHAN, 2) })
+  })
+
+  const refs = (xs: Array<{ ref: string }>): string[] => xs.map((x) => x.ref)
+
+  test('newest first; thread null is the top level including roots; a thread includes its root', () => {
+    expect(refs(repo.messages.list(CHAN, { limit: 10 }))).toEqual([m(CHAN, 5), m(CHAN, 4), m(CHAN, 3), m(CHAN, 2), m(CHAN, 1)])
+    expect(refs(repo.messages.list(CHAN, { thread: null, limit: 10 }))).toEqual([m(CHAN, 4), m(CHAN, 2), m(CHAN, 1)])
+    expect(refs(repo.messages.list(CHAN, { thread: m(CHAN, 2), limit: 10 }))).toEqual([m(CHAN, 5), m(CHAN, 3), m(CHAN, 2)])
+  })
+
+  test('a root stored before it had replies still heads its thread', () => {
+    repo.messages.upsertWithWatermark({
+      msg: chat(m(CHAN, 6), { conversationKind: 'channel', at: T0 + 6, thread: m(CHAN, 4) }), author: 'other',
+      via: 'live', conversation: chanConv, dedupeKey: 'k6',
+    })
+    expect(refs(repo.messages.list(CHAN, { thread: m(CHAN, 4), limit: 10 }))).toEqual([m(CHAN, 6), m(CHAN, 4)])
+  })
+
+  test('limit and before (stored or not)', () => {
+    expect(refs(repo.messages.list(CHAN, { limit: 2, before: m(CHAN, 4) }))).toEqual([m(CHAN, 3), m(CHAN, 2)])
+    // Not stored: its time comes from the ts (1700000000.000004 s is long before T0), so nothing is older.
+    expect(repo.messages.list(CHAN, { limit: 5, before: m(CHAN, 99) })).toEqual([])
+  })
+
+  test('updateText (Q12) changes text and edited_at only', () => {
+    expect(repo.messages.updateText(m(CHAN, 1), 'edited', T0 + 50)).toBe(true)
+    expect(repo.messages.get(m(CHAN, 1))).toMatchObject({ text: 'edited', editedAt: T0 + 50, authorId: 'U0789XYZ' })
+    expect(repo.messages.updateText(m(CHAN, 77), 'x', 1)).toBe(false)
+  })
+})
+
+describe('seenEvents', () => {
+  test('add is false the second time', () => {
+    expect(repo.seenEvents.has('slack:Ev01')).toBe(false)
+    expect(repo.seenEvents.add('slack:Ev01', T0)).toBe(true)
+    expect(repo.seenEvents.add('slack:Ev01', T0)).toBe(false)
+    expect(repo.seenEvents.has('slack:Ev01')).toBe(true)
+  })
+})
+
+describe('threads', () => {
+  test('note creates, ORs flags in, and moves lastReplyAt forward only', () => {
+    const root = m(CHAN, 1)
+    repo.threads.note(root, CHAN, { personIn: true })
+    expect(repo.threads.get(root)).toEqual({ root, conversation: CHAN, personIn: true, agentIn: false, checked: false, lastReplyAt: null })
+    repo.threads.note(root, CHAN, { agentIn: true, personIn: false, lastReplyAt: T0 + 10 })
+    repo.threads.note(root, CHAN, { checked: true, lastReplyAt: T0 + 5 })
+    repo.threads.note(root, CHAN, {})
+    expect(repo.threads.get(root)).toEqual({ root, conversation: CHAN, personIn: true, agentIn: true, checked: true, lastReplyAt: T0 + 10 })
+  })
+
+  test('listActive returns threads with a reply since the cutoff', () => {
+    repo.threads.note(m(CHAN, 1), CHAN, { lastReplyAt: T0 - 10 })
+    repo.threads.note(m(CHAN, 2), CHAN, { lastReplyAt: T0 })
+    repo.threads.note(m(CHAN, 3), CHAN, { checked: true })
+    expect(repo.threads.listActive(T0).map((t) => t.root)).toEqual([m(CHAN, 2)])
+  })
+})
+
+describe('agentPosts (6.1, 7.4)', () => {
+  let seq = 0
+  const post = (over: Partial<NewAgentPost> = {}): NewAgentPost => ({
+    id: `p_${String(++seq).padStart(26, '0')}`, conversation: DM, thread: null, replyTo: m(DM, 1), textHash: 'h1',
+    sessionId: 's1', draftId: null, allowDup: false, partOf: null, startedAt: T0, ...over,
+  })
+  const WINDOW = 600_000
+
+  test('reserve inserts a posting row', () => {
+    const p = post()
+    expect(repo.agentPosts.reserve(p, WINDOW)).toEqual({ ok: true })
+    expect(repo.agentPosts.get(p.id)).toEqual({ ...p, ref: null, state: 'posting', postedAt: null })
+  })
+
+  test.each(['posting', 'posted', 'unknown'] as const)('a reply to the same message while one is %s is a duplicate', (state) => {
+    const first = post()
+    repo.agentPosts.reserve(first, WINDOW)
+    if (state === 'posted') repo.agentPosts.confirm(first.id, m(DM, 2), T0)
+    if (state === 'unknown') repo.agentPosts.markUnknown(first.id)
+    const r = repo.agentPosts.reserve(post({ textHash: 'other' }), WINDOW)
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.existing.id).toBe(first.id)
+  })
+
+  test('only a failed row lets a new reply through', () => {
+    const first = post()
+    repo.agentPosts.reserve(first, WINDOW)
+    repo.agentPosts.fail(first.id)
+    expect(repo.agentPosts.reserve(post(), WINDOW).ok).toBe(true)
+  })
+
+  test('allowDup passes, but a later normal reply still sees the allowDup row', () => {
+    repo.agentPosts.reserve(post(), WINDOW)
+    expect(repo.agentPosts.reserve(post({ allowDup: true }), WINDOW).ok).toBe(true)
+    expect(repo.agentPosts.byReplyTo(m(DM, 1))).toHaveLength(2)
+
+    const onlyDup = post({ replyTo: m(DM, 9), allowDup: true })
+    repo.agentPosts.reserve(onlyDup, WINDOW)
+    expect(repo.agentPosts.reserve(post({ replyTo: m(DM, 9) }), WINDOW).ok).toBe(false)
+  })
+
+  describe('posts with no replyTo: same text, conversation and thread', () => {
+    const plain = (over: Partial<NewAgentPost> = {}): NewAgentPost => post({ replyTo: null, ...over })
+
+    test('duplicate while the first is posting or unknown', () => {
+      const first = plain()
+      repo.agentPosts.reserve(first, WINDOW)
+      expect(repo.agentPosts.reserve(plain(), WINDOW).ok).toBe(false)
+      repo.agentPosts.markUnknown(first.id)
+      expect(repo.agentPosts.reserve(plain({ startedAt: T0 + 10 * WINDOW }), WINDOW).ok).toBe(false)
+    })
+
+    test('duplicate within the window after posted, allowed after it', () => {
+      const first = plain()
+      repo.agentPosts.reserve(first, WINDOW)
+      repo.agentPosts.confirm(first.id, m(DM, 2), T0 + 1000)
+      expect(repo.agentPosts.reserve(plain({ startedAt: T0 + 1000 + WINDOW }), WINDOW).ok).toBe(false)
+      expect(repo.agentPosts.reserve(plain({ startedAt: T0 + 1001 + WINDOW }), WINDOW).ok).toBe(true)
+    })
+
+    test('different text, thread or conversation, or a failed first post, is not a duplicate', () => {
+      const first = plain()
+      repo.agentPosts.reserve(first, WINDOW)
+      expect(repo.agentPosts.reserve(plain({ textHash: 'h2' }), WINDOW).ok).toBe(true)
+      expect(repo.agentPosts.reserve(plain({ thread: m(DM, 1) }), WINDOW).ok).toBe(true)
+      expect(repo.agentPosts.reserve(plain({ conversation: CHAN }), WINDOW).ok).toBe(true)
+      repo.agentPosts.fail(first.id)
+      expect(repo.agentPosts.reserve(plain(), WINDOW).ok).toBe(true)
+    })
+
+    test('a reply with the same text is not caught by the no-replyTo rule', () => {
+      repo.agentPosts.reserve(plain(), WINDOW)
+      expect(repo.agentPosts.reserve(post({ replyTo: m(DM, 3) }), WINDOW).ok).toBe(true)
+    })
+  })
+
+  test('state transitions: posting → unknown → posted; failed is final; lookups', () => {
+    const a = post()
+    const b = post({ replyTo: m(DM, 5) })
+    repo.agentPosts.reserve(a, WINDOW)
+    repo.agentPosts.reserve(b, WINDOW)
+    expect(repo.agentPosts.markUnknown(a.id)).toBe(true)
+    expect(repo.agentPosts.markUnknown(a.id)).toBe(false)
+    expect(repo.agentPosts.listByState('unknown').map((p) => p.id)).toEqual([a.id])
+    expect(repo.agentPosts.confirm(a.id, m(DM, 2), T0 + 1)).toBe(true)
+    expect(repo.agentPosts.confirm(a.id, m(DM, 2), T0 + 2)).toBe(false)
+    expect(repo.agentPosts.byRef(m(DM, 2))).toMatchObject({ id: a.id, state: 'posted', postedAt: T0 + 1 })
+    expect(repo.agentPosts.fail(a.id)).toBe(false)
+    expect(repo.agentPosts.fail(b.id)).toBe(true)
+    expect(repo.agentPosts.confirm(b.id, m(DM, 6), T0)).toBe(false)
+    expect(repo.agentPosts.get(b.id)?.state).toBe('failed')
+    expect(repo.agentPosts.byRef(m(DM, 99))).toBeNull()
+  })
+
+  test('split parts keep partOf; only the first carries replyTo', () => {
+    const first = post()
+    const part2 = post({ replyTo: null, partOf: first.id, textHash: 'h-part2' })
+    repo.agentPosts.reserve(first, WINDOW)
+    expect(repo.agentPosts.reserve(part2, WINDOW).ok).toBe(true)
+    expect(repo.agentPosts.get(part2.id)?.partOf).toBe(first.id)
+  })
+})
+
+describe('ourReactions', () => {
+  test('add once, has, list, remove', () => {
+    expect(repo.ourReactions.add(m(DM, 1), 'eyes', T0)).toBe(true)
+    expect(repo.ourReactions.add(m(DM, 1), 'eyes', T0 + 1)).toBe(false)
+    repo.ourReactions.add(m(DM, 2), 'eyes', T0 + 100)
+    expect(repo.ourReactions.has(m(DM, 1), 'eyes')).toBe(true)
+    expect(repo.ourReactions.listByTarget(m(DM, 1))).toEqual([{ target: m(DM, 1), emoji: 'eyes', addedAt: T0 }])
+    expect(repo.ourReactions.listAddedBefore(T0 + 100).map((r) => r.target)).toEqual([m(DM, 1)])
+    expect(repo.ourReactions.remove(m(DM, 1), 'eyes')).toBe(true)
+    expect(repo.ourReactions.remove(m(DM, 1), 'eyes')).toBe(false)
+    expect(repo.ourReactions.has(m(DM, 1), 'eyes')).toBe(false)
+  })
+})
+
+describe('inbox (7.2)', () => {
+  test('insert is false for an existing ref (R1)', () => {
+    expect(repo.inbox.insert(inboxRow(m(DM, 1)))).toBe(true)
+    expect(repo.inbox.insert(inboxRow(m(DM, 1), { state: 'ignored' }))).toBe(false)
+    expect(repo.inbox.get(m(DM, 1))?.state).toBe('queued')
+  })
+
+  test('cas moves the row and sets fields; a stale token or wrong state is a no-op', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1)))
+    clock.t = T0 + 50
+    expect(repo.inbox.cas(m(DM, 1), 'queued', T0, 'delivered', { wakeId: 'w_x' })).toBe(true)
+    const row = repo.inbox.get(m(DM, 1))!
+    expect(row).toMatchObject({ state: 'delivered', wakeId: 'w_x', updatedAt: T0 + 50 })
+    expect(repo.inbox.cas(m(DM, 1), 'delivered', T0, 'started')).toBe(false) // stale token
+    expect(repo.inbox.cas(m(DM, 1), 'queued', T0 + 50, 'started')).toBe(false) // wrong state
+    expect(repo.inbox.cas(m(DM, 9), 'queued', T0, 'started')).toBe(false) // no row
+    expect(repo.inbox.get(m(DM, 1))).toEqual(row)
+  })
+
+  test('two racers with the same token: exactly one wins (R13)', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1), { state: 'delivered' }))
+    const won = [
+      repo.inbox.cas(m(DM, 1), 'delivered', T0, 'started'),
+      repo.inbox.cas(m(DM, 1), 'delivered', T0, 'queued'),
+    ]
+    expect(won).toEqual([true, false])
+    expect(repo.inbox.get(m(DM, 1))?.state).toBe('started')
+  })
+
+  test('a frozen or backwards clock still gives a strictly greater token', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1)))
+    clock.t = T0 - 5000
+    expect(repo.inbox.cas(m(DM, 1), 'queued', T0, 'queued', { note: 'n' })).toBe(true)
+    expect(repo.inbox.get(m(DM, 1))?.updatedAt).toBe(T0 + 1)
+    expect(repo.inbox.cas(m(DM, 1), 'queued', T0, 'delivered')).toBe(false)
+  })
+
+  test('same-state cas changes fields only; null clears; undefined keeps', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1), { state: 'deferred', deferUntil: T0 + 9, note: 'later' }))
+    expect(repo.inbox.cas(m(DM, 1), 'deferred', T0, 'queued', { deferUntil: null, overdueNotified: true })).toBe(true)
+    expect(repo.inbox.get(m(DM, 1))).toMatchObject({ state: 'queued', deferUntil: null, note: 'later', overdueNotified: true })
+  })
+
+  test('listByState is oldest first, with a limit', () => {
+    repo.inbox.insert(inboxRow(m(DM, 3), { createdAt: T0 + 3 }))
+    repo.inbox.insert(inboxRow(m(DM, 1), { createdAt: T0 + 1 }))
+    repo.inbox.insert(inboxRow(m(DM, 2), { createdAt: T0 + 2, state: 'delivered' }))
+    repo.inbox.insert(inboxRow(m(DM, 4), { createdAt: T0 + 4, state: 'skipped' }))
+    expect(repo.inbox.listByState(['queued', 'delivered']).map((r) => r.ref)).toEqual([m(DM, 1), m(DM, 2), m(DM, 3)])
+    expect(repo.inbox.listByState(['queued', 'delivered'], 2).map((r) => r.ref)).toEqual([m(DM, 1), m(DM, 2)])
+    expect(repo.inbox.listByState([])).toEqual([])
+  })
+
+  test('listInScope (15.7): a thread includes its root; top level includes roots, not replies', () => {
+    const root = m(CHAN, 1)
+    repo.inbox.insert(inboxRow(root, { reason: 'mention' })) // top-level mention, later the root of a thread
+    repo.inbox.insert(inboxRow(m(CHAN, 2), { thread: root, reason: 'thread_reply' }))
+    repo.inbox.insert(inboxRow(m(CHAN, 3), { reason: 'mention', state: 'started' }))
+    repo.inbox.insert(inboxRow(m(CHAN, 4), { thread: m(CHAN, 3), reason: 'thread_reply' }))
+    repo.inbox.insert(inboxRow(m(CHAN, 5), { thread: root, state: 'answered' }))
+    repo.inbox.insert(inboxRow(m(DM, 1)))
+    const open = ['queued', 'delivered', 'appended', 'started'] as const
+    expect(repo.inbox.listInScope(CHAN, root, [...open]).map((r) => r.ref)).toEqual([root, m(CHAN, 2)])
+    expect(repo.inbox.listInScope(CHAN, null, [...open]).map((r) => r.ref)).toEqual([root, m(CHAN, 3)])
+    expect(repo.inbox.listInScope(DM, null, [...open]).map((r) => r.ref)).toEqual([m(DM, 1)])
+  })
+
+  test('listDeferred: earliest due first', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1), { state: 'deferred', deferUntil: T0 + 20 }))
+    repo.inbox.insert(inboxRow(m(DM, 2), { state: 'deferred', deferUntil: T0 + 10 }))
+    repo.inbox.insert(inboxRow(m(DM, 3)))
+    expect(repo.inbox.listDeferred().map((r) => r.ref)).toEqual([m(DM, 2), m(DM, 1)])
+  })
+
+  test('countByState has every state, zero when empty', () => {
+    repo.inbox.insert(inboxRow(m(DM, 1)))
+    repo.inbox.insert(inboxRow(m(DM, 2)))
+    repo.inbox.insert(inboxRow(m(DM, 3), { state: 'ignored' }))
+    const counts = repo.inbox.countByState()
+    expect(Object.keys(counts)).toHaveLength(12)
+    expect(counts).toMatchObject({ queued: 2, ignored: 1, delivered: 0, unanswered: 0 })
+  })
+})
+
+describe('wakes (7.3)', () => {
+  const wake = (id: string, over: Partial<WakeRow> = {}): Omit<WakeRow, 'updatedAt'> => ({
+    wakeId: id, sessionId: 's1', conversation: DM, thread: null, tier: 'auto', refs: [m(DM, 2), m(DM, 1)], state: 'sent',
+    downgraded: false, turnId: null, createdAt: T0, startedAt: null, completedAt: null, ...over,
+  })
+
+  test('insert and get round-trip', () => {
+    repo.wakes.insert(wake('w_a'))
+    expect(repo.wakes.get('w_a')).toEqual({ ...wake('w_a'), updatedAt: T0 })
+    expect(repo.wakes.get('w_none')).toBeNull()
+  })
+
+  test('cas sets fields; a stale token loses', () => {
+    repo.wakes.insert(wake('w_a'))
+    clock.t = T0 + 7
+    expect(repo.wakes.cas('w_a', 'sent', T0, 'started', { turnId: 't1', startedAt: T0 + 7 })).toBe(true)
+    expect(repo.wakes.cas('w_a', 'sent', T0, 'expired')).toBe(false)
+    expect(repo.wakes.cas('w_a', 'started', T0 + 7, 'started', { downgraded: true })).toBe(true)
+    expect(repo.wakes.get('w_a')).toMatchObject({ state: 'started', turnId: 't1', startedAt: T0 + 7, downgraded: true, updatedAt: T0 + 8 })
+  })
+
+  test('listByState: oldest first, optionally one session', () => {
+    repo.wakes.insert(wake('w_b', { createdAt: T0 + 2, sessionId: 's2' }))
+    repo.wakes.insert(wake('w_a', { createdAt: T0 + 1 }))
+    repo.wakes.insert(wake('w_c', { createdAt: T0 + 3, state: 'completed' }))
+    expect(repo.wakes.listByState(['sent', 'started']).map((w) => w.wakeId)).toEqual(['w_a', 'w_b'])
+    expect(repo.wakes.listByState(['sent', 'completed'], 's1').map((w) => w.wakeId)).toEqual(['w_a', 'w_c'])
+  })
+})
+
+describe('drafts (15.4)', () => {
+  const draft = (id: string, over: Partial<DraftRow> = {}): Omit<DraftRow, 'updatedAt'> => ({
+    id, platform: 'slack', conversation: DM, thread: null, replyTo: m(DM, 1), text: 'reply', originalText: 'reply',
+    files: [], state: 'pending', edited: false, why: 'tier draft for DM', origin: { kind: 'wake', wakeId: 'w_a' },
+    sessionId: 's1', selfDmRef: null, sentRef: null, decidedBy: null, createdAt: T0, ...over,
+  })
+
+  test('insert and get round-trip, including files and origin', () => {
+    const d = draft('d_aaaaaaaa', { files: ['/tmp/a.png'], origin: { kind: 'other', detail: 'peer' } })
+    repo.drafts.insert(d)
+    expect(repo.drafts.get('d_aaaaaaaa')).toEqual({ ...d, updatedAt: T0 })
+  })
+
+  test('cas: edit keeps pending, then send; stale token loses', () => {
+    repo.drafts.insert(draft('d_aaaaaaaa'))
+    clock.t = T0 + 1
+    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'pending', { text: 'better', edited: true })).toBe(true)
+    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'discarded')).toBe(false)
+    clock.t = T0 + 2
+    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0 + 1, 'sent', { sentRef: m(DM, 3), decidedBy: 'pane' })).toBe(true)
+    expect(repo.drafts.get('d_aaaaaaaa')).toMatchObject({
+      state: 'sent', text: 'better', originalText: 'reply', edited: true, sentRef: m(DM, 3), decidedBy: 'pane',
+    })
+  })
+
+  test('bySelfDmRef, and a preview maps to one draft only', () => {
+    repo.drafts.insert(draft('d_aaaaaaaa', { selfDmRef: m(SELF_DM, 1) }))
+    expect(repo.drafts.bySelfDmRef(m(SELF_DM, 1))?.id).toBe('d_aaaaaaaa')
+    expect(repo.drafts.bySelfDmRef(m(SELF_DM, 2))).toBeNull()
+    expect(() => repo.drafts.insert(draft('d_bbbbbbbb', { selfDmRef: m(SELF_DM, 1) }))).toThrow()
+  })
+
+  test('pendingByReplyTo ignores decided drafts', () => {
+    repo.drafts.insert(draft('d_aaaaaaaa', { state: 'withdrawn' }))
+    expect(repo.drafts.pendingByReplyTo(m(DM, 1))).toBeNull()
+    repo.drafts.insert(draft('d_bbbbbbbb'))
+    expect(repo.drafts.pendingByReplyTo(m(DM, 1))?.id).toBe('d_bbbbbbbb')
+  })
+
+  test('list: oldest first, by state', () => {
+    repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2 }))
+    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'sent' }))
+    expect(repo.drafts.list().map((d) => d.id)).toEqual(['d_aaaaaaaa', 'd_bbbbbbbb'])
+    expect(repo.drafts.list('pending').map((d) => d.id)).toEqual(['d_bbbbbbbb'])
+  })
+
+  test('pendingInScope (15.7): a thread includes a top-level draft answering its root', () => {
+    const root = m(CHAN, 1)
+    repo.drafts.insert(draft('d_root0000', { conversation: CHAN, replyTo: root }))
+    repo.drafts.insert(draft('d_inthread', { conversation: CHAN, thread: root, replyTo: m(CHAN, 2) }))
+    repo.drafts.insert(draft('d_other000', { conversation: CHAN, thread: m(CHAN, 5), replyTo: m(CHAN, 6) }))
+    repo.drafts.insert(draft('d_decided0', { conversation: CHAN, thread: root, state: 'sent' }))
+    expect(repo.drafts.pendingInScope(CHAN, root).map((d) => d.id)).toEqual(['d_inthread', 'd_root0000'])
+    expect(repo.drafts.pendingInScope(CHAN, null).map((d) => d.id)).toEqual(['d_root0000'])
+  })
+})
+
+describe('policy (15.2)', () => {
+  test('every scope kind round-trips; set replaces; clear reports', () => {
+    const rules = [
+      { scope: { kind: 'sender', platform: 'slack', workspace: WS, userId: 'U0789XYZ' }, tier: 'auto' },
+      { scope: { kind: 'sender', platform: 'slack', workspace: WS2, userId: 'U0789XYZ' }, tier: 'ignore' },
+      { scope: { kind: 'conversation', ref: CHAN }, tier: 'notify' },
+      { scope: { kind: 'kind', platform: 'slack', conversationKind: 'group_dm' }, tier: 'draft' },
+      { scope: { kind: 'default', platform: 'discord' }, tier: 'auto' },
+    ] as const
+    for (const r of rules) repo.policy.set({ ...r, setAt: T0, setVia: 'command', label: null })
+    expect(repo.policy.list()).toHaveLength(5)
+    for (const r of rules) {
+      expect(repo.policy.list()).toContainEqual({ ...r, setAt: T0, setVia: 'command', label: null })
+    }
+    repo.policy.set({ ...rules[0], tier: 'draft', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
+    expect(repo.policy.list()).toHaveLength(5)
+    expect(repo.policy.list()).toContainEqual({ ...rules[0], tier: 'draft', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
+    expect(repo.policy.clear(rules[2].scope)).toBe(true)
+    expect(repo.policy.clear(rules[2].scope)).toBe(false)
+    expect(repo.policy.list()).toHaveLength(4)
+  })
+})
+
+describe('settings', () => {
+  test('defaults until set; all merges', () => {
+    expect(repo.settings.get('catchupHours')).toBe(24)
+    repo.settings.set('catchupHours', 6, T0)
+    repo.settings.set('slack.workingReaction', 'never', T0)
+    expect(repo.settings.get('catchupHours')).toBe(6)
+    expect(repo.settings.all()).toEqual({ ...SETTING_DEFAULTS, catchupHours: 6, 'slack.workingReaction': 'never' })
+  })
+})
+
+describe('sessions', () => {
+  test('upsert, assistant, setRole, touch', () => {
+    const base = { cwd: '/tmp/work', label: null, branch: null, secretHash: 'h', attachedAt: null, lastSeen: T0 }
+    repo.sessions.upsert({ sessionId: 's1', role: 'tools', ...base })
+    repo.sessions.upsert({ sessionId: 's2', role: 'tools', ...base, label: 'other' })
+    expect(repo.sessions.assistant()).toBeNull()
+    expect(repo.sessions.setRole('s1', 'assistant', T0 + 1)).toBe(true)
+    expect(repo.sessions.setRole('s9', 'assistant', T0)).toBe(false)
+    expect(repo.sessions.assistant()).toMatchObject({ sessionId: 's1', attachedAt: T0 + 1 })
+    repo.sessions.touch('s2', T0 + 10)
+    repo.sessions.touch('s2', T0 + 5)
+    expect(repo.sessions.get('s2')?.lastSeen).toBe(T0 + 10)
+    repo.sessions.upsert({ sessionId: 's2', role: 'tools', ...base, secretHash: 'h2' })
+    expect(repo.sessions.get('s2')?.secretHash).toBe('h2')
+    expect(repo.sessions.list().map((s) => s.sessionId).sort()).toEqual(['s1', 's2'])
+  })
+})
+
+describe('prune through the repo', () => {
+  test('returns counts per table', () => {
+    repo.seenEvents.add('old', T0 - 49 * 3_600_000)
+    expect(repo.prune(T0).seen_events).toBe(1)
+  })
+})
+

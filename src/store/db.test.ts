@@ -1,0 +1,182 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { Database } from 'bun:sqlite'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
+import { SCHEMA_VERSION } from './schema.ts'
+
+const NOW = 1_800_000_000_000
+const CONV = 'slack:T0123ABCD/D0456EFGH'
+const msgRef = (n: number): string => `${CONV}/1700000000.${String(n).padStart(6, '0')}`
+
+let dir: string
+let path: string
+let db: Database
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'tsukumo-db-'))
+  path = join(dir, 'home', 'state.db')
+  db = openDb(path)
+})
+
+afterEach(() => {
+  db.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+const count = (table: string): number => db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n
+
+describe('openDb / migrate', () => {
+  test('migrates an empty file to the latest schema with every 5.4 table', () => {
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
+    const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+    expect(tables.map((t) => t.name)).toEqual([
+      'accounts', 'agent_posts', 'conversations', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
+      'seen_events', 'sessions', 'settings', 'threads', 'wakes',
+    ])
+  })
+
+  test('WAL, busy_timeout 5000, and a file only the owner can read', () => {
+    expect(db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()!.journal_mode).toBe('wal')
+    expect(db.query<{ timeout: number }, []>('PRAGMA busy_timeout').get()!.timeout).toBe(5000)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+  })
+
+  test('reopening keeps data and does not re-run migrations', () => {
+    db.query("INSERT INTO meta (key, value) VALUES ('probe', 'kept')").run()
+    db.close()
+    db = openDb(path)
+    expect(db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'probe'").get()!.value).toBe('kept')
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
+    migrate(db)
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
+  })
+
+  test('refuses a database from a newer build', () => {
+    db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(SCHEMA_VERSION + 1))
+    expect(() => migrate(db)).toThrow(/newer than this build/)
+  })
+
+  test('works in memory', () => {
+    const mem = openDb(':memory:')
+    expect(schemaVersion(mem)).toBe(SCHEMA_VERSION)
+    mem.close()
+  })
+})
+
+describe('prune (5.4 retention)', () => {
+  test('seen_events: 48 h', () => {
+    const ins = db.query('INSERT INTO seen_events (event_key, at) VALUES (?, ?)')
+    ins.run('old', NOW - RETENTION.seenEventsMs - 1)
+    ins.run('edge', NOW - RETENTION.seenEventsMs)
+    expect(prune(db, NOW).seen_events).toBe(1)
+    expect(count('seen_events')).toBe(1)
+  })
+
+  const insMessage = (ref: string, at: number): void => {
+    db.query(
+      `INSERT INTO messages (ref, conversation, author_id, author_name, author_kind, text, at, via)
+       VALUES (?, ?, 'U0789XYZ', 'Someone', 'other', 'hi', ?, 'live')`,
+    ).run(ref, CONV, at)
+  }
+  const insInbox = (ref: string, state: string, updatedAt: number): void => {
+    db.query(
+      `INSERT INTO inbox (ref, conversation, reason, tier, state, created_at, updated_at)
+       VALUES (?, ?, 'dm', 'draft', ?, ?, ?)`,
+    ).run(ref, CONV, state, updatedAt, updatedAt)
+  }
+  const insDraft = (id: string, state: string, replyTo: string | null, updatedAt: number): void => {
+    db.query(
+      `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, why, origin_json,
+         session_id, created_at, updated_at) VALUES (?, 'slack', ?, ?, 't', 't', ?, 'tier draft', '{"kind":"person"}', 's1', ?, ?)`,
+    ).run(id, CONV, replyTo, state, updatedAt, updatedAt)
+  }
+
+  test('messages: 30 days, kept while a pending draft or a non-final inbox row needs them', () => {
+    const old = NOW - RETENTION.messagesMs - 1
+    insMessage(msgRef(1), old) // gone
+    insMessage(msgRef(2), old) // pending draft answers it
+    insMessage(msgRef(3), old) // decided draft only: gone
+    insMessage(msgRef(4), old) // unanswered inbox row (non-final)
+    insMessage(msgRef(5), old) // answered inbox row (final): gone
+    insMessage(msgRef(6), NOW - RETENTION.messagesMs) // at the edge: kept
+    insDraft('d_aaaaaaaa', 'pending', msgRef(2), NOW)
+    insDraft('d_bbbbbbbb', 'sent', msgRef(3), NOW)
+    insInbox(msgRef(4), 'unanswered', NOW)
+    insInbox(msgRef(5), 'answered', NOW)
+    expect(prune(db, NOW).messages).toBe(3)
+    const left = db.query<{ ref: string }, []>('SELECT ref FROM messages ORDER BY ref').all().map((r) => r.ref)
+    expect(left).toEqual([msgRef(2), msgRef(4), msgRef(6)])
+  })
+
+  test('inbox: only final rows, 30 days after their last change', () => {
+    const old = NOW - RETENTION.inboxFinalMs - 1
+    const finals = ['answered', 'skipped', 'notified', 'drafted', 'withdrawn', 'ignored']
+    const open = ['queued', 'delivered', 'appended', 'started', 'deferred', 'unanswered']
+    ;[...finals, ...open].forEach((state, i) => insInbox(msgRef(i + 1), state, old))
+    insInbox(msgRef(50), 'answered', NOW - RETENTION.inboxFinalMs)
+    expect(prune(db, NOW).inbox).toBe(finals.length)
+    const left = db.query<{ state: string }, []>('SELECT state FROM inbox ORDER BY state').all().map((r) => r.state)
+    expect(left).toEqual(['answered', ...open].sort())
+  })
+
+  test('wakes: 30 days', () => {
+    const ins = db.query(
+      `INSERT INTO wakes (wake_id, session_id, conversation, tier, refs_json, state, created_at, updated_at)
+       VALUES (?, 's1', ?, 'draft', '[]', 'completed', ?, ?)`,
+    )
+    ins.run('w_old', CONV, 0, NOW - RETENTION.wakesMs - 1)
+    ins.run('w_edge', CONV, 0, NOW - RETENTION.wakesMs)
+    expect(prune(db, NOW).wakes).toBe(1)
+  })
+
+  test('agent_posts: 45 days', () => {
+    const ins = db.query(
+      `INSERT INTO agent_posts (id, state, conversation, text_hash, session_id, started_at)
+       VALUES (?, 'posted', ?, 'h', 's1', ?)`,
+    )
+    ins.run('p_old', CONV, NOW - RETENTION.agentPostsMs - 1)
+    ins.run('p_edge', CONV, NOW - RETENTION.agentPostsMs)
+    ins.run('p_31d', CONV, NOW - 31 * 86_400_000)
+    expect(prune(db, NOW).agent_posts).toBe(1)
+    expect(count('agent_posts')).toBe(2)
+  })
+
+  test('drafts: pending forever, decided ones 30 days', () => {
+    const old = NOW - RETENTION.draftsDecidedMs - 1
+    insDraft('d_pending0', 'pending', null, 0)
+    insDraft('d_sent0000', 'sent', null, old)
+    insDraft('d_discard0', 'discarded', null, old)
+    insDraft('d_edge0000', 'withdrawn', null, NOW - RETENTION.draftsDecidedMs)
+    expect(prune(db, NOW).drafts).toBe(2)
+    const left = db.query<{ id: string }, []>('SELECT id FROM drafts ORDER BY id').all().map((r) => r.id)
+    expect(left).toEqual(['d_edge0000', 'd_pending0'])
+  })
+
+  test('threads: 30 days after the last reply; rows with no reply recorded stay', () => {
+    const ins = db.query('INSERT INTO threads (root, conversation, last_reply_at) VALUES (?, ?, ?)')
+    ins.run(msgRef(1), CONV, NOW - RETENTION.threadsMs - 1)
+    ins.run(msgRef(2), CONV, NOW - RETENTION.threadsMs)
+    ins.run(msgRef(3), CONV, null)
+    expect(prune(db, NOW).threads).toBe(1)
+    expect(count('threads')).toBe(2)
+  })
+
+  test('sessions: tools rows 7 days after last_seen; the assistant row stays', () => {
+    const ins = db.query(
+      "INSERT INTO sessions (session_id, role, cwd, secret_hash, last_seen) VALUES (?, ?, '/tmp/x', 'h', ?)",
+    )
+    ins.run('s_tools_old', 'tools', NOW - RETENTION.toolsSessionsMs - 1)
+    ins.run('s_tools_edge', 'tools', NOW - RETENTION.toolsSessionsMs)
+    ins.run('s_assistant', 'assistant', 0)
+    expect(prune(db, NOW).sessions).toBe(1)
+    expect(count('sessions')).toBe(2)
+  })
+
+  test('our_reactions are never pruned: the engine removes the reaction first', () => {
+    db.query("INSERT INTO our_reactions (target, emoji, added_at) VALUES (?, 'eyes', 0)").run(msgRef(1))
+    expect(prune(db, NOW).our_reactions).toBeUndefined()
+    expect(count('our_reactions')).toBe(1)
+  })
+})
