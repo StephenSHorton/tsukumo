@@ -206,8 +206,8 @@ describe('post (6.2 Posting)', () => {
 describe('reactions (6.2 Working indicator)', () => {
   test('👀 maps to eyes; already_reacted (the person\'s own) reports false so the core does not record it', async () => {
     const { adapter, api } = await started((a) => a.on('reactions.add', (_p, n) => (n === 1 ? { ok: true } : slackError('already_reacted'))))
-    expect(await adapter.setReaction(msgRef(DM, '1700000000.000100'), '👀', true)).toBe(true)
-    expect(await adapter.setReaction(msgRef(DM, '1700000000.000100'), '👀', true)).toBe(false)
+    expect(await adapter.react(msgRef(DM, '1700000000.000100'), '👀', true)).toBe(true)
+    expect(await adapter.react(msgRef(DM, '1700000000.000100'), '👀', true)).toBe(false)
     expect(api.callsTo('reactions.add')[0]?.params).toMatchObject({ channel: DM, timestamp: '1700000000.000100', name: 'eyes' })
   })
 })

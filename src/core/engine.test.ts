@@ -934,6 +934,18 @@ describe('inbox ops (7.6, 8.5)', () => {
     expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 2), emoji: '👀', on: false })
   })
 
+  test('R17/6.2: a 👀 the person already put on the message is not recorded, so a reply, skip or the hard stop never removes it', async () => {
+    await setPolicyAuto()
+    h.adapter.present.add(`${ref(DM, 1)} 👀`)
+    await h.live(msg(DM, 1))
+    expect(h.repo.ourReactions.listAddedBefore(Number.MAX_SAFE_INTEGER)).toEqual([])
+    const origin = await h.start_()
+    expect((await send({ replyTo: ref(DM, 1), turnOrigin: origin })).status).toBe('posted')
+    await h.advance(20 * 60_000)
+    expect(h.adapter.reactions.filter((r) => !r.on)).toEqual([])
+    expect(h.adapter.present.has(`${ref(DM, 1)} 👀`)).toBe(true)
+  })
+
   test('notify_person writes a one-line summary to the self-DM (Q9)', async () => {
     await h.live(msg(DM, 1))
     await h.data({ op: 'notify_person', sessionId: ASSISTANT, ref: ref(DM, 1), summary: 'asks for notes' })

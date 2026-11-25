@@ -55,7 +55,12 @@ export interface Adapter {
   post(req: PostRequest): Promise<{ ref: string }>
   /** Edit one of our own messages (self-DM previews). Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
   update(ref: string, text: string): Promise<void>
-  react(ref: string, emoji: string, on: boolean): Promise<void>
+  /**
+   * Adds or removes a reaction. Resolves true when the platform changed
+   * something; false when it was already there or already gone (on Slack the
+   * person's own 👀, which the core must not record as its own, 6.2).
+   */
+  react(ref: string, emoji: string, on: boolean): Promise<boolean>
   /** Discord only. */
   typing?(conversation: string, on: boolean): Promise<void>
 

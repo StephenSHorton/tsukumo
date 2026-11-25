@@ -141,16 +141,8 @@ export class SlackAdapter implements Adapter {
     }
   }
 
-  async react(ref: string, emoji: string, on: boolean): Promise<void> {
-    await this.setReaction(ref, emoji, on)
-  }
-
-  /**
-   * Adds or removes a reaction from the person's account. Resolves true when
-   * Slack changed something; false when the reaction was already there (the
-   * person's own 👀, which the core must not record as ours, 6.2) or already gone.
-   */
-  async setReaction(ref: string, emoji: string, on: boolean): Promise<boolean> {
+  /** From the person's account; `already_reacted` / `no_reaction` resolve false (Adapter.react). */
+  async react(ref: string, emoji: string, on: boolean): Promise<boolean> {
     const { channel, ts } = this.message(ref)
     const method = on ? 'reactions.add' : 'reactions.remove'
     try {

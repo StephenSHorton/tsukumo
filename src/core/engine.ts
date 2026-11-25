@@ -537,7 +537,8 @@ class CoreEngineImpl implements CoreEngine {
     if (adapter.platform !== 'slack' || mode === 'never' || (mode === 'auto-only' && tier !== 'auto')) return
     if (!this.repo.ourReactions.add(ref, EYES, this.now())) return
     try {
-      await adapter.react(ref, EYES, true)
+      // Already there: the person's own 👀, which is never ours to remove.
+      if (!(await adapter.react(ref, EYES, true))) this.repo.ourReactions.remove(ref, EYES)
     } catch (err) {
       this.repo.ourReactions.remove(ref, EYES)
       this.log('warn', 'working reaction failed', { err })
