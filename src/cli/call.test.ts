@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
 import { parseHolder } from '../router/singleton.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
-import { memorySessionSecrets } from '../router/person-op.ts'
-import { fakeEngine, memoryLog, tempHome, type TempHome } from '../router/testkit.ts'
+import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, type TempHome } from '../router/testkit.ts'
 import { runCall } from './call.ts'
 
 const CALL = join(import.meta.dir, 'call.ts')

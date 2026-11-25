@@ -7,7 +7,6 @@ import type { Adapter } from '../adapters/adapter.ts'
 import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
 import { createEngine } from '../core/engine.ts'
-import type { InboxState, RouterStatus } from '../ipc/protocol.ts'
 import type { TokenStore } from '../secrets.ts'
 import { openRepo } from '../store/repo.ts'
 import type { Repo } from '../store/repo-api.ts'
@@ -24,19 +23,6 @@ export interface RouterDeps {
   prune?(): void
   /** Releases the store once the engine has stopped. */
   close?(): void
-}
-
-const INBOX_STATES: InboxState[] = [
-  'queued', 'delivered', 'appended', 'started', 'answered', 'drafted',
-  'notified', 'skipped', 'deferred', 'unanswered', 'withdrawn', 'ignored',
-]
-
-export function emptyStatus(version: string, startedAt: number): RouterStatus {
-  return {
-    version, pid: process.pid, startedAt, accounts: [], assistant: null, paused: false,
-    inbox: Object.fromEntries(INBOX_STATES.map((s) => [s, 0])) as Record<InboxState, number>,
-    overdue: 0, beyondLookback: 0, pendingDrafts: 0, staleDrafts: 0, warnings: [],
-  }
 }
 
 /** Person-op secret hashes in the sessions table, so they survive a router restart (9.3). */
@@ -77,12 +63,17 @@ export async function loadSlackAdapters(store: TokenStore, log: Logger): Promise
  */
 function engineAfterLoad(build: () => Promise<Engine>): Engine {
   let core: Engine | null = null
+  let stopped = false
   return {
     async start() {
-      core = await build()
+      const built = await build()
+      // Stopped while adapters loaded: the store may be closed already.
+      if (stopped) return
+      core = built
       await core.start()
     },
     async stop() {
+      stopped = true
       await core?.stop()
     },
     onEvent(ev) {

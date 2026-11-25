@@ -127,6 +127,40 @@ describe('router wiring (WP5 last step)', () => {
       .toMatchObject({ ok: false, error: 'person_only' })
   })
 
+  test('the socket answers with our pid while adapters load, so a second starter backs off (4.3)', async () => {
+    t = tempHome()
+    let release!: (a: Adapter[]) => void
+    const loading = new Promise<Adapter[]>((r) => (release = r))
+    let loads = 0
+    const first = start(() => (loads++, loading))
+    await waitFor(() => loads === 1)
+    const res = await request(t.paths.sock, 'GET', '/status', undefined)
+    expect(res.status).toBe(503)
+    expect(((await res.json()) as { pid: number }).pid).toBe(process.pid)
+    const { log } = memoryLog()
+    expect(await runRouter({
+      home: t.home, log, deps: () => createRouterDeps({ home: t.home, version: '2.0.0-test', log, loadAdapters: async () => [] }),
+    })).toBeNull()
+    release([])
+    await first
+    expect((await request(t.paths.sock, 'GET', '/status', undefined)).status).toBe(200)
+  })
+
+  test('stopped while adapters load: the engine never starts on the closed store', async () => {
+    t = tempHome()
+    let release!: (a: Adapter[]) => void
+    const loading = new Promise<Adapter[]>((r) => (release = r))
+    const slack = fakeSlack()
+    let loads = 0
+    const first = start(() => (loads++, loading))
+    await waitFor(() => loads === 1)
+    await request(t.paths.sock, 'POST', '/stop', undefined)
+    await Bun.sleep(20)
+    release([slack])
+    await first
+    expect(slack.started).toBe(false)
+  })
+
   test('idleMinutes is the stored setting; status is refused until the engine has started', async () => {
     t = tempHome()
     const deps = createRouterDeps({ home: t.home, version: '2.0.0-test', log: memoryLog().log, loadAdapters: async () => [] })
