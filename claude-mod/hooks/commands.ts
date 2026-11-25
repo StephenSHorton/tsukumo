@@ -30,11 +30,11 @@ export const USAGE = [
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
   '/tsukumo drafts                            pending drafts',
   '/tsukumo send <draft-id> [replacement text] | discard <draft-id>',
-  '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, idleMinutes',
+  '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, idleMinutes, sdkPostsAsPerson',
   '/tsukumo setup                             how to connect Slack',
 ].join('\n')
 
-export const SETTING_KEYS: readonly string[] = ['catchupHours', 'draftStaleHours', 'slack.workingReaction', 'notifyToSelfDm', 'idleMinutes']
+export const SETTING_KEYS: readonly string[] = ['catchupHours', 'draftStaleHours', 'slack.workingReaction', 'notifyToSelfDm', 'idleMinutes', 'sdkPostsAsPerson']
 const TIERS: readonly Tier[] = ['auto', 'draft', 'notify', 'ignore']
 const SCOPES: readonly ScopeKind[] = ['sender', 'conversation', 'kind', 'default']
 export const RULE_KINDS: readonly Exclude<ConversationKind, 'self_dm'>[] = ['dm', 'group_dm', 'private', 'channel']

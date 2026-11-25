@@ -3,7 +3,7 @@
 // router if needed, all inside a 25 s bound. Prints nothing else.
 
 import {
-  ensureRouter, request, routerPaths, RouterUnavailable, SocketPathTooLong, tsukumoHome,
+  ensureRouter, nextDelay, request, routerPaths, RouterUnavailable, SocketPathTooLong, START_BACKOFF, tsukumoHome,
   type Backoff, type RouterPaths, type RouterSpawner,
 } from '../ipc/client.ts'
 import { IPC_LIMITS, type OpResult } from '../ipc/protocol.ts'
@@ -17,14 +17,25 @@ export interface CallOptions {
 
 class Timeout extends Error {}
 
-async function send(body: unknown, opts: CallOptions, signal: AbortSignal, deadline: number): Promise<OpResult> {
-  await ensureRouter(opts.paths, { spawner: opts.spawner, deadline, backoff: opts.startBackoff, signal })
+async function post(body: unknown, opts: CallOptions, signal: AbortSignal): Promise<OpResult> {
   const res = await request(opts.paths.sock, 'POST', '/op', body, signal)
   if (res.status === 413) return { ok: false, error: 'request_too_large' }
   try {
     return (await res.json()) as OpResult
   } catch {
     return { ok: false, error: 'bad_response' }
+  }
+}
+
+async function send(body: unknown, opts: CallOptions, signal: AbortSignal, deadline: number): Promise<OpResult> {
+  const backoff = opts.startBackoff ?? START_BACKOFF
+  await ensureRouter(opts.paths, { spawner: opts.spawner, deadline, backoff, signal })
+  // A router answers /status while its adapters connect, and refuses ops as `starting` until
+  // they are up. The op did not run, so asking again within the bound is safe (4.3, 4.4).
+  for (let delay = backoff.initialMs; ; delay = nextDelay(delay, backoff)) {
+    const r = await post(body, opts, signal)
+    if (r.ok || r.error !== 'starting' || Date.now() + delay >= deadline) return r
+    await Bun.sleep(delay)
   }
 }
 

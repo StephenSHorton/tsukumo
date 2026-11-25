@@ -35,6 +35,19 @@ describe('SlackWeb typed errors (6.1)', () => {
     expect((other as SlackApiError).slackError).toBe('cant_update_message')
   })
 
+  test("Slack's generic server errors (ok:false over HTTP 200) are Unknown: reads retry them, posts look them up", async () => {
+    const { api, web } = setup()
+    for (const code of ['internal_error', 'fatal_error', 'service_unavailable', 'request_timeout']) {
+      api.on('chat.postMessage', slackError(code))
+      const err = await web.call('chat.postMessage', 'x', { channel: 'C1' }).catch((e) => e)
+      expect(err).toBeInstanceOf(Unknown)
+      expect(err).not.toBeInstanceOf(SlackApiError)
+    }
+    api.on('auth.test', (_p, n) => (n === 1 ? slackError('internal_error') : { ok: true, team_id: 'T0123ABCD', user_id: 'U0789XYZ' }))
+    expect((await web.retrying('auth.test', 'x')).ok).toBe(true)
+    expect(api.count('auth.test')).toBe(2)
+  })
+
   test('a connect failure is TransientBeforeSend; anything after sending is Unknown', async () => {
     const { api, web } = setup()
     api.on('chat.postMessage', () => fetchError('ECONNREFUSED'))

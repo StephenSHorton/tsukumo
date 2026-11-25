@@ -6,7 +6,7 @@ import { parseCommand } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
-import { withdrawFrom } from '../hooks/submit'
+import { enqueueWake, withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText } from '../hooks/tools'
 import type { DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
 
@@ -183,6 +183,14 @@ describe('pure parts', () => {
     expect(originAtStart(`[tsukumo wake ${WAKE}] x`, [{ text: `[tsukumo wake ${WAKE}] x` }])).toEqual({ kind: 'wake', wakeId: WAKE })
   })
 
+  test('a new wake replaces any queued wake sharing a ref with it (a re-sent batch never runs twice)', () => {
+    const a = { wakeId: WAKE, prompt: 'p1', refs: [MSG] }
+    const b = { wakeId: WAKE2, prompt: 'p2', refs: [MSG, MSG2] }
+    expect(enqueueWake([a], b)).toEqual([b])
+    const other = { wakeId: WAKE2, prompt: 'p2', refs: [MSG2] }
+    expect(enqueueWake([a], other)).toEqual([a, other])
+  })
+
   test('withdrawn refs leave unsent wakes; an emptied wake is dropped', () => {
     const queue = [
       { wakeId: WAKE, prompt: 'a', refs: [MSG] },
@@ -331,6 +339,27 @@ describe('the assistant link', () => {
     await typed($, 'carry on')
     await w.clock.settle()
     expect(w.ops('assistant_ready').length).toBe(1)
+  })
+
+  test('a re-attach after a drop starts clean, as the router does: its wakes are submitted, not held (7.3)', async ($, on) => {
+    const submitted: string[] = []
+    const w = world(on, {
+      attach: { chunks: [line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] }), line(wakeEvent())], code: 1 },
+      submit: e => {
+        submitted.push(e.text)
+        return submitted.length === 1 ? { drop: 'a Stop stands' } : { text: e.text }
+      },
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(w.ops('ack_wake')).toEqual([expect.objectContaining({ wakeId: WAKE, state: 'dropped' })])
+    expect(submitted).toHaveLength(1)
+    // The child dies; the respawned one says hello and the router sends the wake again.
+    await w.clock.advance(1_000)
+    await w.clock.settle()
+    expect(w.spawns.length).toBe(2)
+    expect(submitted).toHaveLength(2)
+    expect(w.ops('assistant_ready')).toEqual([])
   })
 
   test('after a drop the typed prompt enters at once; a slow assistant_ready goes behind it', async ($, on) => {
@@ -482,24 +511,25 @@ describe('turn origin', () => {
     expect(w.ops('send_as_me')[1]?.turnOrigin).toEqual(expect.objectContaining({ kind: 'other' }))
   })
 
-  test('a headless (sdk) prompt is other by default', async ($, on) => {
+  test('a headless (sdk) prompt is marked so, for the router to weigh against sdkPostsAsPerson (Q11)', async ($, on) => {
     const w = world(on)
     await start($)
     await submitAs($, 'answer Alex', 'sdk')
     await $.turn.start({ text: 'answer Alex', turnId: 't1' })
     await w.clock.settle()
     await $.tool.run(send as never)
-    expect(w.ops('send_as_me')[0]?.turnOrigin).toEqual(expect.objectContaining({ kind: 'other' }))
+    expect(w.ops('send_as_me')[0]?.turnOrigin).toEqual({ kind: 'person', via: 'sdk' })
   })
 
-  test('a headless (sdk) prompt is person with sdkPostsAsPerson on (Q11)', { options: { sdkPostsAsPerson: true } }, async ($, on) => {
+  test('the plugin config has no headless switch: the router setting is the only one (Q11)', { options: { sdkPostsAsPerson: true } }, async ($, on) => {
     const w = world(on)
     await start($)
     await submitAs($, 'answer Alex', 'sdk')
     await $.turn.start({ text: 'answer Alex', turnId: 't1' })
     await w.clock.settle()
     await $.tool.run(send as never)
-    expect(w.ops('send_as_me')[0]?.turnOrigin).toEqual({ kind: 'person' })
+    expect(w.ops('send_as_me')[0]?.turnOrigin).toEqual({ kind: 'person', via: 'sdk' })
+    expect(parseCommand('set sdkPostsAsPerson true')).toEqual({ verb: 'set', key: 'sdkPostsAsPerson', value: true })
   })
 
   test('a typed prompt that was dropped lends its text to no later turn', async ($, on) => {
@@ -551,7 +581,12 @@ describe('turn origin', () => {
     expect(w.ops('ack_wake').filter(r => r.state === 'completed')).toEqual([expect.objectContaining({ wakeId: WAKE, turnId: 't1' })])
   })
 
-  test('after /clear the next turn re-registers with the old id and secret (A20)', async ($, on) => {
+  test('after /clear the next turn re-registers with the old id and secret, which never enters $.state (A20, 9.3)', async ($, on) => {
+    const written: string[] = []
+    on('state.set', async (_, e, next) => {
+      written.push(JSON.stringify(e))
+      return next(e)
+    })
     const w = world(on)
     await start($)
     await $.session.end({ reason: 'clear', sessionId: SESSION, resume: {} } as never)
@@ -559,6 +594,12 @@ describe('turn origin', () => {
     await w.clock.settle()
     const [, again] = w.ops('register_session')
     expect(again?.previous).toEqual({ sessionId: SESSION, secret: SECRET })
+    expect(written.length).toBeGreaterThan(0)
+    expect(written.some(x => x.includes(SECRET))).toBe(false)
+    // Carried over once; the next turn sends no previous.
+    await $.turn.start({ text: 'again', turnId: 't2' })
+    await w.clock.settle()
+    expect(w.ops('register_session')).toHaveLength(2)
   })
 })
 
@@ -626,6 +667,22 @@ describe('the pane and the band', () => {
       // The row stays open after a send; the refreshed list still holds the draft (the fake router lists it).
       await ui.press({ key: `discard-${DRAFT.id}` })
       expect(w.ops('decide_draft')[1]).toEqual(expect.objectContaining({ draftId: DRAFT.id, action: 'discard', person: { secret: SECRET, via: 'pane' } }))
+      await ui.unmount()
+    })
+
+    test(`an edit cleared to nothing (or blanks) sends nothing, and the field stays open (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await commandAs($, '', 'composer')
+      const ui = await $.ui.mount({ ...PANE, surface } as never)
+      await ui.press({ key: `row-d-${DRAFT.id}` })
+      await ui.press({ key: `edit-${DRAFT.id}` })
+      await ui.input({ key: `text-${DRAFT.id}`, text: '' })
+      await ui.input({ key: `text-${DRAFT.id}`, text: '  \n ' })
+      expect(w.ops('decide_draft')).toEqual([])
+      expect(w.toasts.at(-1)).toContain('nothing was sent')
+      await ui.input({ key: `text-${DRAFT.id}`, text: 'Sending them now.' })
+      expect(w.ops('decide_draft')).toEqual([expect.objectContaining({ text: 'Sending them now.' })])
       await ui.unmount()
     })
 

@@ -16,9 +16,13 @@ export function isCommandOrigin(kind: string): boolean {
   return kind === 'composer' || kind === 'bridge' || kind === 'sdk'
 }
 
-/** The gate's "person": typed or bridged; a headless prompt only when the person turned that on (Q11). */
-export function isGatePersonOrigin(kind: string, sdkPostsAsPerson: boolean): boolean {
-  return kind === 'composer' || kind === 'bridge' || (kind === 'sdk' && sdkPostsAsPerson)
+/**
+ * A prompt whose turn may be the gate's "person": typed, bridged, or headless.
+ * A headless one is marked `via: 'sdk'`; the router counts it as the person
+ * only while the person has `sdkPostsAsPerson` on (Q11), so the one setting decides.
+ */
+export function isPersonPromptOrigin(kind: string): boolean {
+  return kind === 'composer' || kind === 'bridge' || kind === 'sdk'
 }
 
 /** The person's own input at a prompt: clears a Stop (assistant_ready) and never downgrades a wake turn. */
@@ -49,7 +53,8 @@ export function rememberPrompt(list: readonly PersonPrompt[], prompt: PersonProm
 export function originAtStart(text: string, prompts: readonly PersonPrompt[]): TurnOrigin {
   const wakeId = wakeIdIn(text)
   if (wakeId) return { kind: 'wake', wakeId }
-  if (prompts.some(p => p.text === text)) return { kind: 'person' }
+  const prompt = prompts.find(p => p.text === text)
+  if (prompt) return prompt.sdk ? { kind: 'person', via: 'sdk' } : { kind: 'person' }
   return { kind: 'other', detail: 'not started by a wake or a typed prompt' }
 }
 

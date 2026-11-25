@@ -51,6 +51,8 @@ export class SlackAdapter implements Adapter {
   private queue: Promise<void> = Promise.resolve()
   /** Cleared if Slack refuses message metadata on a user-token post (14.1 verify item). */
   private metadataAccepted = true
+  /** This app's id, from the socket's hello; null until the first one. */
+  private appId: string | null = null
 
   constructor(private readonly o: SlackAdapterOptions) {
     this.clock = o.clock ?? realClock
@@ -87,6 +89,7 @@ export class SlackAdapter implements Adapter {
       random: this.o.random ?? Math.random,
       onPayload: (p) => this.enqueue(p),
       onConnection: (u) => ctx.emit({ type: 'connection', ...u }),
+      onAppId: (id) => void (this.appId = id),
       onGap: (since) => ctx.emit({ type: 'gap', workspace, since, why: 'reconnect' }),
       log: (level, msg, data) => ctx.log(level, msg, data),
     })
@@ -211,6 +214,7 @@ export class SlackAdapter implements Adapter {
       oldest: msToTs(since),
       selfUserId: s.selfUserId,
       metadataUnavailable: !this.metadataAccepted,
+      appId: this.appId,
       isRecorded: (ts: string) => {
         const ref = messageRef(s.teamId, channel, ts)
         return ref !== null && s.ctx.isOwnPost(ref)

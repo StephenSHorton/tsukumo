@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { rmSync } from 'node:fs'
-import { AuthRevoked, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
+import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
+import { CATCHUP_READ_LIMIT } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
 } from './engine.testkit.ts'
@@ -488,6 +489,15 @@ describe('send_as_me through the gate (15.6)', () => {
     expect(r.status).toBe('queued_draft')
   })
 
+  test('Q11: a headless prompt\'s turn drafts until the person sets sdkPostsAsPerson; then it posts', async () => {
+    await h.live(msg(DM, 1))
+    const headless: TurnOrigin = { kind: 'person', via: 'sdk' }
+    expect(await send({ replyTo: ref(DM, 1), turnOrigin: headless })).toMatchObject({ status: 'queued_draft' })
+    await h.live(msg(DM, 2))
+    await h.data({ op: 'set_setting', sessionId: ASSISTANT, person: PERSON, key: 'sdkPostsAsPerson', value: true })
+    expect(await send({ replyTo: ref(DM, 2), turnOrigin: headless })).toMatchObject({ status: 'posted' })
+  })
+
   test('fail closed: a send with no turn origin only drafts, even in auto scope', async () => {
     await setPolicyAuto()
     await h.live(msg(DM, 1))
@@ -699,6 +709,47 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     expect(h.sleeps).toEqual([1_500])
   })
 
+  /** The router dies while `held` is in flight (it landed); a new one starts on the same database and platform. */
+  async function crashAndRestart(): Promise<Harness> {
+    const again = harness({ dir: h.dir, adapter: h.adapter })
+    await again.start()
+    return again
+  }
+
+  test('7.4: a draft send cut by a crash after it landed is marked sent at restart, so it is not sent again', async () => {
+    const { draftId } = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
+    h.adapter.scriptPost({ kind: 'hold' })
+    void h.engine.op({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId: draftId!, action: 'send' })
+    const held = await h.adapter.nextHeld()
+    const again = await crashAndRestart()
+    expect(again.repo.drafts.get(draftId!)).toMatchObject({ state: 'sent', sentRef: held.ref, decidedBy: 'pane' })
+    expect((await again.op({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId: draftId!, action: 'send' })).ok).toBe(false)
+    expect(h.adapter.posts.filter((p) => p.req.conversation === DM)).toHaveLength(1)
+    again.repo.close()
+  })
+
+  test('7.4: a self-DM preview cut by a crash is linked at restart, so a ✅ on it sends the draft', async () => {
+    h.adapter.scriptPost({ kind: 'hold' })
+    void send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
+    const preview = await h.adapter.nextHeld()
+    const again = await crashAndRestart()
+    const draft = again.repo.drafts.list('pending')[0]!
+    expect(draft.selfDmRef).toBe(preview.ref)
+    again.adapter.emit({ type: 'reaction', eventId: 'r-recovered', added: true, userId: SELF, emoji: '✅', target: preview.ref })
+    await again.engine.idle()
+    expect(again.repo.drafts.get(draft.id)).toMatchObject({ state: 'sent', decidedBy: 'self_dm' })
+    again.repo.close()
+  })
+
+  test('7.4: a direct reply cut by a crash answers its message at restart', async () => {
+    h.adapter.scriptPost({ kind: 'hold' })
+    void send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
+    await h.adapter.nextHeld()
+    const again = await crashAndRestart()
+    expect(again.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
+    again.repo.close()
+  })
+
   test('router start turns posting rows unknown and looks them up (7.4)', async () => {
     h.repo.agentPosts.reserve({
       id: 'p_TEST', conversation: DM, thread: null, replyTo: ref(DM, 1), textHash: 'x', sessionId: ASSISTANT,
@@ -742,6 +793,32 @@ describe('the person replied first (15.7)', () => {
     await h.live(msg(CHAN, 1, { mentions: [SELF] }))
     await h.live(msg(CHAN, 2, { ...fromSelf }))
     expect(h.repo.inbox.get(ref(CHAN, 1))!.state).toBe('delivered')
+  })
+
+  test('7.3: a wake emptied before its turn started (person replied, message deleted) frees the slot with no ack', async () => {
+    await h.live(msg(DM, 1))
+    const first = h.wakes()[0]!.wakeId
+    await h.live(msg(DM, 2, { ...fromSelf }))
+    expect(h.repo.wakes.get(first)!.state).toBe('expired')
+    await h.live(msg(GDM, 3, { mentions: [SELF] }))
+    expect(h.wakes().map((w) => w.conversation.ref)).toEqual([DM, GDM])
+    h.adapter.emit({ type: 'delete', eventId: 'del-3', ref: ref(GDM, 3) })
+    await h.engine.idle()
+    await h.live(msg(CHAN, 4, { mentions: [SELF] }))
+    expect(h.wakes().map((w) => w.conversation.ref)).toEqual([DM, GDM, CHAN])
+  })
+
+  test('7.3: a wake with an item still in hand keeps the slot', async () => {
+    await h.live(msg(DM, 1))
+    await h.live(msg(DM, 2))
+    await h.live(msg(DM, 3))
+    // Item 1 alone was sent; answering it empties that wake, and the queued 2 and 3 go out together.
+    await h.live(msg(DM, 1, { ...fromSelf, ref: `${DM}/1700000001.500000`, at: 1_700_000_001_500 }))
+    expect(h.wakes()).toHaveLength(2)
+    expect(h.wakes()[1]!.items.map((i) => i.msg.ref)).toEqual([ref(DM, 2), ref(DM, 3)])
+    await h.op({ op: 'skip', sessionId: ASSISTANT, ref: ref(DM, 2) })
+    await h.live(msg(GDM, 4, { mentions: [SELF] }))
+    expect(h.wakes()).toHaveLength(2)
   })
 
   test('in a DM only items at or before the person post are answered', async () => {
@@ -855,6 +932,19 @@ describe('drafts and approvals (15.4, 15.5)', () => {
     await h.engine.idle()
     expect(dmPosts()).toHaveLength(1)
     expect(h.repo.drafts.get(draftId)!).toMatchObject({ state: 'sent', decidedBy: 'self_dm' })
+  })
+
+  test('15.5: a ✅ on a preview that cut the text sends nothing; the pane still can', async () => {
+    const long = `${'a'.repeat(3_400)} and the tail commits you`
+    const { draftId: id } = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: long })
+    const preview = h.repo.drafts.get(id!)!.selfDmRef!
+    expect(h.adapter.posts.find((p) => p.ref === preview)!.req.text).not.toContain('the tail')
+    h.adapter.emit({ type: 'reaction', eventId: 'r-cut', added: true, userId: SELF, emoji: '✅', target: preview })
+    await h.engine.idle()
+    expect(dmPosts()).toHaveLength(0)
+    expect(h.repo.drafts.get(id!)!.state).toBe('pending')
+    expect((await h.data({ op: 'decide_draft', sessionId: ASSISTANT, person: PERSON, draftId: id!, action: 'send' })).state).toBe('sent')
+    expect(dmPosts().map((p) => p.req.text).join('')).toContain('the tail')
   })
 
   test('A8: ❌ by self discards', async () => {
@@ -1051,7 +1141,7 @@ describe('catch-up (7.5)', () => {
     expect([2, 3].map((n) => x.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
   })
 
-  test('7.5: a read that can never succeed (a deleted thread root) is skipped; later reads still run', async () => {
+  test('7.5: a read that fails for good does not stop the later reads, and progress still completes', async () => {
     const adapter = new (class extends FakeAdapter {
       override async *replies(t: string, o: { oldest?: string; limit: number }) {
         if (t === ref(CHAN, 1)) throw new Error('conversations.replies: thread_not_found')
@@ -1114,6 +1204,75 @@ describe('catch-up (7.5)', () => {
     y.cleanup()
     rmSync(dir, { recursive: true, force: true })
     h = harness()
+  })
+
+  /** Restarts on `x`'s database with DMs `seed` on the fake platform. */
+  async function restart(x: Harness, seed: number[]): Promise<Harness> {
+    const dir = x.dir
+    x.repo.close()
+    const y = harness({ dir })
+    for (const n of seed) y.adapter.seedMessage(msg(DM, n))
+    await y.start()
+    h = y
+    return y
+  }
+
+  test('7.5: a listing that fails once is retried, so the gap is still read', async () => {
+    let calls = 0
+    const adapter = new (class extends FakeAdapter {
+      override async listConversations() {
+        if (++calls === 1) throw new TransientBeforeSend('offline after sleep')
+        return super.listConversations()
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    adapter.seedMessage(msg(DM, 2))
+    await x.start()
+    expect(calls).toBe(2)
+    expect(x.repo.inbox.get(ref(DM, 2))?.state).toBe('queued')
+  })
+
+  test('7.5: a listing that fails for good leaves the snapshot pending; a live message then does not hide the gap', async () => {
+    const adapter = new (class extends FakeAdapter {
+      override async listConversations(): Promise<never> {
+        throw new Invalid('users.conversations: invalid_arguments')
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    await x.start()
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join(' ')).toContain('could not list conversations')
+    x.repo.messages.upsertWithWatermark({ msg: msg(DM, 3), author: 'other', via: 'live', conversation: conv(DM), dedupeKey: 'k3' })
+    const y = await restart(x, [2, 3])
+    expect(y.repo.inbox.get(ref(DM, 2))?.state).toBe('queued')
+    expect(y.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
+  })
+
+  test('7.5: a gap longer than one read is read to its end; the marker clears only then', async () => {
+    const x = fresh()
+    storeLive(x, 1)
+    const last = 2 + CATCHUP_READ_LIMIT + 4
+    for (let n = 2; n <= last; n++) x.adapter.seedMessage(msg(DM, n))
+    await x.start()
+    expect(x.repo.inbox.get(ref(DM, last))?.state).toBe('queued')
+    expect(x.repo.inbox.get(ref(DM, last - 4))?.state).toBe('queued')
+    expect(x.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
+  })
+
+  test('7.5 step 10: a read that fails for good keeps its span pending and shows in status; the next run reads it', async () => {
+    const adapter = failingDmHistory(() => new Invalid('conversations.history: invalid_cursor'))
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    for (const n of [2, 3]) adapter.seedMessage(msg(DM, n))
+    await x.start()
+    expect(x.repo.inbox.get(ref(DM, 2))).toBeNull()
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join(' ')).toContain('could not read 1 conversation')
+    expect(Object.keys(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`) ?? '{}'))).toEqual([DM])
+    x.repo.messages.upsertWithWatermark({ msg: msg(DM, 5), author: 'other', via: 'live', conversation: conv(DM), dedupeKey: 'k5' })
+    const y = await restart(x, [2, 3, 5])
+    expect([2, 3].map((n) => y.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
+    expect((await y.data({ op: 'status', sessionId: ASSISTANT })).warnings).toEqual([])
   })
 
   test('A6: a mention in a reply under a root returned with replies wakes once', async () => {

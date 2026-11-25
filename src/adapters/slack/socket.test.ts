@@ -23,6 +23,7 @@ function setup(opts: { openUrl?: () => Promise<string> } = {}) {
       payloads.push(p)
     },
     onConnection: (u) => updates.push(u),
+    onAppId: () => {},
     onGap: (since) => gaps.push(since),
     log: () => {},
   })

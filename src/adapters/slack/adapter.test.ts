@@ -303,13 +303,22 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBeNull()
   })
 
-  test('findOwnPost after Slack refused metadata: the first unrecorded self message after the start', async () => {
+  test('findOwnPost after Slack refused metadata: the first unrecorded self message posted through this app, never one the person typed', async () => {
+    const history = (p: Record<string, string>) => ({ ok: true, messages: [
+      { ts: '1700001001.000000', user: SELF, app_id: 'A0FIXTURE1', text: 'recorded earlier' },
+      { ts: '1700001002.000000', user: SELF, text: 'typed by the person' },
+      { ts: '1700001003.000000', user: SELF, app_id: 'A0OTHERAPP', text: 'posted through another app' },
+      { ts: '1700001004.000000', user: SELF, app_id: 'A0FIXTURE1', text: 'the lost post' },
+    ].filter((m) => m.ts > (p.oldest ?? '')) })
     const { adapter, ctx } = await started((a) => a
-      .on('conversations.history', ownPostHistory)
+      .on('conversations.history', history)
       .on('chat.postMessage', (p) => (p.metadata ? slackError('invalid_metadata_format') : { ok: true, channel: p.channel, ts: '1700000500.000000' })))
     await adapter.post({ conversation: conv(CHANNEL), text: 'x', postId: 'p_FIRST' })
     ctx.ownPosts.add(msgRef(CHANNEL, '1700001001.000000'))
-    expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBe(msgRef(CHANNEL, '1700001003.000000'))
+    expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBe(msgRef(CHANNEL, '1700001004.000000'))
+    // Once that one is recorded, only the person's message and another app's are left: nothing is ours.
+    ctx.ownPosts.add(msgRef(CHANNEL, '1700001004.000000'))
+    expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBeNull()
   })
 
   test('catchUp cut at limit keeps no reply newer than the last top-level message read', async () => {

@@ -12,6 +12,8 @@ export interface RawMessage {
   thread_ts?: string
   user?: string
   bot_id?: string
+  /** The app a message was posted through; Tsukumo's user-token posts carry its own (spike appendix). */
+  app_id?: string
   username?: string
   bot_profile?: { name?: string }
   text?: string

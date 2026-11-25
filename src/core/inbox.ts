@@ -55,7 +55,11 @@ export function nextBatch(queued: readonly InboxRow[]): InboxRow[] {
 export interface ItemMove { before: InboxRow; after: InboxRow }
 
 export class Inbox {
-  constructor(private readonly repo: Repo, private readonly now: () => number) {}
+  /**
+   * `onWakeFreed` runs after a move emptied the one `sent` wake, so the next
+   * wake can form (the caller decides when to pump).
+   */
+  constructor(private readonly repo: Repo, private readonly now: () => number, private readonly onWakeFreed: () => void = () => {}) {}
 
   get(ref: string): InboxRow | null {
     return this.repo.inbox.get(ref)
@@ -63,10 +67,31 @@ export class Inbox {
 
   /** CAS one item from any of `from` to `to`. Null when it is not in one of those states or moved meanwhile. */
   move(ref: string, from: readonly InboxState[], to: InboxState, fields?: InboxFields): ItemMove | null {
-    const row = this.repo.inbox.get(ref)
-    if (!row || !from.includes(row.state)) return null
-    if (!this.repo.inbox.cas(ref, row.state, row.updatedAt, to, fields)) return null
-    return { before: row, after: this.repo.inbox.get(ref)! }
+    let freed = false
+    const moved = this.repo.transaction(() => {
+      const row = this.repo.inbox.get(ref)
+      if (!row || !from.includes(row.state)) return null
+      if (!this.repo.inbox.cas(ref, row.state, row.updatedAt, to, fields)) return null
+      if (row.state === 'delivered' && to !== 'delivered' && row.wakeId !== null) freed = this.expireIfEmpty(row.wakeId)
+      return { before: row, after: this.repo.inbox.get(ref)! }
+    })
+    if (freed) this.onWakeFreed()
+    return moved
+  }
+
+  /**
+   * A `sent` wake whose items have all left it (answered, withdrawn, skipped,
+   * drafted) is expired: it holds the one `sent` slot (7.3), and nothing would
+   * ever ack it, since the mod drops a wake left empty without submitting it.
+   */
+  private expireIfEmpty(wakeId: string): boolean {
+    const wake = this.repo.wakes.get(wakeId)
+    if (!wake || wake.state !== 'sent') return false
+    const holds = wake.refs.some((r) => {
+      const item = this.repo.inbox.get(r)
+      return item?.state === 'delivered' && item.wakeId === wakeId
+    })
+    return !holds && this.repo.wakes.cas(wakeId, 'sent', wake.updatedAt, 'expired', {})
   }
 
   /**

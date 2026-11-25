@@ -27,6 +27,17 @@ export function rowsFrom(ev: WakeEvent): InboxRow[] {
 }
 
 /**
+ * The queue with a new wake at its end. The router re-sends refs only after
+ * the wake that held them ended (dropped, expired, revoked), so a queued wake
+ * sharing a ref with the new one is stale and leaves: no turn runs twice over
+ * the same messages.
+ */
+export function enqueueWake(queue: readonly QueuedWake[], wake: QueuedWake): QueuedWake[] {
+  const refs = new Set(wake.refs)
+  return [...queue.filter(w => w.wakeId !== wake.wakeId && !w.refs.some(r => refs.has(r))), wake]
+}
+
+/**
  * The queue with withdrawn refs taken out of every wake not yet submitted. A
  * wake left with none of its messages is dropped; a wake with some left is
  * still submitted (its prompt is the router's, and the gate refuses answers to

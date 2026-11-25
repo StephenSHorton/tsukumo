@@ -141,6 +141,8 @@ class CoreEngineImpl implements CoreEngine {
   private readonly accountState = new Map<string, AccountState>()
   private readonly downSnapshots = new Map<string, Map<string, string>>()
   private readonly warnings = new Set<string>()
+  /** Workspace → what its last catch-up could not do (7.5 step 10). */
+  private readonly catchupFailures = new Map<string, string>()
   private assistant: Attached | null = null
   /** Session id → its detach grace (4.3). */
   private readonly detached = new Map<string, DetachGrace>()
@@ -172,7 +174,8 @@ class CoreEngineImpl implements CoreEngine {
     this.version = deps.version ?? '0.0.0'
     this.pending = [...deps.adapters]
     this.stopSignal = new Promise((r) => (this.signalStop = r))
-    this.inbox = new Inbox(this.repo, this.now)
+    // Not pumped inside the move: its caller may still be moving the items around it.
+    this.inbox = new Inbox(this.repo, this.now, () => this.track(Promise.resolve().then(() => this.pump())))
     this.desk = new DraftDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
       adapterFor: (ref) => this.adapterFor(ref),
@@ -516,7 +519,7 @@ class CoreEngineImpl implements CoreEngine {
     const c = classify(normalized, this.classifyContext(adapter.account))
     if (!c.approval) return
     const r = c.approval.action === 'send'
-      ? await this.desk.send(c.approval.draftId, undefined, 'self_dm')
+      ? await this.desk.approveFromSelfDm(c.approval.draftId)
       : this.desk.discard(c.approval.draftId, 'self_dm')
     if (!r.ok) this.log('info', 'self-DM approval not applied', { error: r.error })
   }
@@ -926,11 +929,18 @@ class CoreEngineImpl implements CoreEngine {
     return null
   }
 
-  /** 7.4: rows left `posting` or `unknown` by a crash are looked up once the adapter is back. */
+  /**
+   * 7.4: rows left `posting` or `unknown` by a crash are looked up once the
+   * adapter is back. A post found there gets the effects its interrupted call
+   * would have had: the draft sent or its preview linked, the message answered.
+   */
   private async recoverUnknownPosts(adapter: Adapter): Promise<void> {
     for (const p of this.repo.agentPosts.listByState('unknown')) {
       if (workspaceOf(p.conversation) !== adapter.account.workspace) continue
-      await this.withLock(p.conversation, () => this.lookupOwnPost(adapter, p.id))
+      const ref = await this.withLock(p.conversation, () => this.lookupOwnPost(adapter, p.id))
+      if (ref === null || p.partOf !== null) continue
+      if (p.draftId !== null) this.desk.recovered(p.draftId, ref, p.conversation === adapter.account.selfDm)
+      else if (p.replyTo !== null) this.answered(p.replyTo)
     }
   }
 
@@ -1013,6 +1023,7 @@ class CoreEngineImpl implements CoreEngine {
         })
       },
       progress: (ws, done, total) => this.accountState.set(ws, { ...(this.accountState.get(ws) ?? { state: 'connecting' }), catchup: { done, total } }),
+      failed: (ws, what) => void (what === null ? this.catchupFailures.delete(ws) : this.catchupFailures.set(ws, what)),
       stopped: () => this.stopped,
       wait: (ms) => Promise.race([this.sleep(ms), this.stopSignal]),
     }, adapter, snapshot)
@@ -1035,7 +1046,8 @@ class CoreEngineImpl implements CoreEngine {
     return req.turnOrigin?.kind === 'person' || this.repo.sessions.get(req.sessionId)?.role === 'assistant'
   }
 
-  private async runOp(req: OpRequest): Promise<OpResult> {
+  private async runOp(asked: OpRequest): Promise<OpResult> {
+    const req = this.withTurnOrigin(asked)
     if (PERSON_OPS.has(req.op) && !req.person) return fail('person_only')
     this.repo.sessions.touch(req.sessionId, this.now())
     switch (req.op) {
@@ -1121,6 +1133,16 @@ class CoreEngineImpl implements CoreEngine {
       case 'status':
         return ok<'status'>(this.status())
     }
+  }
+
+  /**
+   * Q11: a headless (`sdk`) prompt's turn is the person only while the person
+   * has `sdkPostsAsPerson` on; read here, at use, so the one setting decides.
+   */
+  private withTurnOrigin(req: OpRequest): OpRequest {
+    const o = req.turnOrigin
+    if (o?.kind !== 'person' || o.via !== 'sdk' || this.repo.settings.get('sdkPostsAsPerson')) return req
+    return { ...req, turnOrigin: { kind: 'other', detail: 'a headless prompt, and sdkPostsAsPerson is off' } }
   }
 
   private registerSession(req: OpRequestOf<'register_session'>): OpResult<'register_session'> {
@@ -1307,7 +1329,7 @@ class CoreEngineImpl implements CoreEngine {
       beyondLookback: this.beyondLookback,
       pendingDrafts: pending.length,
       staleDrafts: pending.filter((d) => isStale(d.createdAt, now, staleHours)).length,
-      warnings: [...this.warnings, ...this.notStartedWarnings()],
+      warnings: [...this.warnings, ...this.notStartedWarnings(), ...[...this.catchupFailures].map(([ws, what]) => `catch-up of ${ws}: ${what}`)],
     }
   }
 

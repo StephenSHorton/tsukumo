@@ -7,18 +7,18 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
 
 import type {
-  DraftView, OpName, OpResult, PersonOp, PolicyScope, QueuedWake, RouterToAssistant, TurnOrigin, TurnRecord,
+  DraftView, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterToAssistant, TurnOrigin, TurnRecord,
 } from '../types'
 import {
   type Command, draftsText, parseCommand, PLATFORMS, policyText, RULE_KINDS, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
-import { isCommandOrigin, isGatePersonOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin } from './origin'
+import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin } from './origin'
 import { band } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
 import type { Ui } from './pane/row'
-import { appendedToast, queuedFrom, rowsFrom, withdrawFrom } from './submit'
+import { appendedToast, enqueueWake, queuedFrom, rowsFrom, withdrawFrom } from './submit'
 import { buildOp, type OpBody, resultText, TOOL_PREFIX_RE, TOOLS } from './tools'
 
 /** Mirrors ATTACH_EXIT in src/ipc/protocol.ts (4.4): anything else means respawn. */
@@ -46,7 +46,6 @@ const turnAtom = atom({ plugin: 'tsukumo', key: 'turn' } as const, null)
 const appendedAtom = atom({ plugin: 'tsukumo', key: 'appendedWake' } as const, null)
 const promptsAtom = atom({ plugin: 'tsukumo', key: 'personPrompts' } as const, [])
 const dropPendingAtom = atom({ plugin: 'tsukumo', key: 'dropPending' } as const, false)
-const previousAtom = atom({ plugin: 'tsukumo', key: 'previous' } as const, null)
 
 // Module state: a reload starts it over, and session.start registers again
 // (a new secret, 9.3) and respawns attach (4.3).
@@ -54,6 +53,12 @@ let options: PluginOptions = {}
 let sessionCwd = ''
 /** The person-op secret from register_session: memory only, sent on stdin only (9.3). */
 let secret: string | null = null
+/**
+ * The id and secret a /clear or /resume left behind, until register_session
+ * carries the role over. Module memory, never $.state, which any plugin can
+ * read (9.3); /clear keeps the process, so it survives until then.
+ */
+let previous: PreviousSession | null = null
 /** This session should hold the assistant link. */
 let wantAttach = false
 let attachRun = 0
@@ -111,15 +116,16 @@ async function branchOf($: EngineInterface, cwd: string): Promise<string | undef
 
 /** register_session (8.4), carrying the assistant role over from a /clear or /resume when one left its id behind. */
 async function registerSession($: EngineInterface): Promise<boolean> {
-  const previous = await read($, previousAtom)
+  const carried = previous
   const branch = await branchOf($, sessionCwd)
-  const r = await op($, { op: 'register_session', cwd: sessionCwd, ...(branch ? { branch } : {}), ...(previous ? { previous } : {}) })
+  const r = await op($, { op: 'register_session', cwd: sessionCwd, ...(branch ? { branch } : {}), ...(carried ? { previous: carried } : {}) })
   if (!r.ok) {
     debug($, `register_session: ${r.error}`)
     return false
   }
   secret = r.data.secret
-  if (previous) await update($, previousAtom, () => null)
+  // The router revoked the old secret on the carry-over; nothing is left to send.
+  if (previous === carried) previous = null
   await update($, statusAtom, () => r.data.status)
   await update($, isAssistantAtom, () => r.data.isAssistant)
   return r.data.isAssistant
@@ -127,7 +133,7 @@ async function registerSession($: EngineInterface): Promise<boolean> {
 
 /** After /clear or /resume: register under the new id, then re-attach if the role came along. */
 async function reRegisterIfNeeded($: EngineInterface) {
-  if (!(await read($, previousAtom))) return
+  if (!previous) return
   const isAssistant = await registerSession($)
   if (isAssistant) {
     wantAttach = true
@@ -249,6 +255,9 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
       respawnDelay = RESPAWN_FIRST_MS
       await update($, linkAtom, () => ({ state: 'up' as const }))
       await update($, isAssistantAtom, () => true)
+      // The router starts a new stream clean, waiting for no assistant_ready (7.3); so does the mod,
+      // or the wakes the router now sends would sit unsubmitted, holding its one slot.
+      await update($, dropPendingAtom, () => false)
       // A queue that outlived a reload goes out now.
       void pumpSubmit($)
       return
@@ -256,13 +265,13 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
       const rows = rowsFrom(ev)
       const refs = new Set(rows.map(r => r.ref))
       await update($, inboxAtom, list => [...list.filter(r => !refs.has(r.ref)), ...rows])
-      await update($, queueAtom, q => [...q.filter(w => w.wakeId !== ev.wakeId), queuedFrom(ev)])
+      await update($, queueAtom, q => enqueueWake(q, queuedFrom(ev)))
       void pumpSubmit($)
       return
     }
     case 'withdrawn': {
       const gone = new Set(ev.refs)
-      // A wake left empty is not submitted; the router frees its slot itself (see the WP6 report).
+      // A wake left empty is not submitted; the router expired it when it emptied (7.3).
       await update($, queueAtom, q => withdrawFrom(q, ev.refs))
       await update($, inboxAtom, list => list.filter(r => !gone.has(r.ref)))
       return
@@ -373,8 +382,8 @@ async function appendWake($: EngineInterface, wake: QueuedWake) {
 async function onPromptSubmit($: EngineInterface, e: PromptSubmitInput) {
   const kind = e.origin.kind
   // A slash command's line or a hidden prompt never starts a turn with this text.
-  if (isGatePersonOrigin(kind, options.sdkPostsAsPerson === true) && !e.command && !e.isMeta) {
-    await update($, promptsAtom, list => rememberPrompt(list, { text: e.text }))
+  if (isPersonPromptOrigin(kind) && !e.command && !e.isMeta) {
+    await update($, promptsAtom, list => rememberPrompt(list, kind === 'sdk' ? { text: e.text, sdk: true } : { text: e.text }))
   }
   if (isTypedInput(kind) && (await read($, dropPendingAtom))) {
     await update($, dropPendingAtom, () => false)
@@ -572,7 +581,7 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
 }
 
 async function decideDraft($: EngineInterface, draftId: string, action: 'send' | 'discard', text: string | undefined, person: PersonOp): Promise<string> {
-  const r = await op($, { op: 'decide_draft', draftId, action, ...(text ? { text } : {}) }, { person })
+  const r = await op($, { op: 'decide_draft', draftId, action, ...(text !== undefined ? { text } : {}) }, { person })
   if (!r.ok) return `Draft ${draftId} not ${action === 'send' ? 'sent' : 'discarded'}: ${r.error}`
   await update($, draftsAtom, list => [...list.filter(d => d.id !== draftId), r.data])
   const said = r.data.state === 'sent' ? 'sent' : r.data.state
@@ -594,6 +603,11 @@ async function refreshPane($: EngineInterface) {
 }
 
 async function paneDecide($: EngineInterface, draftId: string, action: 'send' | 'discard', text?: string) {
+  // An edit cleared to nothing is not "send the original": the field stays open.
+  if (text !== undefined && !text.trim()) {
+    $.ui.toast('Tsukumo: the edit is empty, so nothing was sent; type the text or press Cancel')
+    return
+  }
   const person = await personOp($, 'pane')
   if (!person) {
     $.ui.toast('Tsukumo is not reachable; nothing was changed')
@@ -667,8 +681,7 @@ async function onSessionEnd($: EngineInterface, sessionId: string, reason: strin
   stopAttach()
   // /clear or /resume: the process goes on under a new id with no session.start (8.4).
   if ((reason === 'clear' || reason === 'resume') && secret) {
-    const previous = { sessionId, secret }
-    await update($, previousAtom, () => previous)
+    previous = { sessionId, secret }
     secret = null
     return
   }

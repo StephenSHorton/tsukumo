@@ -3,7 +3,7 @@
 
 import type { RawChannel } from './directory.ts'
 import type { RawMessage } from './normalize.ts'
-import type { SlackWeb } from './web.ts'
+import { SlackApiError, type SlackWeb } from './web.ts'
 
 const PAGE = 200
 export const POST_METADATA_TYPE = 'tsukumo_post'
@@ -41,10 +41,19 @@ export async function historyRaw(web: SlackWeb, token: string, channel: string, 
   return opts.oldest === undefined ? all.slice(-opts.limit) : all.slice(0, opts.limit)
 }
 
-/** The root and its replies, oldest first; with `oldest`, only messages after it. */
+/**
+ * The root and its replies, oldest first; with `oldest`, only messages after
+ * it. A thread whose root was deleted has nothing to read: empty, not an error.
+ */
 export async function repliesRaw(web: SlackWeb, token: string, channel: string, rootTs: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
   const params = { channel, ts: rootTs, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
-  const all = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, (p) => p.messages ?? [])) as RawMessage[]
+  let all: RawMessage[]
+  try {
+    all = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, (p) => p.messages ?? [])) as RawMessage[]
+  } catch (err) {
+    if (err instanceof SlackApiError && err.slackError === 'thread_not_found') return []
+    throw err
+  }
   const after = opts.oldest
   const kept = after === undefined ? all : all.filter((m) => (m.ts ?? '') > after)
   return kept.sort(byTs).slice(0, opts.limit)
@@ -94,6 +103,8 @@ export interface OwnPostQuery {
   isRecorded(ts: string): boolean
   /** Slack refused our metadata, so posts carry no id and the untagged fallback applies. */
   metadataUnavailable: boolean
+  /** This app's id when known: the fallback takes only messages posted through it. */
+  appId: string | null
 }
 
 /** The id match is exact, so it may look this far before `oldest` to absorb clock skew with Slack. */
@@ -102,8 +113,10 @@ const SKEW_S = 60
 /**
  * The ts of our post after an unclear failure (7.4): the message by self
  * carrying our metadata id. Only when Slack refused metadata, the first self
- * message after `oldest` not already recorded; otherwise an untagged message
- * is the person's own and never taken for ours. Null when not found.
+ * message after `oldest` not already recorded that was posted through this app
+ * (its app_id; any app_id while ours is unknown). A message the person typed
+ * carries no app_id and is never taken for ours: adopting it would let
+ * chat.update edit it (9.3) and hide a real person reply (15.7). Null when not found.
  */
 export async function findOwnPostTs(web: SlackWeb, token: string, q: OwnPostQuery): Promise<string | null> {
   const from = (Number(q.oldest) - SKEW_S).toFixed(6)
@@ -113,5 +126,6 @@ export async function findOwnPostTs(web: SlackWeb, token: string, q: OwnPostQuer
   const mine = msgs.filter((m) => m.user === q.selfUserId && m.ts)
   const tagged = mine.find((m) => postIdOf(m) === q.postId)
   if (tagged || !q.metadataUnavailable) return tagged?.ts ?? null
-  return mine.find((m) => (m.ts as string) > q.oldest && postIdOf(m) === null && !q.isRecorded(m.ts as string))?.ts ?? null
+  const viaThisApp = (m: RawMessage): boolean => m.app_id !== undefined && (q.appId === null || m.app_id === q.appId)
+  return mine.find((m) => (m.ts as string) > q.oldest && postIdOf(m) === null && viaThisApp(m) && !q.isRecorded(m.ts as string))?.ts ?? null
 }

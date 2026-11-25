@@ -76,6 +76,17 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'wake', wakeId: 'nope' } }).ok).toBe(false)
   })
 
+  test('decide_draft: a blank replacement is refused, never read as "send the original" (pane Edit cleared)', () => {
+    const base = { op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send' }
+    for (const text of ['', '   ', '\n\t ']) expect(parseOpRequest({ ...base, text }).ok).toBe(false)
+    expect(parseOpRequest(base).ok).toBe(true)
+  })
+
+  test('a person turn origin may say it was headless (Q11), nothing else', () => {
+    expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'person', via: 'sdk' } }).ok).toBe(true)
+    expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'person', via: 'composer' } }).ok).toBe(false)
+  })
+
   test('person op needs via command|pane', () => {
     const r = parseOpRequest({ op: 'set_paused', sessionId: SID, paused: true, person: { secret: 's', via: 'tool' } })
     expect(r.ok).toBe(false)

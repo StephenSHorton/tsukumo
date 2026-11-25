@@ -24,12 +24,6 @@
       "title": "Assistant folder",
       "description": "A session started in this folder attaches as your chat assistant (~ is allowed).",
       "default": "~/.tsukumo/assistant"
-    },
-    "sdkPostsAsPerson": {
-      "type": "boolean",
-      "title": "Headless prompts count as you",
-      "description": "When on, a turn started by claude -p or the SDK may post as you like a typed one. Off: its posts become drafts.",
-      "default": false
     }
   }
 }

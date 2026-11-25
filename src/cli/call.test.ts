@@ -46,6 +46,20 @@ describe('runCall', () => {
     expect(await runCall('{oops', { paths: t.paths })).toMatchObject({ ok: false, error: 'invalid_request' })
   })
 
+  test('an op sent while the router is still connecting waits for it instead of failing as starting (4.3)', async () => {
+    t = tempHome()
+    const engine = fakeEngine()
+    let connected!: () => void
+    engine.start = () => new Promise<void>((resolve) => (connected = resolve))
+    const starting = runRouter({ home: t.home, log: memoryLog().log, deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }) })
+    for (let i = 0; i < 100 && !(await probeStatus(t.paths.sock)); i++) await Bun.sleep(10)
+    setTimeout(() => connected(), 300)
+    const r = await runCall(JSON.stringify({ op: 'list_sessions', sessionId: 'sess-0001' }), { paths: t.paths })
+    router = await starting
+    expect(r).toMatchObject({ ok: true })
+    expect(engine.ops.map((o) => o.op)).toContain('list_sessions')
+  })
+
   test('router refusals come back as results', async () => {
     t = tempHome()
     await startInProcess()

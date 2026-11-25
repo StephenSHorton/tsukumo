@@ -4,10 +4,10 @@
 // to the engine's pipeline with via 'catchup'.
 
 import type { Adapter } from '../adapters/adapter.ts'
-import { AuthRevoked, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
+import { AuthRevoked, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import type { Repo, ThreadRow } from '../store/repo-api.ts'
-import { compareMessageRefs } from './refs.ts'
-import type { ChatMessage, Conversation, ConversationKind, Platform } from './types.ts'
+import { compareMessageRefs, parseRef } from './refs.ts'
+import type { ChatMessage, ConversationKind, Platform } from './types.ts'
 
 /** DMs first: they are the most likely to be waiting on the person (7.5 step 3). */
 const KIND_ORDER: Readonly<Record<ConversationKind, number>> = { dm: 0, group_dm: 1, private: 2, channel: 3, self_dm: 4 }
@@ -17,7 +17,7 @@ export const TRACKED_THREAD_MS = 30 * 24 * 3_600_000
 
 const HOUR_MS = 3_600_000
 
-/** Read size per catch-up read; the adapter pages under it. */
+/** Messages asked for per adapter read; a full answer is followed by the next read from its last message. */
 export const CATCHUP_READ_LIMIT = 1_000
 
 export type CatchupRead =
@@ -116,19 +116,22 @@ export interface CatchupIO {
   /** Runs one fetched message through the event pipeline, in queue order; `answered` stores it without waking. */
   ingest(adapter: Adapter, msg: ChatMessage, answered: boolean): Promise<void>
   progress(workspace: string, done: number, total: number): void
+  /** What this run could not do, for /tsukumo status (7.5 step 10); null once a run starts. */
+  failed(workspace: string, what: string | null): void
   /** True once the router is stopping: catch-up ends between reads. */
   stopped(): boolean
   /** Waits `ms`, or less when the router stops. */
   wait(ms: number): Promise<void>
 }
 
-/** Retry backoff for a failed catch-up read (not a 429, which waits its Retry-After). */
+/** Retry backoff for a failed catch-up call (not a 429, which waits its Retry-After). */
 const READ_RETRY_MS = { first: 1_000, max: 60_000 } as const
 
 /**
  * Where a conversation's unfinished catch-up starts, per workspace, in meta.
  * Live messages move the watermark past a span catch-up has not read yet; this
- * marker does not move with them, so a stop or restart reads the span again.
+ * marker does not move with them, so a failed, stopped or restarted run reads
+ * the span again. It clears only once every read of the conversation is done.
  */
 const pendingKey = (workspace: string): string => `catchup.pending:${workspace}`
 
@@ -137,10 +140,19 @@ function readPending(repo: Repo, workspace: string): Record<string, string> {
   return raw === null ? {} : (JSON.parse(raw) as Record<string, string>)
 }
 
-function markPending(repo: Repo, platform: Platform, workspace: string, conversation: string, oldest: string): void {
-  const p = readPending(repo, workspace)
-  p[conversation] = p[conversation] === undefined ? oldest : earlier(platform, p[conversation]!, oldest)
+function writePending(repo: Repo, workspace: string, p: Record<string, string>): void {
   repo.meta.set(pendingKey(workspace), JSON.stringify(p))
+}
+
+/**
+ * Before anything can fail (the listing included): every snapshot watermark
+ * becomes a marker, the earlier of it and any marker left by an earlier run.
+ */
+function seedPending(repo: Repo, platform: Platform, workspace: string, snapshot: ReadonlyMap<string, string>): Record<string, string> {
+  const p = readPending(repo, workspace)
+  for (const [conversation, mark] of snapshot) p[conversation] = p[conversation] === undefined ? mark : earlier(platform, p[conversation]!, mark)
+  writePending(repo, workspace, p)
+  return p
 }
 
 /** Clears the marker once reads from `oldest` are done, unless another run marked an earlier start meanwhile. */
@@ -149,31 +161,33 @@ function clearPending(repo: Repo, platform: Platform, workspace: string, convers
   const mark = p[conversation]
   if (mark === undefined || earlier(platform, mark, oldest) !== oldest) return
   delete p[conversation]
-  repo.meta.set(pendingKey(workspace), JSON.stringify(p))
+  writePending(repo, workspace, p)
 }
 
-type ReadOutcome = 'done' | 'skipped' | 'stopped' | 'auth'
+/**
+ * done; gone (the person left the conversation: nothing to read); failed (an
+ * error that retrying cannot fix); stopped; auth (the token was refused).
+ */
+type Outcome<T> = { outcome: 'done'; value: T } | { outcome: 'gone' | 'failed' | 'stopped' | 'auth' }
 
-/** One read, retried until it succeeds or the router stops (7.5 step 10: a 429 pauses, never skips). */
-async function readUntilDone(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<ReadOutcome> {
+/** One call, retried until it succeeds or the router stops (7.5 step 10: a 429 pauses, never skips). */
+async function untilDone<T>(io: CatchupIO, what: string, call: () => Promise<T>): Promise<Outcome<T>> {
   let backoff: number = READ_RETRY_MS.first
   for (;;) {
-    if (io.stopped()) return 'stopped'
+    if (io.stopped()) return { outcome: 'stopped' }
     try {
-      await runRead(io, adapter, read)
-      return 'done'
+      return { outcome: 'done', value: await call() }
     } catch (err) {
-      if (err instanceof CatchupStopped) return 'stopped'
-      if (err instanceof AuthRevoked) return 'auth'
-      // Only a failure that can pass is retried; anything else (left the
-      // conversation, a deleted thread root, a bad ref) would never succeed.
+      if (err instanceof CatchupStopped) return { outcome: 'stopped' }
+      if (err instanceof AuthRevoked) return { outcome: 'auth' }
+      if (err instanceof NotInConversation) return { outcome: 'gone' }
       if (!(err instanceof RateLimited || err instanceof TransientBeforeSend || err instanceof Unknown)) {
-        io.log('warn', 'catch-up read skipped', { kind: read.kind, err })
-        return 'skipped'
+        io.log('warn', 'catch-up call failed; its span is kept for the next run', { what, err })
+        return { outcome: 'failed' }
       }
       const ms = err instanceof RateLimited ? err.retryAfterMs : backoff
       if (!(err instanceof RateLimited)) backoff = Math.min(backoff * 2, READ_RETRY_MS.max)
-      io.log('warn', 'catch-up read failed; retrying', { kind: read.kind, inMs: ms, err })
+      io.log('warn', 'catch-up call failed; retrying', { what, inMs: ms, err })
       await io.wait(ms)
     }
   }
@@ -181,66 +195,87 @@ async function readUntilDone(io: CatchupIO, adapter: Adapter, read: CatchupRead)
 
 /** 7.5, M1 part: reads by plan, each message through the normal pipeline with via 'catchup'. */
 export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: ReadonlyMap<string, string>): Promise<void> {
-  let conversations: Conversation[]
-  try {
-    conversations = await adapter.listConversations()
-  } catch (err) {
-    io.log('warn', 'catch-up: listConversations failed', { err })
-    return
-  }
-  for (const c of conversations) io.repo.conversations.upsert(c, io.now())
   const ws = adapter.account.workspace
   const platform = adapter.platform
-  // An earlier run's unfinished span starts this one, whatever live messages did since.
-  const from = new Map(snapshot)
-  for (const [conv, mark] of Object.entries(readPending(io.repo, ws))) {
-    const snap = from.get(conv)
-    from.set(conv, snap === undefined ? mark : earlier(platform, snap, mark))
+  const now = io.now()
+  const lookbackMs = io.repo.settings.get('catchupHours') * HOUR_MS
+  io.failed(ws, null)
+  const from = seedPending(io.repo, platform, ws, snapshot)
+  const listed = await untilDone(io, 'listConversations', () => adapter.listConversations())
+  if (listed.outcome !== 'done') {
+    if (listed.outcome === 'failed' || listed.outcome === 'auth') io.failed(ws, 'could not list conversations; the missed span is read on the next reconnect or restart')
+    return
   }
+  const conversations = listed.value
+  for (const c of conversations) io.repo.conversations.upsert(c, io.now())
   const plan = planCatchup({
-    platform, conversations, snapshot: from, now: io.now(),
-    activeThreads: io.repo.threads.listActive(io.now() - TRACKED_THREAD_MS),
-    lookbackMs: io.repo.settings.get('catchupHours') * HOUR_MS,
+    platform, conversations, snapshot: new Map(Object.entries(from)), now,
+    activeThreads: io.repo.threads.listActive(now - TRACKED_THREAD_MS), lookbackMs,
   })
+  // One marker per history read, at the read's own start (so a finished read clears it); a
+  // conversation no longer listed (left, archived, the self-DM) has nothing to read.
   const starts = new Map<string, string>()
+  for (const read of plan) if (read.kind === 'history') starts.set(read.conversation, read.oldest)
+  writePending(io.repo, ws, Object.fromEntries(starts))
   const left = new Map<string, number>()
-  for (const read of plan) {
-    if (read.kind === 'history') {
-      starts.set(read.conversation, read.oldest)
-      markPending(io.repo, platform, ws, read.conversation, read.oldest)
-    }
-    left.set(read.conversation, (left.get(read.conversation) ?? 0) + 1)
-  }
+  for (const read of plan) left.set(read.conversation, (left.get(read.conversation) ?? 0) + 1)
+  const failedIn = new Set<string>()
   io.progress(ws, 0, plan.length)
   for (const [i, read] of plan.entries()) {
-    const outcome = await readUntilDone(io, adapter, read)
-    if (outcome === 'stopped') return
-    if (outcome === 'auth') {
+    const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
+    if (r.outcome === 'stopped') return
+    if (r.outcome === 'auth') {
       io.log('error', 'catch-up stopped: the token was refused', { workspace: ws })
+      io.failed(ws, 'stopped: the token was refused')
       return
+    }
+    if (r.outcome === 'failed') {
+      failedIn.add(read.conversation)
+      io.failed(ws, `could not read ${failedIn.size} ${failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
     }
     const remaining = left.get(read.conversation)! - 1
     left.set(read.conversation, remaining)
     const start = starts.get(read.conversation)
-    if (remaining === 0 && start !== undefined) clearPending(io.repo, platform, ws, read.conversation, start)
+    if (remaining === 0 && start !== undefined && !failedIn.has(read.conversation)) clearPending(io.repo, platform, ws, read.conversation, start)
     io.progress(ws, i + 1, plan.length)
   }
 }
 
-/** A read cut short by stop; readUntilDone reports it as stopped. */
+/** A read cut short by stop; untilDone reports it as stopped. */
 class CatchupStopped extends Error {}
 
+/**
+ * Everything after `oldest`: a read that comes back full is followed by
+ * another from its newest message, so no span is cut at the read size.
+ */
+async function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<ChatMessage>, oldest: string): Promise<ChatMessage[]> {
+  const out: ChatMessage[] = []
+  let from = oldest
+  for (;;) {
+    if (io.stopped()) throw new CatchupStopped()
+    const page: ChatMessage[] = []
+    for await (const m of read(from)) page.push(m)
+    out.push(...page)
+    if (page.length < CATCHUP_READ_LIMIT) return out
+    const newest = page.reduce((a, b) => (compareMessageRefs(a.ref, b.ref) >= 0 ? a : b))
+    const next = parseRef(newest.ref, 'message')?.messageId
+    if (next === undefined || next === from) return out
+    from = next
+  }
+}
+
 async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<void> {
-  const opts = { oldest: read.oldest, limit: CATCHUP_READ_LIMIT }
-  const fetched: ChatMessage[] = []
-  const source = read.kind === 'history' ? adapter.history(read.conversation, opts) : adapter.replies(read.thread, opts)
-  for await (const m of source) fetched.push(m)
+  const limit = CATCHUP_READ_LIMIT
+  const fetched = read.kind === 'history'
+    ? await readAll(io, (oldest) => adapter.history(read.conversation, { oldest, limit }), read.oldest)
+    : await readAll(io, (oldest) => adapter.replies(read.thread, { oldest, limit }), read.oldest)
   // 7.5 step 4: replies of every root history returned with replies. M1 has no
   // latest_reply on ChatMessage, and these roots are newer than the snapshot anyway.
   if (read.kind === 'history') {
     for (const root of fetched.filter((m) => m.isThreadRoot)) {
-      if (io.stopped()) throw new CatchupStopped()
-      for await (const m of adapter.replies(root.ref, opts)) if (m.ref !== root.ref) fetched.push(m)
+      for (const m of await readAll(io, (oldest) => adapter.replies(root.ref, { oldest, limit }), read.oldest)) {
+        if (m.ref !== root.ref) fetched.push(m)
+      }
     }
   }
   const answered = answeredInCatchup(fetched)

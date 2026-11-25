@@ -212,6 +212,22 @@ describe('person-op secret (9.3, A7, G4)', () => {
     expect(regs.map((r) => 'previous' in r)).toEqual([false, false, true])
   })
 
+  test('9.3: once carried over by /clear, the old session secret is refused for person-only ops', async () => {
+    const h = start()
+    h.engine.respond = (req) => (req.op === 'register_session'
+      ? { ok: true, data: { secret: '', isAssistant: true, status: {} } }
+      : { ok: true, data: { paused: true } })
+    const oldSecret = await register('old-session')
+    const before = { op: 'set_paused', paused: true, sessionId: 'old-session', person: { secret: oldSecret, via: 'command' } }
+    expect(await op(before)).toMatchObject({ ok: true })
+    const newSecret = await register(SID, { sessionId: 'old-session', secret: oldSecret })
+    expect(await op(before)).toMatchObject({ ok: false, error: 'person_only' })
+    // Nor can it carry the role over a second time.
+    await register(OTHER, { sessionId: 'old-session', secret: oldSecret })
+    expect(h.engine.ops.filter((o) => o.op === 'register_session').map((r) => 'previous' in r)).toEqual([false, true, false])
+    expect(await op({ ...before, sessionId: SID, person: { secret: newSecret, via: 'command' } })).toMatchObject({ ok: true })
+  })
+
   test('verifySecret compares hashes; a replaced hash refuses the old secret', () => {
     const s = memorySessionSecrets()
     expect(verifySecret(s, SID, 'a')).toBe(false)

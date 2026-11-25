@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openRepo } from '../store/repo.ts'
 import type { Repo } from '../store/repo-api.ts'
-import { Drafts, isStale, newDraftId, previewText, toDraftView, type NewDraft } from './drafts.ts'
+import { Drafts, isStale, newDraftId, previewShowsAll, previewText, toDraftView, type NewDraft } from './drafts.ts'
 import type { Conversation } from './types.ts'
 
 const CONV = 'slack:T0123ABCD/D0456EFGH'
@@ -96,6 +96,17 @@ describe('previewText (15.5)', () => {
     const t = previewText({ ...d, text: 'y'.repeat(10_000) }, dm, null, null, 500)
     expect(t.length).toBeLessThanOrEqual(500)
     expect(t.startsWith('Draft d_AB12CD34 · new post in DM with Alice')).toBe(true)
+  })
+
+  test('a cut preview says so and offers no ✅; previewShowsAll tells the two apart', () => {
+    const long = { ...d, text: `${'a'.repeat(450)} tail` }
+    const t = previewText(long, dm, null, null, 500)
+    expect(t).not.toContain('tail')
+    expect(t).not.toContain('✅')
+    expect(t).toContain('send it from the Tsukumo pane')
+    expect(previewShowsAll(long, dm, null, 500)).toBe(false)
+    expect(previewShowsAll(d, dm, null, 500)).toBe(true)
+    expect(previewText(d, dm, null, null, 500)).toContain('✅ send')
   })
 
   test('names cannot add lines to the header', () => {

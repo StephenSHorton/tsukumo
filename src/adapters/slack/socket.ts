@@ -47,6 +47,8 @@ export interface SocketOptions {
   /** An `events_api` payload, after the ack and the event_id dedupe. Must not block. */
   onPayload(payload: Record<string, unknown>): void
   onConnection(update: ConnectionUpdate): void
+  /** The app's id from `hello.connection_info`: posts through this app carry it. */
+  onAppId(appId: string): void
   /** Events may have been missed since `since` (epoch ms): run catch-up (7.5 step 8). */
   onGap(since: number): void
   log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
@@ -257,6 +259,8 @@ export class SocketModeClient {
     this.clearTimer(conn)
     conn.timer = this.o.scheduler.setTimeout(() => this.tick(conn), PING_EVERY_MS)
     this.backoffMs = BACKOFF_START_MS
+    const appId = (env.connection_info as { app_id?: unknown } | undefined)?.app_id
+    if (typeof appId === 'string') this.o.onAppId(appId)
     const num = typeof env.num_connections === 'number' ? env.num_connections : undefined
     // During our own handover both sockets count; only connections beyond ours are another machine (U7).
     const theirs = num !== undefined && num > this.conns.size

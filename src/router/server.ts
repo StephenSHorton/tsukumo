@@ -104,6 +104,8 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
       }
       const r = await engine.op(forward)
       if (!r.ok) return r
+      // The old id's secret was handed over: it stops working now, wherever a copy of it is (9.3).
+      if (forward.previous && forward.previous.sessionId !== req.sessionId) secrets.set(forward.previous.sessionId, '')
       const secret = newSecret()
       secrets.set(req.sessionId, hashSecret(secret))
       return { ok: true, data: { ...r.data, secret } }

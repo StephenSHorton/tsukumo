@@ -9,7 +9,11 @@ import type {
 /** Who started the current turn (8.4). Anything not positively matched is `other`. */
 export type TurnOrigin =
   | { kind: 'wake'; wakeId: string }
-  | { kind: 'person' }
+  /**
+   * Typed or bridged by the person; `via: 'sdk'` for a headless prompt, which
+   * the router counts as the person only while `sdkPostsAsPerson` is on (Q11).
+   */
+  | { kind: 'person'; via?: 'sdk' }
   /** Another plugin, a peer session, unknown. */
   | { kind: 'other'; detail?: string }
 

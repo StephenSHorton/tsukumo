@@ -32,7 +32,7 @@ function ref(kind: RefKind) {
 
 const turnOrigin = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('wake'), wakeId: z.string().regex(WAKE_ID_RE, 'invalid wake id') }).strict(),
-  z.object({ kind: z.literal('person') }).strict(),
+  z.object({ kind: z.literal('person'), via: z.literal('sdk').optional() }).strict(),
   z.object({ kind: z.literal('other'), detail: short.optional() }).strict(),
 ])
 
@@ -99,7 +99,9 @@ export const OP_SCHEMAS: OpSchemas = {
   list_drafts: op('list_drafts', { state: draftState.optional() }),
   withdraw_draft: op('withdraw_draft', { draftId: id }),
   decide_draft: op('decide_draft', {
-    draftId: id, action: z.enum(['send', 'discard']), text: z.string().min(1).max(TEXT_CAPS.postText).optional(),
+    // A blank replacement is refused, never read as "send the original" (pane Edit cleared by mistake).
+    draftId: id, action: z.enum(['send', 'discard']),
+    text: z.string().max(TEXT_CAPS.postText).refine((t) => t.trim() !== '', 'replacement text is blank').optional(),
   }),
   designate_assistant: op('designate_assistant', { takeOver: z.boolean().optional() }),
   release_assistant: op('release_assistant', {}),

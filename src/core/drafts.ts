@@ -28,19 +28,39 @@ const KIND_LABEL: Readonly<Record<Conversation['kind'], string>> = {
 
 export interface PreviewSource { authorName: string; text: string }
 
+const FOOTER = '✅ send · ❌ discard · reply in this thread to replace the text'
+/** A cut preview offers no ✅: the person would approve text they never saw. */
+const CUT_FOOTER = 'Too long to show in full here: send it from the Tsukumo pane · ❌ discard · reply in this thread to replace the text'
+
+interface PreviewLayout { text: string; complete: boolean }
+
+function layoutPreview(
+  draft: Pick<DraftRow, 'id' | 'why' | 'text'>, conversation: Conversation, source: PreviewSource | null,
+  status: string | null, maxChars: number,
+): PreviewLayout {
+  const target = source ? `reply to ${oneLine(source.authorName)}` : `new post in ${oneLine(conversation.name)}`
+  const header = `Draft ${draft.id} · ${target} · ${KIND_LABEL[conversation.kind]} · why: ${oneLine(draft.why)}`
+  const quote = source ? quoteLines(cut(source.text, QUOTE_CHARS)) : null
+  const room = (footer: string): number => maxChars - [header, quote, footer].filter((x): x is string => x !== null).join('\n\n').length - 4
+  const complete = draft.text.length <= room(FOOTER)
+  const footer = status ?? (complete ? FOOTER : CUT_FOOTER)
+  const body = cut(draft.text, Math.max(0, room(footer)))
+  return { text: [header, quote, body, footer].filter((x): x is string => x !== null).join('\n\n'), complete }
+}
+
 /** The self-DM preview (15.5). `status` replaces the action line once the draft is decided. */
 export function previewText(
   draft: Pick<DraftRow, 'id' | 'why' | 'text'>, conversation: Conversation, source: PreviewSource | null,
   status: string | null, maxChars: number,
 ): string {
-  const target = source ? `reply to ${oneLine(source.authorName)}` : `new post in ${oneLine(conversation.name)}`
-  const header = `Draft ${draft.id} · ${target} · ${KIND_LABEL[conversation.kind]} · why: ${oneLine(draft.why)}`
-  const quote = source ? quoteLines(cut(source.text, QUOTE_CHARS)) : null
-  const footer = status ?? '✅ send · ❌ discard · reply in this thread to replace the text'
-  const fixed = [header, quote, footer].filter((s): s is string => s !== null)
-  const room = maxChars - fixed.join('\n\n').length - 4
-  const body = cut(draft.text, Math.max(0, room))
-  return [header, quote, body, footer].filter((s): s is string => s !== null).join('\n\n')
+  return layoutPreview(draft, conversation, source, status, maxChars).text
+}
+
+/** Whether the pending preview shows the draft's whole text, so a ✅ on it approves only what the person read. */
+export function previewShowsAll(
+  draft: Pick<DraftRow, 'id' | 'why' | 'text'>, conversation: Conversation, source: PreviewSource | null, maxChars: number,
+): boolean {
+  return layoutPreview(draft, conversation, source, null, maxChars).complete
 }
 
 function oneLine(s: string): string {
@@ -174,12 +194,16 @@ export class DraftDesk {
     return draft
   }
 
-  private previewParts(d: DraftRow, adapter: Adapter, status: string | null): string | null {
+  private previewInput(d: DraftRow, adapter: Adapter): { conversation: Conversation; source: PreviewSource | null } | null {
     const conversation = this.io.conversation(d.conversation)
     if (!conversation) return null
     const src = d.replyTo !== null ? this.io.repo.messages.get(d.replyTo) : null
-    const source: PreviewSource | null = src ? { authorName: src.authorName, text: adapter.toPlain(src.text) } : null
-    return previewText(d, conversation, source, status, adapter.maxPostChars)
+    return { conversation, source: src ? { authorName: src.authorName, text: adapter.toPlain(src.text) } : null }
+  }
+
+  private previewParts(d: DraftRow, adapter: Adapter, status: string | null): string | null {
+    const p = this.previewInput(d, adapter)
+    return p && previewText(d, p.conversation, p.source, status, adapter.maxPostChars)
   }
 
   /** 15.5: the preview in the self-DM, recorded as an agent post so it never wakes. */
@@ -189,8 +213,9 @@ export class DraftDesk {
     if (!adapter || selfDm === undefined) return
     const text = this.previewParts(d, adapter, null)
     if (text === null) return
+    // The draft id on a self-DM row marks it as this draft's preview (a draft is never sent to the self-DM), so crash recovery can link it (7.4).
     const posted = await this.io.withLock(selfDm, () =>
-      this.io.post(adapter, { conversation: selfDm, thread: null, replyTo: null }, text, { sessionId: d.sessionId, draftId: null, allowDup: false }))
+      this.io.post(adapter, { conversation: selfDm, thread: null, replyTo: null }, text, { sessionId: d.sessionId, draftId: d.id, allowDup: false }))
     if (posted.ok) this.drafts.setPreview(d.id, posted.refs[0]!)
     else this.io.log('warn', 'draft preview not posted', { draftId: d.id, why: posted.why })
   }
@@ -212,6 +237,23 @@ export class DraftDesk {
     const stored = d.replyTo !== null ? this.io.repo.messages.get(d.replyTo) : null
     const replyTo = stored ? chatMessageOf(stored, conversation) : undefined
     return toDraftView(d, conversation, replyTo, this.io.now(), this.io.repo.settings.get('draftStaleHours'), this.errors.get(d.id))
+  }
+
+  /**
+   * ✅ on the self-DM preview (15.5). Refused when the preview cut the text:
+   * the person approves only what they read there; the pane shows it all.
+   */
+  async approveFromSelfDm(id: string): Promise<DecideResult> {
+    const d = this.drafts.get(id)
+    if (!d) return fail('not_found')
+    const adapter = this.io.adapterFor(d.conversation)
+    if (!adapter) return fail('not_connected')
+    const p = this.previewInput(d, adapter)
+    if (!p) return fail('not_found', 'unknown conversation')
+    if (!previewShowsAll(d, p.conversation, p.source, adapter.maxPostChars)) {
+      return fail('preview_cut', 'the self-DM preview did not show the whole text; send it from the pane')
+    }
+    return this.send(id, undefined, 'self_dm')
   }
 
   /** Pane Send, `/tsukumo send`, or ✅ in the self-DM (15.4, 15.5). */
@@ -240,6 +282,9 @@ export class DraftDesk {
           return fail('withdrawn', deleted ? 'the message it answers was deleted' : 'you replied there after this draft')
         }
       }
+      // Recorded before the post, so a crash after it lands still knows who sent it (recovered()).
+      d = this.drafts.move(id, [d.state], d.state, { decidedBy })
+      if (!d) return fail('conflict')
       const posted = await this.io.post(adapter, { conversation: d.conversation, thread: d.thread, replyTo: d.replyTo }, d.text, {
         sessionId: d.sessionId, draftId: d.id, allowDup: false,
       })
@@ -250,12 +295,34 @@ export class DraftDesk {
         return f ? ok(this.view(f)) : fail('conflict')
       }
       this.errors.delete(id)
-      const sent = this.drafts.markSent(id, posted.refs[0]!, decidedBy)
-      if (!sent) return fail('conflict')
-      if (d.replyTo !== null) this.io.track(this.io.clearWorking(d.replyTo))
-      this.changed(sent, `Sent ${new Date(this.io.now()).toISOString()}`)
-      return ok(this.view(sent))
+      const sent = this.sent(id, posted.refs[0]!, decidedBy)
+      return sent ? ok(this.view(sent)) : fail('conflict')
     })
+  }
+
+  private sent(id: string, ref: string, decidedBy: DraftDecider): DraftRow | null {
+    const sent = this.drafts.markSent(id, ref, decidedBy)
+    if (!sent) return null
+    if (sent.replyTo !== null) this.io.track(this.io.clearWorking(sent.replyTo))
+    this.changed(sent, `Sent ${new Date(this.io.now()).toISOString()}`)
+    return sent
+  }
+
+  /**
+   * A post of this draft that a crash left unclear was found on the platform
+   * (7.4): what the interrupted send or preview would have done happens now,
+   * so the draft is not sent twice and a ✅ on its preview is recognised.
+   */
+  recovered(id: string, ref: string, isPreview: boolean): void {
+    const d = this.drafts.get(id)
+    if (!d) return
+    if (isPreview) {
+      if (d.selfDmRef === null) this.drafts.setPreview(id, ref)
+      return
+    }
+    if (d.state !== 'pending' && d.state !== 'failed') return
+    // send() records the decider before posting; a row from before that has none.
+    this.sent(id, ref, d.decidedBy ?? 'pane')
   }
 
   discard(id: string, decidedBy: DraftDecider): DecideResult {

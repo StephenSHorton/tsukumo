@@ -17,6 +17,12 @@ const READ_TRIES = 3
 
 const AUTH_ERRORS = new Set(['invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive'])
 const NOT_IN_CONVERSATION = new Set(['not_in_channel', 'channel_not_found', 'is_archived'])
+/**
+ * Slack's generic server-side errors: the call may have done part or all of
+ * its work (Slack says so for chat.postMessage), so they are unclear failures,
+ * retried by reads and looked up by posts (6.1, 7.4), never final.
+ */
+const SERVER_ERRORS = new Set(['internal_error', 'fatal_error', 'service_unavailable', 'request_timeout'])
 /** Fetch error codes that mean the request never reached Slack. */
 const BEFORE_SEND_CODES = new Set(['ConnectionRefused', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'FailedToOpenSocket', 'UnableToConnect', 'ConnectionClosed_BeforeSend'])
 
@@ -105,6 +111,7 @@ function slackFailure(method: string, error: string): AdapterError {
   if (error === 'ratelimited') return new RateLimited(5000, `${method}: rate limited`)
   if (AUTH_ERRORS.has(error)) return new AuthRevoked(`${method}: ${error}`)
   if (NOT_IN_CONVERSATION.has(error)) return new NotInConversation(`${method}: ${error}`)
+  if (SERVER_ERRORS.has(error)) return new Unknown(`${method}: ${error}`)
   return new SlackApiError(method, error)
 }
 

@@ -50,7 +50,7 @@ export interface ChatMessage {
 
 export type TurnOrigin =
   | { kind: 'wake'; wakeId: string }
-  | { kind: 'person' }
+  | { kind: 'person'; via?: 'sdk' }
   | { kind: 'other'; detail?: string }
 
 export interface PersonOp { secret: string; via: 'command' | 'pane' }
@@ -198,8 +198,8 @@ export type InboxRow = {
   state: 'delivered' | 'started' | 'appended'
 }
 
-/** A prompt the person typed, kept until the turn it starts is seen (8.4). */
-export type PersonPrompt = { text: string }
+/** A prompt the person typed (or ran headless: `sdk`), kept until the turn it starts is seen (8.4). */
+export type PersonPrompt = { text: string; sdk?: true }
 
 /** The running main-loop turn and who started it (8.4). */
 export type TurnRecord = {
@@ -215,7 +215,7 @@ export type QueuedWake = { wakeId: string; prompt: string; refs: string[] }
 /** A wake whose prompt was appended as context (7.3); acked completed when a turn after it ends. */
 export type AppendedWake = { wakeId: string; duringTurn: string | null }
 
-/** The session id and secret a /clear or /resume left behind, for re-registering (8.4). */
+/** The session id and secret a /clear or /resume left behind, for re-registering (8.4); module memory only (9.3). */
 export type PreviousSession = { sessionId: string; secret: string }
 
 declare module 'claude-code' {
@@ -233,7 +233,6 @@ declare module 'claude-code' {
       appendedWake: AppendedWake | null
       personPrompts: PersonPrompt[]
       dropPending: boolean
-      previous: PreviousSession | null
     }
   }
 }
