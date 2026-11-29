@@ -42,10 +42,9 @@ Even in `auto`, anything that commits you becomes a draft: dates and deadlines, 
 
 ### How drafts work
 
-- Your next message in that conversation (and thread) settles the draft: it counts as **sent** if it is the draft or an edit of it, and as **replaced** if you wrote something else. Either way the message it answered is done.
-- One draft per conversation and thread. If you already have something typed there, the draft waits (the pane says "blocked") and goes in after you next send there, or on a retry.
-- Once a draft is in your message box Tsukumo can't change or remove it: Slack lets an app create a draft with your token, but not edit, delete or read one. Delete it in Slack if you don't want it.
-- Slack does not notify you about a new draft. The Claude Code pane lists every pending one (read only) and the assistant session shows a notification; a phone signal is an open item.
+- Once a draft is in your message box, it's yours: the message it answered counts as handled, and Tsukumo forgets the draft. Send it, edit it or delete it in Slack; Tsukumo can't change, remove or even see it (Slack lets an app create a draft with your token, but not edit, delete or read one, and tells it nothing when you do).
+- Slack's own rule applies: one draft per conversation and thread. If you already have something there (your own half-typed text, or an earlier draft), a new draft waits (the pane says "blocked") and goes in after you next send there, or on a retry. If you answer there yourself before a draft gets in, Tsukumo drops it.
+- Slack does not notify you about a new draft. The assistant session shows a notification when one is placed; the Claude Code pane lists the ones not in Slack yet (read only); a phone signal is an open item.
 - Drafts use `drafts.create`, a Slack method that is not in Slack's public API docs. Slack could change or remove it; if it stops working, drafts fail with Slack's error, shown in `/tsukumo status` and to the assistant, and nothing is posted.
 
 ## Setup

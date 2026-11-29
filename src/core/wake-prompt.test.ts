@@ -64,6 +64,7 @@ describe('header and framing (8.1)', () => {
       expect(draft).toContain(line)
     }
     expect(draft).toContain("goes into the person's own Slack message box as a draft, not posted")
+    expect(draft).toContain("Once placed it is theirs and can't be changed from here; Slack keeps one draft per conversation and thread.")
     expect(build({ tier: 'auto' })).toContain('You may reply directly with send_as_me. Set needs_approval: true')
     expect(build({ tier: 'notify' })).toContain("Don't reply. Call notify_person")
   })
