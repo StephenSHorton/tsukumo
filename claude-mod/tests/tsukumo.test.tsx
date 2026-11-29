@@ -50,9 +50,11 @@ function message(ref: string, text: string) {
 
 const DRAFT: DraftView = {
   id: 'd_ab12cd34', platform: 'slack', conversation, replyTo: message(MSG, 'Can you send the deploy notes?'),
-  text: 'Sure, sending them after lunch.', state: 'pending', delivery: 'placed', why: 'tier draft for DM with Alex',
+  text: 'Sure, sending them after lunch.', state: 'placed', delivery: 'placed', why: 'tier draft for DM with Alex',
   createdAt: 0, ageMs: 3 * 60_000, stale: false,
 }
+/** The same draft before Slack took it. */
+const WAITING: DraftView = { ...DRAFT, id: 'd_waiting1', state: 'pending', delivery: 'queued', error: 'rate limited' }
 
 function wakeEvent(wakeId = WAKE, refs = [MSG]): RouterToAssistant {
   return {
@@ -225,7 +227,7 @@ describe('pure parts', () => {
     expect(drafts).not.toContain('deploy notes')
     expect(drafts).not.toContain('authorName')
     expect(drafts).toContain(MSG)
-    expect(JSON.parse(drafts)[0]).toMatchObject({ delivery: 'placed', state: 'pending' })
+    expect(JSON.parse(drafts)[0]).toMatchObject({ delivery: 'placed', state: 'placed' })
   })
 
   test('commands parse; send and discard are gone and say drafts are sent from Slack (U11)', () => {
@@ -639,28 +641,38 @@ describe('/tsukumo', () => {
 
 describe('the pane and the band', () => {
   for (const surface of ['terminal', 'desktop'] as const) {
-    test(`a pending draft is one collapsed row saying it waits in Slack; opening shows the text and why, no actions (${surface})`, async ($, on) => {
+    test(`each draft not placed yet is one collapsed row saying why; placed ones are the person's and not shown; opening shows the text and why, no actions (${surface})`, async ($, on) => {
       const w = world(on, {
         answer: req => (req.op === 'list_drafts'
-          ? { ok: true, data: [DRAFT, { ...DRAFT, id: 'd_blocked1', delivery: 'blocked_existing_draft', conversation: { ...conversation, name: '#general' } }, { ...DRAFT, id: 'd_sent0001', state: 'sent' }] }
+          ? {
+              ok: true,
+              data: [
+                DRAFT, WAITING,
+                { ...WAITING, id: 'd_blocked1', delivery: 'blocked_existing_draft', error: undefined, conversation: { ...conversation, name: '#general' } },
+                { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks', conversation: { ...conversation, name: '#ops' } },
+              ],
+            }
           : undefined),
       })
       await start($)
       await commandAs($, '', 'composer')
       const ui = await $.ui.mount({ ...PANE, surface } as never)
+      expect(await ui.find({ type: 'Button', key: `row-d-${DRAFT.id}` })).toBeUndefined()
       expect(await ui.find({ type: 'Text', text: 'DM with Alex' })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: / · waiting for you to send in Slack / })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: / · not in Slack yet \(rate limited\): retrying / })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: / · blocked: you have a draft open there / })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: / · not placed: invalid_blocks / })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /waiting for you to send/ })).toBeUndefined()
       expect(await ui.find({ type: 'Text', text: /deploy notes/ })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeUndefined()
-      await ui.press({ key: `row-d-${DRAFT.id}` })
-      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: `held: ${DRAFT.why}` })).toBeDefined()
-      for (const key of [`send-${DRAFT.id}`, `edit-${DRAFT.id}`, `discard-${DRAFT.id}`, `withdraw-${DRAFT.id}`]) {
+      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeUndefined()
+      await ui.press({ key: `row-d-${WAITING.id}` })
+      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: `held: ${WAITING.why}` })).toBeDefined()
+      for (const key of [`send-${WAITING.id}`, `edit-${WAITING.id}`, `discard-${WAITING.id}`, `withdraw-${WAITING.id}`]) {
         expect(await ui.find({ type: 'Button', key })).toBeUndefined()
       }
-      await ui.press({ key: `row-d-${DRAFT.id}` })
-      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeUndefined()
+      await ui.press({ key: `row-d-${WAITING.id}` })
+      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeUndefined()
       expect(w.ops('decide_draft')).toEqual([])
       await ui.unmount()
     })
@@ -700,7 +712,7 @@ describe('the pane and the band', () => {
   })
 
   test('a draft not yet in Slack does not notify; it does once it is placed, and only once', async ($, on) => {
-    const queued = { ...DRAFT, delivery: 'blocked_existing_draft' as const }
+    const queued = { ...DRAFT, state: 'pending' as const, delivery: 'blocked_existing_draft' as const }
     const w = world(on, { attach: { chunks: [line({ type: 'draft', draft: queued }), line({ type: 'draft', draft: DRAFT }), line({ type: 'draft', draft: DRAFT })], hold: new Promise(() => {}) } })
     on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
     await start($, ASSISTANT_DIR)

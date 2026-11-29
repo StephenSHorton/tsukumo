@@ -301,13 +301,14 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
 }
 
 /**
- * A draft was created or changed: the pane updates; one newly in the person's
- * Slack message box notifies them once (15.5). Slack itself does not notify.
+ * A draft was created or changed: the pane updates; one newly placed in the
+ * person's Slack message box notifies them once (15.5). Slack itself does not
+ * notify, and Tsukumo does not follow it after that (U12).
  */
 async function onDraft($: EngineInterface, draft: DraftView) {
   const before = (await read($, draftsAtom)).find(d => d.id === draft.id)
   await update($, draftsAtom, list => [...list.filter(d => d.id !== draft.id), draft])
-  if (draft.state !== 'pending' || draft.delivery !== 'placed' || before?.delivery === 'placed') return
+  if (draft.state !== 'placed' || before?.state === 'placed') return
   const who = draft.replyTo ? `reply to ${draft.replyTo.authorName}` : 'new post'
   const text = `Draft ${who} in ${draft.conversation.name}, in your Slack message box: ${oneLine(draft.text, 80)}`
   try {

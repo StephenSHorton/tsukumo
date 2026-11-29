@@ -61,7 +61,7 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `/tsukumo pause` / `resume` | Stop / restart wakes (messages keep queueing) |
 | `/tsukumo policy` | List your rules |
 | `/tsukumo policy <sender\|conversation\|kind\|default> <target> <auto\|draft\|notify\|ignore\|clear>` | Set or clear a rule |
-| `/tsukumo drafts` | Pending drafts and where each stands in Slack |
+| `/tsukumo drafts` | Drafts not in your Slack message box yet, and why |
 | `/tsukumo set <key> <value>` | `catchupHours`, `draftStaleHours`, `slack.workingReaction`, `notifyToSelfDm`, `idleMinutes`, `sdkPostsAsPerson` (headless `claude -p` turns may post as you; off by default, their posts become drafts) |
 | `/tsukumo setup` | Print the setup steps (tokens are never pasted into a chat) |
 
@@ -74,11 +74,11 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `send_as_me` | any | Post through the gate: `posted`, `queued_draft` or `refused`, with a plain `why` |
 | `skip_message`, `defer_message` | assistant, or a turn you typed | No reply needed / answer later (up to 12 h) |
 | `notify_person` | same | A one-line summary for you, no reply |
-| `list_drafts` | any | See drafts (read only: no tool sends, changes or withdraws one) |
+| `list_drafts` | any | See drafts, history included (read only: no tool sends, changes or withdraws one) |
 | `list_sessions`, `ask_session` | assistant asks | Ask another session on this machine |
 | `tsukumo_status` | any | Router, accounts, counts, warnings |
 
-No tool can send a draft, change a rule or setting, or pick the assistant. Those are yours. A draft goes into your own Slack message box; you send it there, and a second draft to the same conversation and thread is refused until you have.
+No tool can send a draft, change a rule or setting, or pick the assistant. Those are yours. A draft goes into your own Slack message box; you send it there. Once it is there it is yours and Tsukumo forgets it. Slack keeps one draft per conversation and thread, so a new draft where one already sits waits until you next send there.
 
 **When a post goes out directly.** Only in a turn a wake started, to that wake's conversation, in `auto` tier, with nothing that commits you; or in a turn you typed. Anything else (another plugin's turn, a peer session's answer, a subagent) becomes a draft.
 
@@ -86,7 +86,7 @@ No tool can send a draft, change a rule or setting, or pick the assistant. Those
 
 The card above the prompt shows Slack's state, where the assistant is, the number of drafts and waiting messages, and a spinner while a wake turn runs. It turns red on a warning (adapter down, a second machine listening with your app).
 
-The pane (`/tsukumo` or ☰) has: **Drafts** (read only, one collapsed row each: "Draft in #channel · waiting for you to send in Slack", or "blocked: you have a draft open there"; stale ones marked; opening a row shows the text and why it was held, with no buttons), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
+The pane (`/tsukumo` or ☰) has: **Drafts** (read only: drafts not in Slack yet, one collapsed row each: "Draft in #channel · blocked: you have a draft open there", "not in Slack yet: retrying" or "not placed: <Slack's reason>"; stale ones marked; opening a row shows the text and why it was held, with no buttons; placed drafts are yours and leave the list), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
 
 On your phone, drafts are in Slack itself, in each conversation's message box. Slack does not notify you about them.
 

@@ -57,18 +57,11 @@ export function draftChip(d: DraftView): { text: string; color: string } {
   return { text: 'draft', color: SLACK.blue }
 }
 
-/** What a pending draft waits for, as the pane says it (U11). */
+/** Why a draft is not in the person's message box, as the pane says it (U11, U12). */
 export function draftWaits(d: DraftView): string {
-  switch (d.delivery) {
-    case 'blocked_existing_draft':
-      return 'blocked: you have a draft open there'
-    case 'queued':
-      return d.error ? `not in Slack yet (${d.error}): retrying` : 'not in Slack yet'
-    case 'failed':
-      return `not placed: ${d.error ?? 'Slack refused it'}`
-    default:
-      return 'waiting for you to send in Slack'
-  }
+  if (d.state === 'failed') return `not placed: ${d.error ?? 'Slack refused it'}`
+  if (d.delivery === 'blocked_existing_draft') return 'blocked: you have a draft open there'
+  return d.error ? `not in Slack yet (${d.error}): retrying` : 'not in Slack yet'
 }
 
 /** An age as a short word: now, 4m, 3h, 2d. */

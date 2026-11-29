@@ -1,8 +1,8 @@
-// The pane's drafts (design v2, 8.5, U11): read only. A draft lives in the
-// person's own Slack message box; they send it from Slack. One compact row per
-// pending draft says where it is and what it waits for; opening it shows the
-// text and why it was held. No send, edit or discard: Tsukumo cannot send,
-// change or remove a draft once it is in Slack.
+// The pane's drafts (design v2, 8.5, U11, U12): read only. A draft goes into the
+// person's own Slack message box, and once there it is theirs: placed drafts are
+// not shown. One compact row per draft not placed (waiting, blocked or failed)
+// says why; opening it shows the text and why it was held. No send, edit or
+// discard: Tsukumo cannot send, change or remove a draft.
 
 import type { DraftView } from '../../types'
 import { age, draftChip, draftWaits, oneLine, plainSlack, SLACK } from '../look'
@@ -20,9 +20,9 @@ export type DraftsActions = {
 
 export const draftKey = (id: string) => `d-${id}`
 
-/** Pending drafts, oldest first. */
-export function pending(drafts: readonly DraftView[]): DraftView[] {
-  return drafts.filter(d => d.state === 'pending').sort((a, b) => a.createdAt - b.createdAt)
+/** Drafts not in the person's message box (pending, or failed), oldest first. */
+export function notPlaced(drafts: readonly DraftView[]): DraftView[] {
+  return drafts.filter(d => d.state === 'pending' || d.state === 'failed').sort((a, b) => a.createdAt - b.createdAt)
 }
 
 const WHERE_MAX = 28
@@ -60,7 +60,7 @@ function draftRow(ui: Ui, d: DraftView, model: DraftsModel, act: DraftsActions) 
 
 export function draftsSection(ui: Ui, model: DraftsModel, act: DraftsActions) {
   const { Box, Text } = ui
-  const list = pending(model.drafts)
+  const list = notPlaced(model.drafts)
   return (
     <Box key="drafts" flexDirection="column">
       <Box gap={1}>
@@ -71,7 +71,7 @@ export function draftsSection(ui: Ui, model: DraftsModel, act: DraftsActions) {
           </Text>
         ) : null}
       </Box>
-      {list.length === 0 ? <Text dimColor>No drafts waiting in Slack.</Text> : null}
+      {list.length === 0 ? <Text dimColor>None waiting: placed drafts are yours, in Slack.</Text> : null}
       {list.map(d => draftRow(ui, d, model, act))}
     </Box>
   )

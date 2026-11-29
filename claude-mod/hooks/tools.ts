@@ -54,7 +54,8 @@ export const TOOLS: readonly ToolSpec[] = [
     name: 'send_as_me',
     description:
       "Post as the person, through their speak-for-me gate: it is posted, put in the person's own Slack message box as a draft for them to send, or refused, and the result's `why` says which. " +
-      "A draft can't be changed or withdrawn once placed, and a second draft to the same conversation and thread is refused (draft_waiting); draft_not_placed means nothing reached Slack. " +
+      "Once a draft is placed in Slack it is the person's: Tsukumo forgets it and can't change, withdraw or see it again. " +
+      "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. draft_not_placed means nothing reached Slack. " +
       'Set needs_approval: true (with a reason) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they have not said before, or whenever unsure. ' +
       'Answer a wake with platform, conversation and reply_to from its ref.',
     inputSchema: schema(
@@ -88,7 +89,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'list_drafts',
-    description: "Drafts placed in (or waiting for) the person's Slack message box, newest first. Read only: no tool can send, change or withdraw a draft.",
+    description: "Drafts Tsukumo made, not yet placed first: pending (waiting to go into the person's Slack message box), then history: placed (in Slack; the person's now, not followed), withdrawn, failed. Read only: no tool can send, change or withdraw a draft.",
     inputSchema: schema({ state: { type: 'string', enum: DRAFT_STATES } }),
   },
   {

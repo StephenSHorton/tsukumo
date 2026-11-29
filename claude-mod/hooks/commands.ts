@@ -26,7 +26,7 @@ export const USAGE = [
   '/tsukumo pause | resume                    stop or restart wakes (messages keep queueing)',
   '/tsukumo policy                            list your rules',
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
-  '/tsukumo drafts                            pending drafts (each is in your Slack message box: send it from Slack)',
+  '/tsukumo drafts                            drafts not in your Slack message box yet (once there, a draft is yours)',
   '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, idleMinutes, sdkPostsAsPerson',
   '/tsukumo setup                             how to connect Slack',
 ].join('\n')
@@ -136,7 +136,7 @@ export function policyText(rules: readonly PolicyRule[]): string {
 }
 
 const DELIVERY_WORD: Record<NonNullable<DraftView['delivery']>, string> = {
-  placed: 'in your Slack message box',
+  placed: 'in your Slack message box, yours now',
   blocked_existing_draft: 'blocked: you have a draft open there',
   queued: 'not in Slack yet',
   failed: 'not placed',
@@ -144,7 +144,7 @@ const DELIVERY_WORD: Record<NonNullable<DraftView['delivery']>, string> = {
 
 /** `/tsukumo drafts`: refs, not names or chat text, since the model reads command output too (9.2). */
 export function draftsText(drafts: readonly DraftView[]): string {
-  if (drafts.length === 0) return 'No pending drafts.'
+  if (drafts.length === 0) return 'No drafts waiting to go into Slack.'
   return drafts
     .map(d => {
       const where = d.delivery ? ` · ${DELIVERY_WORD[d.delivery]}` : ''
