@@ -222,7 +222,7 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   writePending(io.repo, ws, Object.fromEntries(starts))
 
   const searchedAt = io.now()
-  const changed = await changedSince(io, adapter, starts)
+  const changed = await changedSince(io, adapter, starts, snapshot)
   const activeSince = activeAtStopFrom(platform, snapshot)
   const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot, activeSince))
   const run = new CatchupRun(io, adapter, starts)
@@ -231,7 +231,7 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
   await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
   if (io.stopped()) return
-  const again = await changedSince(io, adapter, starts)
+  const again = await changedSince(io, adapter, starts, snapshot)
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
   const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
   if (await run.reads(late)) return
@@ -260,17 +260,45 @@ export function messageIdMs(platform: Platform, id: string): number {
 
 /**
  * The adapter's changed conversations since the earliest read start, or
- * null (read every listed one) when it has no search or the search failed.
+ * null (read every listed one) when it has no search, the search failed, or
+ * its answer misses a message it must have (7.5 step 3, canary).
  */
-async function changedSince(io: CatchupIO, adapter: Adapter, starts: ReadonlyMap<string, string>): Promise<Map<string, string> | null> {
+async function changedSince(
+  io: CatchupIO, adapter: Adapter, starts: ReadonlyMap<string, string>, snapshot: ReadonlyMap<string, string>,
+): Promise<Map<string, string> | null> {
   if (!adapter.changedSince || starts.size === 0) return null
-  const since = Math.min(...[...starts.values()].map((id) => messageIdMs(adapter.platform, id)))
-  try {
-    return await adapter.changedSince(since)
-  } catch (err) {
-    io.log('warn', 'catch-up search failed; reading every listed conversation', { workspace: adapter.account.workspace, err })
+  const platform = adapter.platform
+  const since = Math.min(...[...starts.values()].map((id) => messageIdMs(platform, id)))
+  const fallback = (why: string, data: object): null => {
+    io.log('warn', `catch-up search ${why}; reading every listed conversation`, { workspace: adapter.account.workspace, ...data })
     return null
   }
+  let changed: Map<string, string>
+  try {
+    changed = await adapter.changedSince(since)
+  } catch (err) {
+    return fallback('failed', { err })
+  }
+  const canary = canaryOf(platform, snapshot, since, io.now() - SEARCH_SETTLE_MS)
+  if (canary !== null) {
+    const seen = changed.get(canary.conversation)
+    if (seen === undefined || compareMessageIds(platform, seen, canary.id) < 0) return fallback('missed a stored message', { conversation: canary.conversation })
+  }
+  return changed
+}
+
+/**
+ * The newest stored message (a snapshot watermark) after `since` and old
+ * enough to be indexed: a search answer that does not name it is short, not
+ * empty news, so it is not trusted (an `after:` query misread, a scope cut).
+ */
+function canaryOf(platform: Platform, snapshot: ReadonlyMap<string, string>, since: number, indexedBy: number): { conversation: string; id: string } | null {
+  let best: { conversation: string; id: string; at: number } | null = null
+  for (const [conversation, id] of snapshot) {
+    const at = messageIdMs(platform, id)
+    if (at > since && at <= indexedBy && (best === null || at > best.at)) best = { conversation, id, at }
+  }
+  return best && { conversation: best.conversation, id: best.id }
 }
 
 function newerThanStart(platform: Platform, conversation: string, starts: ReadonlyMap<string, string>, changed: ReadonlyMap<string, string>): boolean {

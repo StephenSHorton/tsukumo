@@ -1015,8 +1015,10 @@ class CoreEngineImpl implements CoreEngine {
       ok<'send_as_me'>({ status, platform: req.platform, tier, why, ...extra })
     const adapter = this.adapterFor(req.conversation)
     if (!adapter) return result('refused', 'draft', 'not_connected')
-    const conversation = await this.conversation(req.conversation, adapter)
-    if (!conversation) return result('refused', 'draft', 'invalid_ref')
+    const found = await this.conversation(req.conversation, adapter)
+    if (!found) return result('refused', 'draft', 'invalid_ref')
+    // 6.2 Names: a draft is shown (pane, the tool's why) under this name.
+    const conversation = await this.nameOnUse(adapter, found)
     const wakeRow = origin.kind === 'wake' ? this.repo.wakes.get(origin.wakeId) : null
     const replyTo = req.replyTo ?? this.wakeReplyTarget(wakeRow, conversation.ref) ?? null
     const source = replyTo !== null ? await this.source(replyTo, adapter) : null

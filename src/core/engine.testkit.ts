@@ -57,6 +57,8 @@ export interface Harness {
   clock: { t: number }
   events: RouterToAssistant[]
   sleeps: number[]
+  /** Every engine log line, as `level msg`. */
+  logs: string[]
   /** Pending scheduler calls, as the engine left them. */
   timer: { fn: () => void; at: number } | null
   start(): Promise<void>
@@ -85,10 +87,11 @@ export function harness(opts: { adapter?: FakeAdapter; dir?: string } = {}): Har
   for (const c of [DM, GDM, CHAN, SELF_DM]) adapter.seedConversation(conv(c))
   const events: RouterToAssistant[] = []
   const sleeps: number[] = []
+  const logs: string[] = []
   const h: Harness = {
-    dir, repo, adapter, clock, events, sleeps, timer: null,
+    dir, repo, adapter, clock, events, sleeps, logs, timer: null,
     engine: createEngine({
-      repo, adapters: [adapter], now: () => clock.t,
+      repo, adapters: [adapter], now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
       schedule: (fn, ms) => {
         const entry = { fn, at: clock.t + ms }
         h.timer = entry
