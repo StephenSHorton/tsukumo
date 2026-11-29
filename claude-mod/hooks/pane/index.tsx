@@ -4,7 +4,7 @@
 
 import type { Link, RouterStatus } from '../../types'
 import { MARK_GLYPH, SLACK, slackMarkSvg } from '../look'
-import { type DraftsModel, draftsSection } from './drafts'
+import { type DraftsActions, type DraftsModel, draftsSection } from './drafts'
 import { type InboxActions, type InboxModel, inboxSection } from './inbox'
 import type { Ui } from './row'
 
@@ -17,7 +17,7 @@ export type PaneModel = DraftsModel &
     sessionId: string
   }
 
-export type PaneActions = InboxActions & { refresh: () => void }
+export type PaneActions = InboxActions & DraftsActions & { refresh: () => void }
 
 /** Slack's state in one phrase, and whether it is fine. */
 export function slackState(status: RouterStatus | null): { text: string; isUp: boolean } {
@@ -83,7 +83,7 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
         </Text>
       ))}
       <Box marginTop={1} flexDirection="column">
-        {draftsSection(ui, model)}
+        {draftsSection(ui, model, act)}
       </Box>
       {inboxSection(ui, model, act)}
     </Box>

@@ -639,7 +639,7 @@ describe('/tsukumo', () => {
 
 describe('the pane and the band', () => {
   for (const surface of ['terminal', 'desktop'] as const) {
-    test(`a pending draft is one read-only row saying it waits in Slack; no buttons (${surface})`, async ($, on) => {
+    test(`a pending draft is one collapsed row saying it waits in Slack; opening shows the text and why, no actions (${surface})`, async ($, on) => {
       const w = world(on, {
         answer: req => (req.op === 'list_drafts'
           ? { ok: true, data: [DRAFT, { ...DRAFT, id: 'd_blocked1', delivery: 'blocked_existing_draft', conversation: { ...conversation, name: '#general' } }, { ...DRAFT, id: 'd_sent0001', state: 'sent' }] }
@@ -652,9 +652,15 @@ describe('the pane and the band', () => {
       expect(await ui.find({ type: 'Text', text: / · waiting for you to send in Slack / })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: / · blocked: you have a draft open there / })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /deploy notes/ })).toBeUndefined()
-      for (const key of [`row-d-${DRAFT.id}`, `send-${DRAFT.id}`, `edit-${DRAFT.id}`, `discard-${DRAFT.id}`]) {
+      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeUndefined()
+      await ui.press({ key: `row-d-${DRAFT.id}` })
+      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: `held: ${DRAFT.why}` })).toBeDefined()
+      for (const key of [`send-${DRAFT.id}`, `edit-${DRAFT.id}`, `discard-${DRAFT.id}`, `withdraw-${DRAFT.id}`]) {
         expect(await ui.find({ type: 'Button', key })).toBeUndefined()
       }
+      await ui.press({ key: `row-d-${DRAFT.id}` })
+      expect(await ui.find({ type: 'Text', text: `│ ${DRAFT.text}` })).toBeUndefined()
       expect(w.ops('decide_draft')).toEqual([])
       await ui.unmount()
     })
