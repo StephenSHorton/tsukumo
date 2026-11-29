@@ -88,6 +88,31 @@ describe('toRichText (6.2 Drafts)', () => {
     ])
   })
 
+  test('a mention, channel or link inside a style stays one, with the style on it', () => {
+    expect(section('*thanks <@U0456OTHR>*')).toEqual([
+      { type: 'text', text: 'thanks ', style: { bold: true } }, { type: 'user', user_id: 'U0456OTHR', style: { bold: true } },
+    ])
+    expect(section('_see <https://a.com|doc>_')).toEqual([
+      { type: 'text', text: 'see ', style: { italic: true } }, { type: 'link', url: 'https://a.com', text: 'doc', style: { italic: true } },
+    ])
+    expect(section('~in <#C0456EFGH> &amp; more~')).toEqual([
+      { type: 'text', text: 'in ', style: { strike: true } }, { type: 'channel', channel_id: 'C0456EFGH', style: { strike: true } },
+      { type: 'text', text: ' & more', style: { strike: true } },
+    ])
+  })
+
+  test('styles nest; a link with underscores inside italic or bold is one link', () => {
+    expect(section('*_both_*')).toEqual([{ type: 'text', text: 'both', style: { bold: true, italic: true } }])
+    expect(section('_read <https://a.com/a_b_c|the doc>_')).toEqual([
+      { type: 'text', text: 'read ', style: { italic: true } },
+      { type: 'link', url: 'https://a.com/a_b_c', text: 'the doc', style: { italic: true } },
+    ])
+    expect(section('*see https://a.com/x_y_z now*')).toEqual([
+      { type: 'text', text: 'see ', style: { bold: true } }, { type: 'link', url: 'https://a.com/x_y_z', style: { bold: true } },
+      { type: 'text', text: ' now', style: { bold: true } },
+    ])
+  })
+
   test('empty text still makes one valid block', () => {
     expect(toRichText('')).toEqual(plainBlocks(''))
   })

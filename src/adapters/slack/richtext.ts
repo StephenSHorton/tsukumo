@@ -6,11 +6,11 @@ export interface TextStyle { bold?: true; italic?: true; strike?: true; code?: t
 
 export type RichTextElement =
   | { type: 'text'; text: string; style?: TextStyle }
-  | { type: 'user'; user_id: string }
-  | { type: 'channel'; channel_id: string }
+  | { type: 'user'; user_id: string; style?: TextStyle }
+  | { type: 'channel'; channel_id: string; style?: TextStyle }
   | { type: 'usergroup'; usergroup_id: string }
   | { type: 'broadcast'; range: 'here' | 'channel' | 'everyone' }
-  | { type: 'link'; url: string; text?: string }
+  | { type: 'link'; url: string; text?: string; style?: TextStyle }
 
 export type RichTextPart =
   | { type: 'rich_text_section'; elements: RichTextElement[] }
@@ -83,38 +83,64 @@ function proseParts(text: string): RichTextPart[] {
   return out
 }
 
-// One pass over the inline markup. Order matters: Slack's <…> markup and bare
-// URLs before styles, so a `_` or `*` inside a link is not read as a style.
+// A style span's inside: Slack's <…> markup whole (a `_` or `*` in a link is
+// not a style mark), or any other character but the mark; it ends on markup or
+// a non-space.
+const span = (mark: string): string => `(?:<[^<>\\n]+>|[^${mark}\\n])*?(?:<[^<>\\n]+>|\\S)`
+
+// One pass over the inline markup; the leftmost match wins. At one index,
+// <…> markup and bare URLs win over styles. A style span may hold markup and
+// URLs: its inside is parsed again (styledInline), so a mention or link in
+// bold stays a mention or link.
 const INLINE_RE = new RegExp([
   /<([^<>\n]+)>/.source,
   /(https?:\/\/[^\s<>]+)/.source,
   /(?<![\w`])`([^`\n]+)`(?![\w`])/.source,
-  /(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/.source,
-  /(?<![\w_])_(?=\S)([^_\n]*?\S)_(?![\w_])/.source,
-  /(?<![\w~])~(?=\S)([^~\n]*?\S)~(?![\w~])/.source,
+  `(?<![\\w*])\\*(?=\\S)(${span('*')})\\*(?![\\w*])`,
+  `(?<![\\w_])_(?=\\S)(${span('_')})_(?![\\w_])`,
+  `(?<![\\w~])~(?=\\S)(${span('~')})~(?![\\w~])`,
 ].join('|'), 'g')
 
-function inline(text: string): RichTextElement[] {
+function inline(text: string, style?: TextStyle): RichTextElement[] {
   const out: RichTextElement[] = []
   let last = 0
+  const pushText = (raw: string, own?: TextStyle): void => pushStyled(out, raw, merge(style, own))
   for (const m of text.matchAll(INLINE_RE)) {
     const at = m.index ?? 0
-    pushText(out, text.slice(last, at))
+    pushText(text.slice(last, at))
     last = at + m[0].length
     const [whole, angle, url, code, bold, italic, strike] = m
     if (angle !== undefined) {
       const el = angleMarkup(angle)
-      if (el) out.push(el)
-      else pushText(out, angleFallback(angle, whole))
+      if (el) pushElement(out, el, style)
+      else pushText(angleFallback(angle, whole))
     }
-    else if (url !== undefined) last -= pushBareUrl(out, url)
-    else if (code !== undefined) pushText(out, code, { code: true })
-    else if (bold !== undefined) pushText(out, bold, { bold: true })
-    else if (italic !== undefined) pushText(out, italic, { italic: true })
-    else if (strike !== undefined) pushText(out, strike, { strike: true })
+    else if (url !== undefined) last -= pushBareUrl(out, url, style)
+    else if (code !== undefined) pushText(code, { code: true })
+    else if (bold !== undefined) styledInline(out, bold, merge(style, { bold: true }))
+    else if (italic !== undefined) styledInline(out, italic, merge(style, { italic: true }))
+    else if (strike !== undefined) styledInline(out, strike, merge(style, { strike: true }))
   }
-  pushText(out, text.slice(last))
+  pushText(text.slice(last))
   return out
+}
+
+/** A style span's inside, parsed again with the style on everything in it (raw text: entities are decoded once). */
+function styledInline(out: RichTextElement[], raw: string, style: TextStyle | undefined): void {
+  for (const el of inline(raw, style)) {
+    if (el.type === 'text') pushStyled(out, el.text, el.style, false)
+    else out.push(el)
+  }
+}
+
+/** Text, link, user and channel elements carry a style; the others go as they are. */
+function pushElement(out: RichTextElement[], el: RichTextElement, style: TextStyle | undefined): void {
+  if (style && (el.type === 'link' || el.type === 'user' || el.type === 'channel')) out.push({ ...el, style })
+  else out.push(el)
+}
+
+function merge(a: TextStyle | undefined, b: TextStyle | undefined): TextStyle | undefined {
+  return a || b ? { ...a, ...b } : undefined
 }
 
 /** `<@U…>`, `<#C…>`, `<!here>`, `<!subteam^S…>`, `<url|label>`; null for anything else. */
@@ -141,15 +167,15 @@ function angleFallback(inner: string, whole: string): string {
 }
 
 /** A bare URL without trailing sentence punctuation; returns how many chars were given back to the text. */
-function pushBareUrl(out: RichTextElement[], raw: string): number {
+function pushBareUrl(out: RichTextElement[], raw: string, style: TextStyle | undefined): number {
   let url = raw.replace(/[.,;:!?'"]+$/, '')
   if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1)
-  out.push({ type: 'link', url: decode(url) })
+  pushElement(out, { type: 'link', url: decode(url) }, style)
   return raw.length - url.length
 }
 
-function pushText(out: RichTextElement[], raw: string, style?: TextStyle): void {
-  const text = decode(raw)
+function pushStyled(out: RichTextElement[], raw: string, style?: TextStyle, decodeIt = true): void {
+  const text = decodeIt ? decode(raw) : raw
   if (!text) return
   const prev = out.at(-1)
   if (prev?.type === 'text' && sameStyle(prev.style, style)) {
