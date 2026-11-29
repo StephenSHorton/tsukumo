@@ -204,12 +204,15 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const always = waitingConversations(io.repo, ws)
   io.failed(ws, null)
   const from = seedPending(io.repo, platform, ws, snapshot)
+  const since = searchFrom(io.repo, platform, ws, snapshot, now - lookbackMs)
   const listed = await untilDone(io, 'listConversations', () => adapter.listConversations())
   if (listed.outcome !== 'done') {
     if (listed.outcome === 'failed' || listed.outcome === 'auth') io.failed(ws, 'could not list conversations; the missed span is read on the next reconnect or restart')
     return
   }
   const conversations = listed.value
+  // 7.5 step 3: the search does not reach back to a conversation new to the store, so it is read.
+  for (const c of conversations) if (since > now - lookbackMs && io.repo.conversations.get(c.ref) === null) always.add(c.ref)
   for (const c of conversations) io.repo.conversations.upsert(c, io.now())
   const full = planCatchup({
     platform, conversations, snapshot: new Map(Object.entries(from)), now,
@@ -220,29 +223,86 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const starts = new Map<string, string>()
   for (const read of full) if (read.kind === 'history') starts.set(read.conversation, read.oldest)
   writePending(io.repo, ws, Object.fromEntries(starts))
+  const owed = readOwed(io.repo, ws).filter((c) => starts.has(c))
+  writeOwed(io.repo, ws, owed)
+  for (const c of owed) always.add(c)
 
   const searchedAt = io.now()
-  const changed = await changedSince(io, adapter, starts, snapshot)
+  const changed = starts.size === 0 ? null : await changedSince(io, adapter, since, snapshot)
   const activeSince = activeAtStopFrom(platform, snapshot)
   const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot, activeSince))
   const run = new CatchupRun(io, adapter, starts)
   const ended = await run.reads(first)
-  if (ended || changed === null) return
+  if (ended) return
+  if (changed === null) return finished(io.repo, ws)
   // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
+  // Only from shortly before the first search: older messages were indexed by then, and it named them.
   await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
   if (io.stopped()) return
-  const again = await changedSince(io, adapter, starts, snapshot)
+  const again = await changedSince(io, adapter, Math.max(since, searchedAt - SEARCH_MARGIN_MS), snapshot)
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
   const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
   if (await run.reads(late)) return
   // Neither search names the rest: nothing changed there since its start.
   for (const r of unread) if (!late.includes(r)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
+  finished(io.repo, ws)
+}
+
+/**
+ * How far back the search looks, 7.5 step 3. The router heard every
+ * conversation live until it stopped, so nothing is missing before then
+ * except in spans a run left unread (pending markers). The stop is bounded by
+ * what was stored: the newest snapshot watermark and the account's last
+ * event, the earlier of the two, less SEARCH_MARGIN_MS. A run that did not
+ * finish leaves its own bound in meta; the next one searches from the earlier
+ * of the two, so a span it skipped on that search's word is searched again.
+ * With nothing stored: the lookback floor. Kept in meta before the first
+ * await, cleared only when a run finishes.
+ */
+function searchFrom(repo: Repo, platform: Platform, workspace: string, snapshot: ReadonlyMap<string, string>, floor: number): number {
+  let stop: number | null = null
+  for (const id of snapshot.values()) stop = Math.max(stop ?? -Infinity, messageIdMs(platform, id))
+  const last = repo.accounts.get(workspace)?.lastEventAt ?? null
+  if (last !== null && stop !== null) stop = Math.min(stop, last)
+  let since = stop === null ? floor : Math.max(floor, stop - SEARCH_MARGIN_MS)
+  const prev = repo.meta.get(sinceKey(workspace))
+  if (prev !== null && prev !== '') since = Math.max(floor, Math.min(since, Number(prev)))
+  repo.meta.set(sinceKey(workspace), String(since))
+  return since
+}
+
+const sinceKey = (workspace: string): string => `catchup.since:${workspace}`
+
+/** A run that finished: its search bound is no longer owed (7.5 step 6a). */
+function finished(repo: Repo, workspace: string): void {
+  repo.meta.set(sinceKey(workspace), '')
+}
+
+/**
+ * Conversations whose read failed for good in a run, per workspace: the next
+ * runs read them whatever search says, until one read succeeds (7.5 step 3).
+ */
+const owedKey = (workspace: string): string => `catchup.owed:${workspace}`
+
+function readOwed(repo: Repo, workspace: string): string[] {
+  const raw = repo.meta.get(owedKey(workspace))
+  return raw === null || raw === '' ? [] : (JSON.parse(raw) as string[])
+}
+
+function writeOwed(repo: Repo, workspace: string, owed: readonly string[]): void {
+  repo.meta.set(owedKey(workspace), JSON.stringify([...new Set(owed)].sort()))
 }
 
 /** Waits after the first search before the second (7.5 step 3, index lag). */
 export const SEARCH_SETTLE_MS = 5 * 60_000
 /** A conversation whose watermark is this close to the newest one was active when the router stopped (7.5 step 3). */
 const ACTIVE_AT_STOP_MS = 10 * 60_000
+/**
+ * Searches reach this far before the moment they must cover (the stop, or
+ * the first search): at least SEARCH_SETTLE_MS of index lag plus clock skew
+ * between the router and Slack (7.5 step 3).
+ */
+export const SEARCH_MARGIN_MS = 10 * 60_000
 
 /** Conversations with an open inbox item or a pending draft: always read (7.5 step 3). */
 function waitingConversations(repo: Repo, workspace: string): Set<string> {
@@ -259,16 +319,15 @@ export function messageIdMs(platform: Platform, id: string): number {
 }
 
 /**
- * The adapter's changed conversations since the earliest read start, or
- * null (read every listed one) when it has no search, the search failed, or
- * its answer misses a message it must have (7.5 step 3, canary).
+ * The adapter's changed conversations since `since` (epoch ms), or null
+ * (read every listed one) when it has no search, the search failed, or its
+ * answer misses a message it must have (7.5 step 3, canary).
  */
 async function changedSince(
-  io: CatchupIO, adapter: Adapter, starts: ReadonlyMap<string, string>, snapshot: ReadonlyMap<string, string>,
+  io: CatchupIO, adapter: Adapter, since: number, snapshot: ReadonlyMap<string, string>,
 ): Promise<Map<string, string> | null> {
-  if (!adapter.changedSince || starts.size === 0) return null
+  if (!adapter.changedSince) return null
   const platform = adapter.platform
-  const since = Math.min(...[...starts.values()].map((id) => messageIdMs(platform, id)))
   const fallback = (why: string, data: object): null => {
     io.log('warn', `catch-up search ${why}; reading every listed conversation`, { workspace: adapter.account.workspace, ...data })
     return null
@@ -353,6 +412,7 @@ class CatchupRun {
       if (read.kind === 'history') this.historyRead.add(read.conversation)
       if (r.outcome === 'failed') {
         this.failedIn.add(read.conversation)
+        if (read.kind === 'history') writeOwed(io.repo, ws, [...readOwed(io.repo, ws), read.conversation])
         io.failed(ws, `could not read ${this.failedIn.size} ${this.failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
       }
       const remaining = left.get(read.conversation)! - 1
@@ -361,6 +421,8 @@ class CatchupRun {
       // Only a conversation whose history was read here: a tracked thread's replies alone leave its span unread.
       if (remaining === 0 && withHistory.has(read.conversation) && start !== undefined && !this.failedIn.has(read.conversation)) {
         clearPending(io.repo, adapter.platform, ws, read.conversation, start)
+        const owed = readOwed(io.repo, ws)
+        if (owed.includes(read.conversation)) writeOwed(io.repo, ws, owed.filter((c) => c !== read.conversation))
       }
       // A failed read is not done: status shows it short, beside the warning saying why.
       if (r.outcome !== 'failed') io.progress(ws, ++this.done, this.total)
