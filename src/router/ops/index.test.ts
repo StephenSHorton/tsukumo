@@ -19,8 +19,6 @@ const SAMPLES: OpRequest[] = [
   { op: 'defer', sessionId: SID, ref: MSG, minutes: 60 },
   { op: 'notify_person', sessionId: SID, ref: MSG, summary: 'asks about the release' },
   { op: 'list_drafts', sessionId: SID, state: 'pending' },
-  { op: 'withdraw_draft', sessionId: SID, draftId: 'd_01' },
-  { op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send', text: 'edited' },
   { op: 'designate_assistant', sessionId: SID, person: { secret: 's', via: 'command' }, takeOver: true },
   { op: 'release_assistant', sessionId: SID, person: { secret: 's', via: 'command' } },
   { op: 'set_paused', sessionId: SID, person: { secret: 's', via: 'command' }, paused: true },
@@ -76,10 +74,9 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'wake', wakeId: 'nope' } }).ok).toBe(false)
   })
 
-  test('decide_draft: a blank replacement is refused, never read as "send the original" (pane Edit cleared)', () => {
-    const base = { op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send' }
-    for (const text of ['', '   ', '\n\t ']) expect(parseOpRequest({ ...base, text }).ok).toBe(false)
-    expect(parseOpRequest(base).ok).toBe(true)
+  test('the removed draft ops are unknown (U11): drafts are decided in Slack only', () => {
+    expect(parseOpRequest({ op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send' }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'withdraw_draft', sessionId: SID, draftId: 'd_01' }).ok).toBe(false)
   })
 
   test('a person turn origin may say it was headless (Q11), nothing else', () => {

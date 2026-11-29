@@ -26,20 +26,28 @@ export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answ
 /** Wake (batch) states (7.3). */
 export type WakeState = 'sent' | 'started' | 'completed' | 'dropped' | 'appended' | 'expired' | 'revoked'
 
-/** Draft states (15.4). A superseded draft is `withdrawn` with decided_by `superseded`. */
-export type DraftState = 'pending' | 'sent' | 'discarded' | 'withdrawn' | 'failed'
+/**
+ * Draft states (15.4). sent / replaced: the person's next post at the draft's
+ * destination was the draft (or an edit of it) / something else (U11).
+ */
+export type DraftState = 'pending' | 'sent' | 'replaced' | 'withdrawn' | 'failed'
+
+/** Where a draft stands in the person's Slack message box (U11, 15.5). */
+export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'
 
 export interface DraftView {
   id: string; platform: Platform; conversation: Conversation; thread?: string
   /** The message it answers, if any. */
   replyTo?: ChatMessage
-  text: string; edited: boolean; state: DraftState
+  text: string; state: DraftState
+  /** Absent only on rows decided before U11. */
+  delivery?: DraftDelivery
   /** The gate's reason. */
   why: string
   createdAt: number; ageMs: number; stale: boolean
   /** M2 (WP9): the answered message changed after the draft. */
   sourceEdited?: boolean
-  /** Set when state is failed. */
+  /** Why it was not placed (delivery failed), or the last transient error. */
   error?: string
 }
 
@@ -100,10 +108,8 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
+  /** Read only: no op sends, edits or discards a draft; the person sends it from Slack (U11). */
   | { op: 'list_drafts'; state?: DraftState }
-  | { op: 'withdraw_draft'; draftId: string }
-  /** Person only. */
-  | { op: 'decide_draft'; draftId: string; action: 'send' | 'discard'; text?: string }
   /** Person only. */
   | { op: 'designate_assistant'; takeOver?: boolean }
   /** Person only. */
@@ -136,7 +142,7 @@ export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
 
 /** Ops refused without a valid PersonOp (9.3). */
 export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
-  'decide_draft', 'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'set_policy', 'set_setting',
+  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'set_policy', 'set_setting',
 ])
 
 export type OpResult<K extends OpName = OpName> =
@@ -153,8 +159,6 @@ export interface OpResultMap {
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
-  withdraw_draft: DraftView
-  decide_draft: DraftView
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }
@@ -184,7 +188,11 @@ export interface SendResult {
   ref?: string
   draftId?: string
   tier: Tier
-  /** Plain words, e.g. "tier draft for DM with Alice", "duplicate", "timeout: the post may still land; check list_drafts before retrying". */
+  /**
+   * Plain words, e.g. "tier draft for DM with Alice; placed in the person's Slack message box…", "draft_waiting",
+   * "duplicate", "timeout: the post may still land; check list_drafts before retrying". A draft Slack refused for good
+   * is `refused` with `draftId` and a why starting `draft_not_placed:` (15.6).
+   */
   why: string
 }
 

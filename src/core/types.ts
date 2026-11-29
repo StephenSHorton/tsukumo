@@ -72,8 +72,6 @@ export type NormalizedEvent =
   /** New text only; the engine compares with the stored row (Q12). */
   | { type: 'edit'; eventId: string; msg: ChatMessage }
   | { type: 'delete'; eventId: string; ref: string }
-  /** `target` is the reacted-to message ref. */
-  | { type: 'reaction'; eventId: string; added: boolean; userId: string; emoji: string; target: string }
   | { type: 'connection'; state: ConnectionState; detail?: string; numConnections?: number }
   /** Run catch-up for `workspace` (a ref) from `since` (epoch ms), 7.5. */
   | { type: 'gap'; workspace: string; since: number; why: 'reconnect' | 'rate_limited' }
@@ -87,10 +85,6 @@ export interface Classified {
   wake: WakeReason | null
   /** reply_to_agent: session label of the agent post's author (agent_posts.session_id). */
   postedBy?: string
-  /** A self ✅/❌ on a self-DM draft preview. */
-  approval?: { draftId: string; action: 'send' | 'discard' }
-  /** A self reply in a self-DM draft preview's thread. */
-  draftEdit?: { draftId: string; text: string }
   /** Root ref whose participation is unknown: the engine asks `adapter.replies` once and classifies again (rule 8). */
   needsThreadCheck?: string
 }
@@ -102,8 +96,6 @@ export interface ClassifyContext {
   isAgentPost(ref: string): { sessionLabel: string } | null
   /** The threads row for a root ref, or null when not tracked. */
   thread(root: string): { personIn: boolean; agentIn: boolean; checked: boolean } | null
-  /** Draft id whose self-DM preview is `ref`, or null. */
-  selfDmDraftByPreview(ref: string): string | null
   /** The person's sender rule for this user, if any (rule 4: bots wake only with a non-ignore rule). */
   senderRule(platform: Platform, workspace: string, userId: string): Tier | null
 }
@@ -138,6 +130,8 @@ export interface GateInput {
   } | null
   /** Tier of an `appended` inbox item this post answers (rule 4a). */
   appendedItemTier: Tier | null
+  /** A pending draft of ours waits at this conversation and thread (rule 12, U11). */
+  draftWaiting: boolean
   sessionId: string
   /** 15.2 resolution for the target. */
   resolvedTier: Tier
@@ -147,7 +141,7 @@ export type GateDecision =
   | { result: 'posted' }
   | { result: 'queued_draft'; why: string }
   /** post_failed / timeout come later, from the post path. */
-  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' }
+  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' | 'draft_waiting' }
 
 /**
  * Behaviour settings (2.3) with their defaults. Stored in the `settings` table
@@ -158,8 +152,6 @@ export interface Settings {
   'wake.groupDm': boolean
   /** Q2: when the router adds 👀 from the person's account on Slack. */
   'slack.workingReaction': 'auto-only' | 'always' | 'never'
-  /** Q3: a self-DM thread reply sends the replacement at once (true) or waits for ✅ (false). */
-  'selfDm.replyReplaces': boolean
   /** Q4: catch-up lookback after downtime. */
   catchupHours: number
   /** Q7: a pending draft older than this is shown stale. */
@@ -185,7 +177,6 @@ export type SettingKey = keyof Settings
 export const SETTING_DEFAULTS: Readonly<Settings> = {
   'wake.groupDm': true,
   'slack.workingReaction': 'auto-only',
-  'selfDm.replyReplaces': false,
   catchupHours: 24,
   draftStaleHours: 24,
   'wake.bots': false,

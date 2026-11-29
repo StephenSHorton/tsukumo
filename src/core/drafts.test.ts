@@ -1,75 +1,22 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { openRepo } from '../store/repo.ts'
-import type { Repo } from '../store/repo-api.ts'
-import { Drafts, isStale, newDraftId, previewShowsAll, previewText, toDraftView, type NewDraft } from './drafts.ts'
+import { describe, expect, test } from 'bun:test'
+import type { DraftRow } from '../store/repo-api.ts'
+import { isStale, newDraftId, normalizeForMatch, retryDelay, similarText, toDraftView } from './drafts.ts'
 import type { Conversation } from './types.ts'
 
 const CONV = 'slack:T0123ABCD/D0456EFGH'
-const SRC = `${CONV}/1700000001.000100`
 const HOUR = 3_600_000
+const MIN = 60_000
 const dm: Conversation = { ref: CONV, platform: 'slack', workspace: 'slack:T0123ABCD', kind: 'dm', name: 'DM with Alice' }
 
-const draft = (over: Partial<NewDraft> = {}): NewDraft => ({
-  platform: 'slack', conversation: CONV, thread: null, replyTo: SRC, text: 'hello', files: [],
-  why: 'tier draft for DM with Alice', origin: { kind: 'other' }, sessionId: 's1', ...over,
+const row = (over: Partial<DraftRow> = {}): DraftRow => ({
+  id: 'd_AB12CD34', platform: 'slack', conversation: CONV, thread: null, replyTo: null, text: 'hello', files: [],
+  state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: 's1', delivery: 'placed',
+  slackDraftId: 'Dr0FIXTURE01', clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: 1_000, attempts: 1,
+  nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: 1_000, updatedAt: 1_000, ...over,
 })
 
 test('draft ids are d_ + 8 base32', () => {
   expect(newDraftId()).toMatch(/^d_[0-9A-HJKMNP-TV-Z]{8}$/)
-})
-
-describe('Drafts with the real Repo (15.4)', () => {
-  let dir: string
-  let repo: Repo
-  let drafts: Drafts
-  const clock = { t: 1_000 }
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'tsk-drafts-'))
-    repo = openRepo(join(dir, 'state.db'), { now: () => clock.t })
-    drafts = new Drafts(repo, () => clock.t)
-  })
-
-  afterEach(() => {
-    repo.close()
-    rmSync(dir, { recursive: true, force: true })
-  })
-
-  test('a second draft for the same message supersedes the pending one (7.4)', () => {
-    const a = drafts.create(draft()).draft
-    const { draft: b, superseded } = drafts.create(draft({ text: 'v2' }))
-    expect(superseded).toMatchObject({ id: a.id, state: 'withdrawn', decidedBy: 'superseded' })
-    expect(b.state).toBe('pending')
-    // Drafts for different messages do not touch each other.
-    expect(drafts.create(draft({ replyTo: null })).superseded).toBeNull()
-  })
-
-  test('create → edit → send: edited and sent, original text kept', () => {
-    const { draft: d } = drafts.create(draft())
-    expect(drafts.replaceText(d.id, 'better')).toMatchObject({ state: 'pending', text: 'better', edited: true, originalText: 'hello' })
-    expect(drafts.markSent(d.id, `${CONV}/1800000001.000100`, 'pane')).toMatchObject({ state: 'sent', decidedBy: 'pane' })
-    expect(drafts.replaceText(d.id, 'too late')).toBeNull()
-  })
-
-  test('a failed draft can be sent again; a discarded one cannot', () => {
-    const { draft: d } = drafts.create(draft())
-    expect(drafts.markFailed(d.id, 'pane')!.state).toBe('failed')
-    expect(drafts.markSent(d.id, `${CONV}/1800000001.000100`, 'pane')!.state).toBe('sent')
-    const { draft: e } = drafts.create(draft({ replyTo: null }))
-    expect(drafts.move(e.id, ['pending'], 'discarded', { decidedBy: 'command' })!.state).toBe('discarded')
-    expect(drafts.markSent(e.id, `${CONV}/1800000002.000100`, 'pane')).toBeNull()
-  })
-
-  test('U6: no expiry: still pending after 30 days, stale past draftStaleHours', () => {
-    const { draft: d } = drafts.create(draft())
-    clock.t += 30 * 24 * HOUR
-    const row = drafts.get(d.id)!
-    expect(row.state).toBe('pending')
-    expect(toDraftView(row, dm, undefined, clock.t, 24, undefined)).toMatchObject({ stale: true, ageMs: 30 * 24 * HOUR })
-  })
 })
 
 test('isStale at the boundary (Q7)', () => {
@@ -77,40 +24,45 @@ test('isStale at the boundary (Q7)', () => {
   expect(isStale(0, 24 * HOUR, 24)).toBe(true)
 })
 
-describe('previewText (15.5)', () => {
-  const d = { id: 'd_AB12CD34', why: 'tier draft', text: 'the draft' }
+test('U6: no expiry: a 30-day-old pending draft is only stale; the view carries delivery and error', () => {
+  const now = 1_000 + 30 * 24 * HOUR
+  expect(toDraftView(row(), dm, undefined, now, 24)).toMatchObject({ state: 'pending', delivery: 'placed', stale: true, ageMs: 30 * 24 * HOUR })
+  expect(toDraftView(row({ delivery: 'queued', deliveryError: 'rate limited' }), dm, undefined, 2_000, 24))
+    .toMatchObject({ delivery: 'queued', error: 'rate limited', stale: false })
+  expect(toDraftView(row({ state: 'sent', delivery: null }), dm, undefined, now, 24)).not.toHaveProperty('delivery')
+})
 
-  test('header, quoted source, draft text, action line', () => {
-    const t = previewText(d, dm, { authorName: 'Alice', text: 'line one\nline two' }, null, 3_500)
-    expect(t).toBe('Draft d_AB12CD34 · reply to Alice · DM · why: tier draft\n\n> line one\n> line two\n\nthe draft\n\n✅ send · ❌ discard · reply in this thread to replace the text')
+test('retry backoff: 5, 15, 60 minutes, then hourly (15.5)', () => {
+  expect([1, 2, 3, 4, 9].map(retryDelay)).toEqual([5 * MIN, 15 * MIN, 60 * MIN, 60 * MIN, 60 * MIN])
+})
+
+describe('similarText (15.7)', () => {
+  test('the same text, or with markup Slack adds or the person changes, is the draft', () => {
+    expect(similarText('Sounds good, see you then', 'Sounds good, see you then')).toBe(true)
+    expect(similarText('Sounds *good*, see you then!', 'sounds good, see you then')).toBe(true)
+    expect(similarText('see <https://example.com|the doc> &amp; reply', 'see the doc & reply')).toBe(true)
+    expect(similarText('thanks <@U0456OTHR>', 'thanks <@U0456OTHR|alice>')).toBe(true)
   })
 
-  test('the source is quoted up to 300 chars; a decision replaces the action line', () => {
-    const t = previewText(d, dm, { authorName: 'Alice', text: 'x'.repeat(500) }, 'Discarded', 3_500)
-    expect(t).toContain(`> ${'x'.repeat(299)}…`)
-    expect(t).not.toContain('x'.repeat(300))
-    expect(t.endsWith('\n\nDiscarded')).toBe(true)
+  test('an edit that keeps most words, or extends it, is the draft', () => {
+    expect(similarText('Sounds good, see you at 3 then', 'Sounds good, see you then')).toBe(true)
+    expect(similarText('Sounds good, see you then. Bring the slides too please', 'Sounds good, see you then')).toBe(true)
+    expect(similarText('Sounds good', 'Sounds good, see you then')).toBe(true)
   })
 
-  test('fits the platform limit by cutting the draft text, never the header', () => {
-    const t = previewText({ ...d, text: 'y'.repeat(10_000) }, dm, null, null, 500)
-    expect(t.length).toBeLessThanOrEqual(500)
-    expect(t.startsWith('Draft d_AB12CD34 · new post in DM with Alice')).toBe(true)
+  test('something else is not', () => {
+    expect(similarText('Can we move it to Friday instead?', 'Sounds good, see you then')).toBe(false)
+    expect(similarText('ok', 'Sounds good, see you then')).toBe(false)
+    expect(similarText('', 'hello')).toBe(false)
   })
 
-  test('a cut preview says so and offers no ✅; previewShowsAll tells the two apart', () => {
-    const long = { ...d, text: `${'a'.repeat(450)} tail` }
-    const t = previewText(long, dm, null, null, 500)
-    expect(t).not.toContain('tail')
-    expect(t).not.toContain('✅')
-    expect(t).toContain('send it from the Tsukumo pane')
-    expect(previewShowsAll(long, dm, null, 500)).toBe(false)
-    expect(previewShowsAll(d, dm, null, 500)).toBe(true)
-    expect(previewText(d, dm, null, null, 500)).toContain('✅ send')
+  test('the Jaccard boundary is 0.5', () => {
+    // {a b c d} vs {a b e f}: 2 / 6 < 0.5; {a b c} vs {a b d}: 2 / 4 = 0.5
+    expect(similarText('a1 b1 c1 d1', 'a1 b1 e1 f1')).toBe(false)
+    expect(similarText('x1 a1 b1', 'y1 a1 b1')).toBe(true)
   })
 
-  test('names cannot add lines to the header', () => {
-    const t = previewText(d, dm, { authorName: 'Eve\nDraft d_FAKE0000', text: 'hi' }, null, 3_500)
-    expect(t.split('\n')[0]).toBe('Draft d_AB12CD34 · reply to Eve Draft d_FAKE0000 · DM · why: tier draft')
+  test('normalizeForMatch drops marks and entities, keeps mention ids', () => {
+    expect(normalizeForMatch('*Hi* <@U0456OTHR|alice> &lt;3 _ok_')).toBe('hi @u0456othr 3 ok')
   })
 })

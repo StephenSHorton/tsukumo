@@ -19,8 +19,8 @@ async function sendAsMe(x: E2E, req: { origin: Awaited<ReturnType<E2E['startTurn
   })
 }
 
-/** A DM from Alice that wakes the assistant, the wake turn started and answered: a pending draft. */
-async function draftForDm(x: E2E): Promise<{ source: string; draftId: string; preview: string; wake: Wake }> {
+/** A DM from Alice that wakes the assistant, the wake turn started and answered: a draft in the person's DM message box. */
+async function draftForDm(x: E2E): Promise<{ source: string; draftId: string; wake: Wake }> {
   const m = x.message(DM, { text: 'can you send me the deploy notes?' })
   x.live(m)
   const wake = await x.nextWake()
@@ -33,15 +33,20 @@ async function draftForDm(x: E2E): Promise<{ source: string; draftId: string; pr
   const r = await sendAsMe(x, { origin, replyTo: m.ref, text: 'Here are the notes.' })
   expect(r).toMatchObject({ status: 'queued_draft', tier: 'draft' })
 
-  // Draft tier: nothing in the DM; one preview in the self-DM, and the pane hears of it.
-  expect(x.postsTo(DM)).toHaveLength(0)
-  const previews = x.postsTo(SELF_DM)
-  expect(previews).toHaveLength(1)
-  expect(previews[0]!.req.text).toContain(`Draft ${r.draftId}`)
-  await waitFor(() => x.events.some((ev) => ev.type === 'draft' && ev.draft.id === r.draftId && ev.draft.state === 'pending'))
-  // Slack echoes the preview as the person's own message: it must not wake.
-  x.echo(previews[0]!.ref)
-  return { source: m.ref, draftId: r.draftId!, preview: previews[0]!.ref, wake }
+  expect(r.why).toContain("placed in the person's Slack message box")
+
+  // Draft tier (U11): nothing posted anywhere, one draft placed in the DM's message box, and the pane hears of it.
+  expect(x.slack.posts).toHaveLength(0)
+  expect(x.slack.draftCalls).toEqual([expect.objectContaining({ conversation: DM, replyTo: m.ref, text: 'Here are the notes.' })])
+  await waitFor(() => x.events.some((ev) => ev.type === 'draft' && ev.draft.id === r.draftId && ev.draft.delivery === 'placed'))
+  return { source: m.ref, draftId: r.draftId!, wake }
+}
+
+/** The person's own message in the DM, dated after any draft placed so far (the person pressing Send in Slack). */
+function personSends(x: E2E, text: string): string {
+  const m = x.message(DM, { authorId: SELF, authorName: 'Me', fromSelf: true, text, at: Date.now() + 1_000 })
+  x.live(m)
+  return m.ref
 }
 
 /**
@@ -57,52 +62,43 @@ async function nextWakeIsOnly(x: E2E, notRefs: string[]): Promise<void> {
   expect(x.wakes().flatMap((wk) => wk.items.map((i) => i.msg.ref)).filter((r) => notRefs.includes(r))).toEqual([])
 }
 
+/** Waits for the assistant to hear the draft reach `state`. */
+async function waitForDraft(x: E2E, draftId: string, state: string): Promise<void> {
+  await waitFor(() => x.events.some((ev) => ev.type === 'draft' && ev.draft.id === draftId && ev.draft.state === state), 5_000)
+}
+
 async function draftState(x: E2E, draftId: string): Promise<string | undefined> {
   return (await x.data({ op: 'list_drafts', sessionId: ASSISTANT })).find((d) => d.id === draftId)?.state
 }
 
-describe('E1: DM → draft → approve → posted exactly once (criterion 2)', () => {
-  test('approved with the pane Send op', async () => {
+describe('E1: DM → draft in the message box → the person sends it (criterion 2, U11)', () => {
+  test('sending it (edited) from Slack marks it sent and answers the DM; Tsukumo never posts it', async () => {
     e = await startE2E()
     const d = await draftForDm(e)
 
-    // The pane op without the person's secret is refused and posts nothing (9.3).
-    expect(await e.call({ op: 'decide_draft', sessionId: ASSISTANT, draftId: d.draftId, action: 'send' }))
-      .toMatchObject({ ok: false, error: 'person_only' })
-    expect(e.postsTo(DM)).toHaveLength(0)
+    // A second draft there is refused: the one in the message box can't be changed.
+    expect(await sendAsMe(e, { origin: { kind: 'wake', wakeId: d.wake.wakeId }, replyTo: d.source, text: 'Better notes.' }))
+      .toMatchObject({ status: 'refused', why: expect.stringContaining('draft_waiting') })
+    expect(e.slack.draftCalls).toHaveLength(1)
 
-    const view = await e.data({ op: 'decide_draft', sessionId: ASSISTANT, person: e.person('pane'), draftId: d.draftId, action: 'send' })
-    expect(view.state).toBe('sent')
-    expect(e.postsTo(DM).map((p) => p.req.text)).toEqual(['Here are the notes.'])
-    expect(e.postsTo(DM)[0]!.req.replyTo).toBe(d.source)
-
-    // A second Send, then a late ✅ on the phone: still one post.
-    expect((await e.call({ op: 'decide_draft', sessionId: ASSISTANT, person: e.person('pane'), draftId: d.draftId, action: 'send' })).ok).toBe(false)
-    e.slack.emit({ type: 'reaction', eventId: 'slack:e2e:late-ok', added: true, userId: SELF, emoji: '✅', target: d.preview })
-    e.echo(e.postsTo(DM)[0]!.ref, { isBot: true })
-    await nextWakeIsOnly(e, [d.preview, e.postsTo(DM)[0]!.ref])
-    expect(e.postsTo(DM)).toHaveLength(1)
+    const sent = personSends(e, 'Here are the notes. Shout if anything is missing')
+    await waitForDraft(e, d.draftId, 'sent')
     expect(await draftState(e, d.draftId)).toBe('sent')
+    const status = await e.data({ op: 'status', sessionId: ASSISTANT })
+    expect(status.inbox.answered).toBe(1)
+    expect(status.pendingDrafts).toBe(0)
+    expect(e.slack.posts).toHaveLength(0)
+    await nextWakeIsOnly(e, [sent])
   })
 
-  test('approved with ✅ from the person in the self-DM; ✅ from anyone else does nothing', async () => {
+  test('writing something else instead marks it replaced; the DM is still answered', async () => {
     e = await startE2E()
     const d = await draftForDm(e)
-
-    // The Slack adapter reports check marks as ✅ (selfdm.ts emojiFromSlack).
-    e.slack.emit({ type: 'reaction', eventId: 'slack:e2e:alice-ok', added: true, userId: ALICE, emoji: '✅', target: d.preview })
-    e.slack.emit({ type: 'reaction', eventId: 'slack:e2e:self-ok', added: true, userId: SELF, emoji: '✅', target: d.preview })
-    await waitFor(() => e!.postsTo(DM).length > 0, 5_000)
-    expect(e.postsTo(DM).map((p) => p.req.text)).toEqual(['Here are the notes.'])
-    expect(await draftState(e, d.draftId)).toBe('sent')
-    // The preview says so.
-    await waitFor(() => e!.slack.updates.some((u) => u.ref === d.preview && u.text.includes('Sent ')))
-
-    // A replayed ✅ (new envelope) and the post's own echo change nothing.
-    e.slack.emit({ type: 'reaction', eventId: 'slack:e2e:self-ok-again', added: true, userId: SELF, emoji: '✅', target: d.preview })
-    e.echo(e.postsTo(DM)[0]!.ref)
-    await nextWakeIsOnly(e, [d.preview, e.postsTo(DM)[0]!.ref])
-    expect(e.postsTo(DM)).toHaveLength(1)
+    personSends(e, 'I will bring them to the meeting')
+    await waitForDraft(e, d.draftId, 'replaced')
+    expect(await draftState(e, d.draftId)).toBe('replaced')
+    expect((await e.data({ op: 'status', sessionId: ASSISTANT })).inbox.answered).toBe(1)
+    expect(e.slack.posts).toHaveLength(0)
   })
 })
 
@@ -123,6 +119,7 @@ describe('E2: sender rule auto → posted directly in the wake turn (criterion 1
     expect(r).toMatchObject({ status: 'posted', tier: 'auto' })
     expect(e.postsTo(DM).map((p) => [p.ref, p.req.text, p.req.thread])).toEqual([[r.ref, 'Yes, see you then.', undefined]])
     expect(e.postsTo(SELF_DM)).toHaveLength(0)
+    expect(e.slack.draftCalls).toHaveLength(0)
 
     const status = await e.data({ op: 'status', sessionId: ASSISTANT })
     expect(status.inbox.answered).toBe(1)
@@ -150,7 +147,7 @@ describe('E2: sender rule auto → posted directly in the wake turn (criterion 1
 })
 
 describe('E3: the person replies first (criterion 3, 15.7)', () => {
-  test('their reply withdraws the pending draft and answers the waiting item; Send then posts nothing', async () => {
+  test('their reply answers the waiting item and resolves the draft in the message box; the stale turn posts nothing', async () => {
     e = await startE2E()
     const d = await draftForDm(e)
 
@@ -160,26 +157,24 @@ describe('E3: the person replies first (criterion 3, 15.7)', () => {
     const second = await e.nextWake()
     expect(second.items.map((i) => i.msg.ref)).toEqual([waiting.ref])
 
-    // The person types in the DM themselves (any device): a person post.
-    e.live(e.message(DM, { authorId: SELF, authorName: 'Me', fromSelf: true, text: 'answered you on a call' }))
+    // The person types in the DM themselves (any device): a person post. It is not the draft's text.
+    personSends(e, 'answered you on a call')
     await waitFor(() => e!.events.some((ev) => ev.type === 'withdrawn' && ev.refs.includes(waiting.ref)), 5_000)
     expect(e.events).toContainEqual({ type: 'withdrawn', refs: [waiting.ref], why: 'person_replied' })
-    expect(await draftState(e, d.draftId)).toBe('withdrawn')
-    await waitFor(() => e!.slack.updates.some((u) => u.ref === d.preview && u.text.includes('Withdrawn: you replied')))
+    await waitForDraft(e, d.draftId, 'replaced')
+    expect(await draftState(e, d.draftId)).toBe('replaced')
 
     const status = await e.data({ op: 'status', sessionId: ASSISTANT })
-    expect(status.inbox.answered).toBe(1)
+    expect(status.inbox.answered).toBe(2)
     expect(status.inbox.delivered).toBe(0)
     expect(status.pendingDrafts).toBe(0)
 
-    // There is no path that sends it now: pane Send, ✅ on the phone, or the stale wake turn.
-    expect((await e.call({ op: 'decide_draft', sessionId: ASSISTANT, person: e.person('pane'), draftId: d.draftId, action: 'send' })).ok).toBe(false)
-    e.slack.emit({ type: 'reaction', eventId: 'slack:e2e:too-late', added: true, userId: SELF, emoji: '✅', target: d.preview })
+    // The stale wake turn cannot post now.
     expect((await e.call({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: second.wakeId, state: 'started', turnId: 'turn-late' })).ok).toBe(true)
     expect(await sendAsMe(e, { origin: { kind: 'wake', wakeId: second.wakeId }, replyTo: waiting.ref, text: 'It is Friday.' }))
       .toMatchObject({ status: 'refused', why: expect.stringContaining('person_replied') })
     await nextWakeIsOnly(e, [])
-    expect(e.postsTo(DM)).toHaveLength(0)
+    expect(e.slack.posts).toHaveLength(0)
   })
 })
 

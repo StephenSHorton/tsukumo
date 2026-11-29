@@ -8,9 +8,6 @@ import { SETTING_DEFAULTS } from './types.ts'
 /** The settings classify reads (Q1, Q8). ClassifyContext does not carry them. */
 export type ClassifySettings = Pick<Settings, 'wake.groupDm' | 'wake.bots'>
 
-const SEND_EMOJI: ReadonlySet<string> = new Set(['white_check_mark', 'heavy_check_mark'])
-const DISCARD_EMOJI = 'x'
-
 /**
  * The one place AuthorKind is assigned. Agent first, so a user-token post that
  * carries `bot_id`/`app_id` is still ours (A1).
@@ -29,8 +26,6 @@ export function classify(ev: NormalizedEvent, ctx: ClassifyContext, settings: Cl
     case 'edit':
       // Rule 10: an edit never wakes in M1 (Q12); the engine updates the stored text.
       return { ev, author: labelAuthor(ev.msg, ctx), wake: null }
-    case 'reaction':
-      return classifyReaction(ev, ctx)
     case 'delete':
     case 'connection':
     case 'gap':
@@ -51,15 +46,11 @@ function classifyMessage(ev: NormalizedEvent, msg: ChatMessage, ctx: ClassifyCon
   const author = labelAuthor(msg, ctx)
   const feed: Classified = { ev, author, wake: null }
 
-  // Rule 1: self-loop guard. Before rule 2, because self-DM previews are agent posts.
+  // Rule 1: self-loop guard. Before rule 2, because notify lines in the self-DM are agent posts.
   if (author === 'agent') return feed
 
-  // Rule 2: the self-DM is the approval surface, never a wake.
-  if (isSelfDm(msg, ctx)) {
-    if (author !== 'person' || !isReply(msg) || msg.thread === undefined) return feed
-    const draftId = ctx.selfDmDraftByPreview(msg.thread)
-    return draftId === null ? feed : { ...feed, draftEdit: { draftId, text: msg.text } }
-  }
+  // Rule 2: the self-DM is never a wake.
+  if (isSelfDm(msg, ctx)) return feed
 
   // Rule 3: the person typed it. The engine runs the 15.7 side effects.
   if (author === 'person') return feed
@@ -95,15 +86,4 @@ function classifyMessage(ev: NormalizedEvent, msg: ChatMessage, ctx: ClassifyCon
 
   // Rule 9.
   return feed
-}
-
-function classifyReaction(ev: Extract<NormalizedEvent, { type: 'reaction' }>, ctx: ClassifyContext): Classified {
-  const bySelf = ev.userId === ctx.account.selfUserId
-  const base: Classified = { ev, author: bySelf ? 'person' : 'other', wake: null }
-  // Only the person's own ✅/❌, added (not removed), on a draft preview counts (15.5).
-  if (!bySelf || !ev.added) return base
-  const action = SEND_EMOJI.has(ev.emoji) ? 'send' : ev.emoji === DISCARD_EMOJI ? 'discard' : null
-  if (action === null) return base
-  const draftId = ctx.selfDmDraftByPreview(ev.target)
-  return draftId === null ? base : { ...base, approval: { draftId, action } }
 }

@@ -27,7 +27,7 @@ function input(over: Over = {}): GateInput {
     origin: wakeOrigin,
     req: { conversation: DM, replyTo: SRC, text: 'Sure, here you go.', files: 0, needsApproval: false, allowDuplicate: false, ...req },
     accountUp: true, isSelfDm: false, hasAgentReply: false, personRepliedAfter: false, sourceDeleted: false,
-    wake: wake(), appendedItemTier: null, sessionId: SESSION, resolvedTier: 'auto',
+    wake: wake(), appendedItemTier: null, draftWaiting: false, sessionId: SESSION, resolvedTier: 'auto',
     ...rest,
   }
 }
@@ -95,6 +95,12 @@ const rows: Array<[string, Over, GateDecision]> = [
     req: { conversation: CHAN, replyTo: CHAN_SRC, thread: CHAN_SRC },
   }, posted],
   ['11 top-level DM reply', { req: { replyTo: SRC, thread: undefined } }, posted],
+  ['12 a draft of ours waits there: a new draft is refused', { draftWaiting: true, resolvedTier: 'draft' }, refused('draft_waiting')],
+  ['12 also with needs_approval in a person turn', { draftWaiting: true, origin: { kind: 'person' }, req: { needsApproval: true } }, refused('draft_waiting')],
+  ['12 also in an other turn', { draftWaiting: true, origin: { kind: 'other' } }, refused('draft_waiting')],
+  ['12 a direct post there is unchanged (auto)', { draftWaiting: true }, posted],
+  ['12 a direct post there is unchanged (person turn)', { draftWaiting: true, origin: { kind: 'person' }, resolvedTier: 'draft' }, posted],
+  ['12 refusals of rows 1-3 still win', { draftWaiting: true, hasAgentReply: true }, refused('duplicate')],
 ]
 
 describe('gate decision table (15.6, G1 rows)', () => {

@@ -26,7 +26,6 @@ function msg(over: Partial<ChatMessage> & { kind?: ConversationKind; ts?: string
 interface Facts {
   agentPosts?: Record<string, string>
   threads?: Record<string, { personIn: boolean; agentIn: boolean; checked: boolean }>
-  previews?: Record<string, string>
   senderRules?: Record<string, Tier>
 }
 
@@ -35,7 +34,6 @@ function ctx(f: Facts = {}): ClassifyContext {
     account,
     isAgentPost: (ref) => (f.agentPosts?.[ref] !== undefined ? { sessionLabel: f.agentPosts[ref]! } : null),
     thread: (root) => f.threads?.[root] ?? null,
-    selfDmDraftByPreview: (ref) => f.previews?.[ref] ?? null,
     senderRule: (_p, ws, userId) => (ws === WS ? f.senderRules?.[userId] ?? null : null),
   }
 }
@@ -66,13 +64,10 @@ const rows: Row[] = [
   { name: '1 agent post mentioning self never wakes', m: msg({ fromSelf: true, mentions: [SELF], ts: '1700000300.000100' }),
     facts: { agentPosts: { [`${CHAN}/1700000300.000100`]: 'assistant' } }, expect: { author: 'agent', wake: null } },
   { name: '2 self-DM message never wakes', m: msg({ kind: 'self_dm', fromSelf: true, text: 'note to self' }),
-    expect: { author: 'person', wake: null, draftEdit: undefined } },
-  { name: '2 self-DM thread reply on a preview is a draft edit',
-    m: msg({ kind: 'self_dm', fromSelf: true, thread: `${SELF_DM}/1700000000.000100`, text: 'new text' }),
-    facts: { previews: { [`${SELF_DM}/1700000000.000100`]: 'd_ab12cd34' } },
-    expect: { wake: null, draftEdit: { draftId: 'd_ab12cd34', text: 'new text' } } },
-  { name: '2 self-DM reply under a non-preview is plain feed',
-    m: msg({ kind: 'self_dm', fromSelf: true, thread: `${SELF_DM}/1700000000.000100` }), expect: { wake: null, draftEdit: undefined } },
+    expect: { author: 'person', wake: null } },
+  { name: '2 self-DM thread reply by self is plain feed (no draft surface there, U11)',
+    m: msg({ kind: 'self_dm', fromSelf: true, thread: `${SELF_DM}/1700000000.000100`, text: 'new text' }), expect: { wake: null } },
+  { name: '2 self-DM message from someone else never wakes', m: msg({ kind: 'self_dm', text: 'hi' }), expect: { author: 'other', wake: null } },
   { name: '2 a conversation equal to account.selfDm counts even if mislabelled', m: { ...msg({ kind: 'dm' }), conversation: SELF_DM },
     expect: { wake: null } },
   { name: '3 person typed in a DM: feed', m: msg({ kind: 'dm', fromSelf: true }), expect: { author: 'person', wake: null } },
@@ -134,27 +129,5 @@ describe('rule 10 and non-message events', () => {
     ] satisfies NormalizedEvent[]) {
       expect(classify(e, ctx()).wake).toBeNull()
     }
-  })
-})
-
-describe('self-DM approvals (15.5, G6)', () => {
-  const preview = `${SELF_DM}/1700000000.000100`
-  const facts = { previews: { [preview]: 'd_ab12cd34' } }
-  const react = (over: Partial<Extract<NormalizedEvent, { type: 'reaction' }>>): NormalizedEvent =>
-    ({ type: 'reaction', eventId: 'Ev04', added: true, userId: SELF, emoji: 'white_check_mark', target: preview, ...over })
-
-  test('✅ and heavy ✔ by self send; ❌ discards', () => {
-    expect(classify(react({}), ctx(facts)).approval).toEqual({ draftId: 'd_ab12cd34', action: 'send' })
-    expect(classify(react({ emoji: 'heavy_check_mark' }), ctx(facts)).approval).toEqual({ draftId: 'd_ab12cd34', action: 'send' })
-    expect(classify(react({ emoji: 'x' }), ctx(facts)).approval).toEqual({ draftId: 'd_ab12cd34', action: 'discard' })
-  })
-  test('ignored: ✅ by someone else, a removed ✅, another emoji, a non-preview target', () => {
-    expect(classify(react({ userId: 'U0789XYZ' }), ctx(facts)).approval).toBeUndefined()
-    expect(classify(react({ added: false }), ctx(facts)).approval).toBeUndefined()
-    expect(classify(react({ emoji: 'eyes' }), ctx(facts)).approval).toBeUndefined()
-    expect(classify(react({ target: `${SELF_DM}/1700000009.000100` }), ctx(facts)).approval).toBeUndefined()
-  })
-  test('reactions never wake', () => {
-    expect(classify(react({}), ctx(facts)).wake).toBeNull()
   })
 })

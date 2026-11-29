@@ -190,7 +190,6 @@ describe('person-op secret (9.3, A7, G4)', () => {
     const h = start()
     const ref = 'slack:T0123ABCD/D0456EFGH/1700000000.000100'
     const reqs = [
-      { op: 'decide_draft', draftId: 'd_1', action: 'send' },
       { op: 'designate_assistant' },
       { op: 'release_assistant' },
       { op: 'set_paused', paused: false },

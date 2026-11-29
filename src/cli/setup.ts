@@ -264,7 +264,7 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
       JSON.stringify(otherSessions, null, 2),
       '',
       `Then start the assistant: cd ${join(tsukumoHome, 'assistant')} && claude`,
-      '(or open a desktop Code tab in that folder). Drafts show in its pane and in your Slack self-DM.',
+      '(or open a desktop Code tab in that folder). Drafts go into your own Slack message box for that conversation: send them from Slack.',
     ].join('\n'),
   )
   return identity

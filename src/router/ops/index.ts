@@ -20,7 +20,7 @@ export const TEXT_CAPS = {
 
 const platform = z.enum(['slack', 'discord'])
 const tier = z.enum(['auto', 'draft', 'notify', 'ignore'])
-const draftState = z.enum(['pending', 'sent', 'discarded', 'withdrawn', 'failed'])
+const draftState = z.enum(['pending', 'sent', 'replaced', 'withdrawn', 'failed'])
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, 'invalid id')
 const short = z.string().max(TEXT_CAPS.short)
 const note = z.string().max(TEXT_CAPS.note)
@@ -52,7 +52,6 @@ const policyScope = z.union([
 const settingValue: { [K in SettingKey]: z.ZodType<unknown> } = {
   'wake.groupDm': z.boolean(),
   'slack.workingReaction': z.enum(['auto-only', 'always', 'never']),
-  'selfDm.replyReplaces': z.boolean(),
   catchupHours: z.number().int().min(1).max(24 * 30),
   draftStaleHours: z.number().int().min(1).max(24 * 365),
   'wake.bots': z.boolean(),
@@ -97,12 +96,6 @@ export const OP_SCHEMAS: OpSchemas = {
   defer: op('defer', { ref: ref('message'), minutes: z.number().int().min(1).max(720), note: note.optional() }),
   notify_person: op('notify_person', { ref: ref('message'), summary: note.min(1) }),
   list_drafts: op('list_drafts', { state: draftState.optional() }),
-  withdraw_draft: op('withdraw_draft', { draftId: id }),
-  decide_draft: op('decide_draft', {
-    // A blank replacement is refused, never read as "send the original" (pane Edit cleared by mistake).
-    draftId: id, action: z.enum(['send', 'discard']),
-    text: z.string().max(TEXT_CAPS.postText).refine((t) => t.trim() !== '', 'replacement text is blank').optional(),
-  }),
   designate_assistant: op('designate_assistant', { takeOver: z.boolean().optional() }),
   release_assistant: op('release_assistant', {}),
   set_paused: op('set_paused', { paused: z.boolean() }),
