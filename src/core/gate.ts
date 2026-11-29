@@ -53,15 +53,8 @@ function escalation(req: GateInput['req']): string | null {
   return null
 }
 
+/** Rows 1-11 of 15.6. One draft per destination is Slack's rule, not the gate's (U12). */
 export function decide(input: GateInput, settings: GateSettings = SETTING_DEFAULTS): GateDecision {
-  const d = decideRows(input, settings)
-  // 12: one draft per destination, never revised (U11). A direct post is unchanged.
-  if (d.result === 'queued_draft' && input.draftWaiting) return { result: 'refused', why: 'draft_waiting' }
-  return d
-}
-
-/** Rows 1-11 of 15.6. */
-function decideRows(input: GateInput, settings: GateSettings): GateDecision {
   const { origin, req, wake } = input
 
   // 1

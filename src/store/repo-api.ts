@@ -118,24 +118,22 @@ export interface DraftRow {
   slackDraftId: string | null
   /** Minted before the first placement attempt and reused on every retry. */
   clientMsgId: string | null
-  /** The platform's time for the placed draft (epoch ms): only later person posts resolve it. */
+  /** The platform's time for the placed draft (epoch ms); history only (U12). */
   placedAt: number | null
   attempts: number
-  /** A placement call may have reached the platform without a clear answer (15.5): a block may be our own draft. */
+  /** A placement call may have reached the platform without a clear answer (15.5): a block then counts as placed. */
   maybePlaced: boolean
   /** Next placement attempt (epoch ms); null = once the adapter is next up and caught up. */
   nextAttemptAt: number | null
   /** Why it was not placed (delivery failed), or the last transient error. */
   deliveryError: string | null
-  /** The person's message that resolved it (sent or replaced). */
-  sentRef: string | null
   decidedBy: DraftDecider | null
   createdAt: number
   updatedAt: number
 }
 
 export type DraftFields = Partial<Pick<DraftRow,
-  'sentRef' | 'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'maybePlaced' | 'nextAttemptAt' | 'deliveryError'>>
+  'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'maybePlaced' | 'nextAttemptAt' | 'deliveryError'>>
 
 /** A stored message (`messages` row). Fields not stored are derived from the ref and the conversations row. */
 export interface StoredMessage {
@@ -323,7 +321,7 @@ export interface Repo {
     pendingByReplyTo(replyTo: string): DraftRow | null
     /** Oldest first; all states when omitted. */
     list(state?: DraftState): DraftRow[]
-    /** Pending drafts at exactly this destination, oldest first (15.6 rule 12, 15.7). thread null = top level. */
+    /** Pending (not yet placed) drafts at exactly this destination, oldest first (15.7). thread null = top level. */
     pendingAt(conversation: string, thread: string | null): DraftRow[]
   }
 

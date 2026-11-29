@@ -203,7 +203,7 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const platform = adapter.platform
   const now = io.now()
   const lookbackMs = io.repo.settings.get('catchupHours') * HOUR_MS
-  // Before the first await: a draft check running beside catch-up may resolve these (7.5 step 3).
+  // Before the first await: a draft check running beside catch-up may withdraw these (7.5 step 3).
   const always = waitingConversations(io.repo, ws)
   io.failed(ws, null)
   // Markers left with no bound kept (a run of an older build, overlapping runs): search from the floor.
@@ -328,7 +328,7 @@ const ACTIVE_AT_STOP_MS = 10 * 60_000
  */
 export const SEARCH_MARGIN_MS = 10 * 60_000
 
-/** Conversations with an open inbox item or a pending draft: always read (7.5 step 3). */
+/** Conversations with an open inbox item or a draft not placed yet: always read (7.5 step 3). */
 function waitingConversations(repo: Repo, workspace: string): Set<string> {
   const out = new Set<string>()
   for (const i of repo.inbox.listByState([...OPEN_STATES])) if (workspaceOf(i.conversation) === workspace) out.add(i.conversation)

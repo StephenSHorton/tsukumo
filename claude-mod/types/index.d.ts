@@ -58,7 +58,7 @@ export interface PersonOp { secret: string; via: 'command' | 'pane' }
 export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
   | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
 
-export type DraftState = 'pending' | 'sent' | 'replaced' | 'withdrawn' | 'failed'
+export type DraftState = 'pending' | 'placed' | 'withdrawn' | 'failed'
 
 /** Where a draft stands in the person's Slack message box (U11). */
 export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'

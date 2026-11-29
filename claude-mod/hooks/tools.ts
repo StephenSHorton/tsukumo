@@ -13,7 +13,7 @@ export type Built = { ok: true; body: OpBody } | { ok: false; error: string }
 type Args = Readonly<Record<string, unknown>>
 
 const PLATFORMS: readonly Platform[] = ['slack', 'discord']
-const DRAFT_STATES: readonly DraftState[] = ['pending', 'sent', 'replaced', 'withdrawn', 'failed']
+const DRAFT_STATES: readonly DraftState[] = ['pending', 'placed', 'withdrawn', 'failed']
 const MAX_MESSAGES = 100
 const MAX_DEFER_MINUTES = 720
 

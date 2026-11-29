@@ -132,8 +132,6 @@ export interface GateInput {
   } | null
   /** Tier of an `appended` inbox item this post answers (rule 4a). */
   appendedItemTier: Tier | null
-  /** A pending draft of ours waits at this conversation and thread (rule 12, U11). */
-  draftWaiting: boolean
   sessionId: string
   /** 15.2 resolution for the target. */
   resolvedTier: Tier
@@ -143,7 +141,7 @@ export type GateDecision =
   | { result: 'posted' }
   | { result: 'queued_draft'; why: string }
   /** post_failed / timeout come later, from the post path. */
-  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' | 'draft_waiting' }
+  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' }
 
 /**
  * Behaviour settings (2.3) with their defaults. Stored in the `settings` table

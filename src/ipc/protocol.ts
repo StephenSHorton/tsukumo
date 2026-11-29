@@ -27,10 +27,10 @@ export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answ
 export type WakeState = 'sent' | 'started' | 'completed' | 'dropped' | 'appended' | 'expired' | 'revoked'
 
 /**
- * Draft states (15.4). sent / replaced: the person's next post at the draft's
- * destination was the draft (or an edit of it) / something else (U11).
+ * Draft states (15.4). pending: not in the person's message box yet (queued or
+ * blocked). placed: Slack took it; final, the person's from then on (U12).
  */
-export type DraftState = 'pending' | 'sent' | 'replaced' | 'withdrawn' | 'failed'
+export type DraftState = 'pending' | 'placed' | 'withdrawn' | 'failed'
 
 /** Where a draft stands in the person's Slack message box (U11, 15.5). */
 export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'
@@ -189,7 +189,7 @@ export interface SendResult {
   draftId?: string
   tier: Tier
   /**
-   * Plain words, e.g. "tier draft for DM with Alice; placed in the person's Slack message box…", "draft_waiting",
+   * Plain words, e.g. "tier draft for DM with Alice; placed in the person's Slack message box…",
    * "duplicate", "timeout: the post may still land; check list_drafts before retrying". A draft Slack refused for good
    * is `refused` with `draftId` and a why starting `draft_not_placed:` (15.6).
    */

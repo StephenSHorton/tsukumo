@@ -20,7 +20,7 @@ export const TEXT_CAPS = {
 
 const platform = z.enum(['slack', 'discord'])
 const tier = z.enum(['auto', 'draft', 'notify', 'ignore'])
-const draftState = z.enum(['pending', 'sent', 'replaced', 'withdrawn', 'failed'])
+const draftState = z.enum(['pending', 'placed', 'withdrawn', 'failed'])
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, 'invalid id')
 const short = z.string().max(TEXT_CAPS.short)
 const note = z.string().max(TEXT_CAPS.note)

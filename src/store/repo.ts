@@ -106,7 +106,7 @@ function toDraft(r: Raw): DraftRow {
     clientMsgId: strOrNull(r.client_msg_id!), placedAt: numOrNull(r.placed_at!), attempts: num(r.attempts!),
     maybePlaced: num(r.maybe_placed!) === 1,
     nextAttemptAt: numOrNull(r.next_attempt_at!), deliveryError: strOrNull(r.delivery_error!),
-    sentRef: strOrNull(r.sent_ref!), decidedBy: strOrNull(r.decided_by!) as DraftDecider | null,
+    decidedBy: strOrNull(r.decided_by!) as DraftDecider | null,
     createdAt: num(r.created_at!), updatedAt: num(r.updated_at!),
   }
 }
@@ -457,17 +457,17 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       insert: (row) => void exec(
         `INSERT INTO drafts (id, platform, conversation, thread, reply_to, text, original_text, files_json, state, why,
            origin_json, session_id, delivery, slack_draft_id, client_msg_id, placed_at, attempts, maybe_placed,
-           next_attempt_at, delivery_error, sent_ref, decided_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           next_attempt_at, delivery_error, decided_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.id, row.platform, row.conversation, row.thread, row.replyTo, row.text, row.text,
         row.files.length ? JSON.stringify(row.files) : null, row.state, row.why, JSON.stringify(row.origin), row.sessionId,
         row.delivery, row.slackDraftId, row.clientMsgId, row.placedAt, row.attempts, row.maybePlaced ? 1 : 0,
         row.nextAttemptAt, row.deliveryError,
-        row.sentRef, row.decidedBy, row.createdAt, row.createdAt,
+        row.decidedBy, row.createdAt, row.createdAt,
       ),
       cas: (id, fromState, fromUpdatedAt, toState, fields: DraftFields = {}) => {
         const set = setClause(fields, {
-          sentRef: 'sent_ref', decidedBy: 'decided_by', delivery: 'delivery', slackDraftId: 'slack_draft_id',
+          decidedBy: 'decided_by', delivery: 'delivery', slackDraftId: 'slack_draft_id',
           clientMsgId: 'client_msg_id', placedAt: 'placed_at', attempts: 'attempts', maybePlaced: 'maybe_placed', nextAttemptAt: 'next_attempt_at',
           deliveryError: 'delivery_error',
         })

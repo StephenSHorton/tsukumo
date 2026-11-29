@@ -86,6 +86,44 @@ describe('openDb / migrate', () => {
     v1.close()
   })
 
+  test('004 (U12): a pending draft already placed becomes placed (final) and its drafted item answered; old sent / replaced too', () => {
+    const v3 = new Database(':memory:')
+    for (const m of MIGRATIONS.slice(0, 3)) v3.exec(m.sql)
+    v3.query("INSERT INTO meta (key, value) VALUES ('schema_version', '3')").run()
+    const ins = v3.query(
+      `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, why, origin_json, session_id,
+         delivery, slack_draft_id, placed_at, attempts, next_attempt_at, sent_ref, created_at, updated_at)
+       VALUES (?, 'slack', ?, ?, 't', 't', ?, 'tier draft', '{"kind":"other"}', 's1', ?, ?, ?, 1, ?, ?, 1, 5)`,
+    )
+    const src = (n: number) => `${CONV}/1700000000.00000${n}`
+    ins.run('d_placed00', CONV, src(1), 'pending', 'placed', 'Dr0FIXTURE01', 2, null, null)
+    ins.run('d_blocked0', CONV, src(2), 'pending', 'blocked_existing_draft', null, null, 900, null)
+    ins.run('d_sent0000', CONV, src(3), 'sent', 'placed', 'Dr0FIXTURE02', 2, null, src(9))
+    ins.run('d_replace0', CONV, src(4), 'replaced', 'placed', 'Dr0FIXTURE03', 2, null, src(8))
+    ins.run('d_failed00', CONV, src(5), 'failed', 'failed', null, null, null, null)
+    const item = v3.query(
+      `INSERT INTO inbox (ref, conversation, thread, reason, tier, state, created_at, updated_at) VALUES (?, ?, NULL, 'dm', 'draft', ?, 1, 5)`,
+    )
+    item.run(src(1), CONV, 'drafted')
+    item.run(src(2), CONV, 'drafted')
+    migrate(v3)
+    expect(schemaVersion(v3)).toBe(SCHEMA_VERSION)
+    const drafts = v3.query<Record<string, unknown>, []>('SELECT id, state, delivery, slack_draft_id, placed_at, next_attempt_at FROM drafts ORDER BY id').all()
+    expect(drafts).toEqual([
+      { id: 'd_blocked0', state: 'pending', delivery: 'blocked_existing_draft', slack_draft_id: null, placed_at: null, next_attempt_at: 900 },
+      { id: 'd_failed00', state: 'failed', delivery: 'failed', slack_draft_id: null, placed_at: null, next_attempt_at: null },
+      { id: 'd_placed00', state: 'placed', delivery: 'placed', slack_draft_id: 'Dr0FIXTURE01', placed_at: 2, next_attempt_at: null },
+      { id: 'd_replace0', state: 'placed', delivery: 'placed', slack_draft_id: 'Dr0FIXTURE03', placed_at: 2, next_attempt_at: null },
+      { id: 'd_sent0000', state: 'placed', delivery: 'placed', slack_draft_id: 'Dr0FIXTURE02', placed_at: 2, next_attempt_at: null },
+    ])
+    // Moved rows get a new CAS token (7.2).
+    const placed = v3.query<{ updated_at: number }, []>("SELECT updated_at FROM drafts WHERE id = 'd_placed00'").get()!
+    expect(placed.updated_at).toBeGreaterThan(5)
+    const items = v3.query<Record<string, unknown>, []>('SELECT ref, state FROM inbox ORDER BY ref').all()
+    expect(items).toEqual([{ ref: src(1), state: 'answered' }, { ref: src(2), state: 'drafted' }])
+    v3.close()
+  })
+
   test('works in memory', () => {
     const mem = openDb(':memory:')
     expect(schemaVersion(mem)).toBe(SCHEMA_VERSION)

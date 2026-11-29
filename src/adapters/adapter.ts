@@ -50,7 +50,7 @@ export interface DraftRequest {
 export type DraftPlacement =
   /** `at`: the platform's time for the draft (epoch ms). */
   | { ok: true; draftId: string; at: number }
-  /** A draft is already in that message box (the person's own, or one of ours whose answer was lost). */
+  /** A draft is already in that message box: the person's own, or one of ours (placed earlier, or whose answer was lost). */
   | { ok: false; why: 'draft_exists' }
   /**
    * Try again later. `unclear`: the call may have reached the platform (a

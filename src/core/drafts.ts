@@ -1,13 +1,14 @@
-// Drafts (design v2, U11 and sections 15.4, 15.5, 15.7): a draft goes into the
-// person's own Slack message box, and their next post there resolves it.
-// Tsukumo never posts a draft and can never change, remove or read one it
-// placed (drafts.create is create-only for a user token). Drafts never expire
-// (U6); past draftStaleHours a pending draft is only marked stale.
+// Drafts (design v2, U11, U12 and sections 15.4, 15.5, 15.7): a draft goes
+// into the person's own Slack message box, and once Slack takes it, it is
+// theirs: `placed` is final and Tsukumo forgets it. Tsukumo never posts a draft
+// and can never change, remove or read one it placed (drafts.create is
+// create-only for a user token, and Slack sends no event for drafts). A draft
+// not placed yet never expires (U6); past draftStaleHours it is only marked stale.
 
 import { randomUUID } from 'node:crypto'
 import type { Adapter, DraftPlacement } from '../adapters/adapter.ts'
-import type { DraftView, RouterToAssistant, TurnOrigin } from '../ipc/protocol.ts'
-import type { DraftDecider, DraftFields, DraftRow, Repo, StoredMessage } from '../store/repo-api.ts'
+import type { DraftState, DraftView, RouterToAssistant, TurnOrigin } from '../ipc/protocol.ts'
+import type { DraftFields, DraftRow, Repo, StoredMessage } from '../store/repo-api.ts'
 import { randomBase32, UNRESOLVED_STATES, type Inbox } from './inbox.ts'
 import { workspaceOf } from './refs.ts'
 import type { ChatMessage, Conversation, Platform } from './types.ts'
@@ -21,8 +22,6 @@ const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
 /** Placement retries after the 1st, 2nd and 3rd attempt; hourly after that (15.5). */
 export const RETRY_MS: readonly number[] = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS]
-/** Word-set overlap at which a post counts as the draft, edited (15.7). */
-const SAME_TEXT_JACCARD = 0.5
 
 export function isStale(createdAt: number, now: number, staleHours: number): boolean {
   return now - createdAt >= staleHours * HOUR_MS
@@ -31,37 +30,6 @@ export function isStale(createdAt: number, now: number, staleHours: number): boo
 /** The wait after `attempts` placement attempts (at least one). */
 export function retryDelay(attempts: number): number {
   return RETRY_MS[Math.max(1, attempts) - 1] ?? HOUR_MS
-}
-
-const ENTITIES: Readonly<Record<string, string>> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" }
-
-/**
- * Text as compared for 15.7: Slack markup to its id or label, entities
- * decoded, mrkdwn marks dropped, lower case, one space between words. The
- * person's post arrives as Slack's rendering of the blocks they sent, so both
- * sides go through this.
- */
-export function normalizeForMatch(text: string): string {
-  return text
-    .replace(/<([^<>|]+)\|([^<>]*)>/g, (_w, target: string, label: string) => (/^[@#!]/.test(target) ? target : label))
-    .replace(/<([^<>]+)>/g, '$1')
-    .replace(/&(?:amp|lt|gt|quot|#39);/g, (e) => ENTITIES[e] ?? e)
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}@#:/.-]+/gu, ' ')
-    .trim()
-}
-
-/** The person's post is the draft or an edit of it: word-set Jaccard ≥ 0.5, or one starts with the other (15.7). */
-export function similarText(posted: string, draft: string): boolean {
-  const a = normalizeForMatch(posted)
-  const b = normalizeForMatch(draft)
-  if (!a || !b) return false
-  if (a.startsWith(b) || b.startsWith(a)) return true
-  const wa = new Set(a.split(' '))
-  const wb = new Set(b.split(' '))
-  let common = 0
-  for (const w of wa) if (wb.has(w)) common++
-  return common / (wa.size + wb.size - common) >= SAME_TEXT_JACCARD
 }
 
 export function toDraftView(
@@ -119,8 +87,8 @@ export interface DraftIO {
 }
 
 const inThread = (m: { ref: string; thread?: string }): boolean => m.thread !== undefined && m.thread !== m.ref
-const awaitingPlacement = (d: DraftRow): boolean =>
-  d.state === 'pending' && (d.delivery === 'queued' || d.delivery === 'blocked_existing_draft')
+/** Pending means not in the message box yet: queued or blocked (U12). */
+const awaitingPlacement = (d: DraftRow): boolean => d.state === 'pending'
 
 /** Draft creation, placement in the person's message box, and resolution by their post (15.4-15.7). */
 export class DraftDesk {
@@ -133,11 +101,6 @@ export class DraftDesk {
     return this.io.repo.drafts.get(id)
   }
 
-  /** One of our drafts is pending at this destination (15.6 rule 12). */
-  waitingAt(conversation: string, thread: string | null): boolean {
-    return this.io.repo.drafts.pendingAt(conversation, thread).length > 0
-  }
-
   /**
    * Records a pending draft. The caller holds the conversation's mutex and
    * places it next (placeLocked), which tells the assistant where it went.
@@ -148,7 +111,7 @@ export class DraftDesk {
       id, platform: d.platform, conversation: d.conversation, thread: d.thread, replyTo: d.replyTo, text: d.text,
       files: d.files, state: 'pending', why: d.why, origin: d.origin, sessionId: d.sessionId, delivery: 'queued',
       slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null,
-      sentRef: null, decidedBy: null, createdAt: this.io.now(),
+      decidedBy: null, createdAt: this.io.now(),
     })
     if (d.replyTo !== null) this.io.inbox.move(d.replyTo, UNRESOLVED_STATES, 'drafted')
     return this.get(id)!
@@ -195,10 +158,6 @@ export class DraftDesk {
     this.io.heardMeanwhile(d.conversation)
     d = this.get(id)
     if (!d || !awaitingPlacement(d)) return d
-    // One live draft of ours per message box: this one waits until the person sends the other.
-    const others = this.io.repo.drafts.pendingAt(d.conversation, d.thread).filter((o) => o.id !== id)
-    if (others.some((o) => o.delivery === 'placed')) return this.blocked(d, 'another of our drafts is in that message box')
-
     const clientMsgId = d.clientMsgId ?? randomUUID()
     // Set before the call, so a crash mid-call counts as a call that may have landed.
     const wasMaybe = d.maybePlaced
@@ -218,11 +177,15 @@ export class DraftDesk {
     }
     const now = this.get(id)
     if (!now || now.state !== 'pending') return now
-    if (r.ok) {
-      return this.update(now, { delivery: 'placed', slackDraftId: r.draftId, placedAt: r.at, nextAttemptAt: null, deliveryError: null })
+    if (r.ok) return this.placed(now, { slackDraftId: r.draftId, placedAt: r.at, deliveryError: null })
+    // After a call that may have landed, the draft in the box may be ours: placing nothing more is the safe side (15.5).
+    if (r.why === 'draft_exists' && wasMaybe) {
+      return this.placed(now, {
+        slackDraftId: null, placedAt: this.io.now(),
+        deliveryError: 'attached_draft_exists after an unclear attempt: taken as placed',
+      })
     }
-    // The block may be our own draft only if an earlier call may have landed.
-    if (r.why === 'draft_exists') return this.blocked(now, null, wasMaybe)
+    if (r.why === 'draft_exists') return this.blocked(now)
     if (r.why === 'refused') return this.fail(now, r.detail)
     return this.update(now, {
       delivery: 'queued', maybePlaced: wasMaybe || r.unclear, nextAttemptAt: this.io.now() + retryDelay(now.attempts), deliveryError: r.detail,
@@ -230,39 +193,28 @@ export class DraftDesk {
   }
 
   /**
-   * 15.7 for drafts: the person's post at a draft's destination (conversation
-   * and thread; the top level for a top-level draft) resolves it. Only posts
-   * newer than the draft count, so catch-up replaying older ones changes nothing.
-   * A draft not placed yet is resolved too (their post answers the item, and a
-   * later placement would put a stale draft in their message box), except one
-   * blocked by a draft surely theirs: their send emptied the box, so it goes in now.
+   * 15.7 for drafts not yet placed: the person's post at a draft's destination
+   * (conversation and thread; the top level for a top-level draft) withdraws
+   * it, since their post answers the item and a later placement would put a
+   * stale draft in their message box. Only posts newer than the draft count,
+   * so catch-up replaying older ones changes nothing. Except a draft blocked by
+   * one surely theirs: their send emptied the box, so it goes in now. Placed
+   * drafts are final and not looked at (U12).
    */
   personPosted(msg: ChatMessage): void {
     const thread = inThread(msg) ? msg.thread! : null
     for (const d of this.io.repo.drafts.pendingAt(msg.conversation, thread)) {
-      const same = similarText(msg.text, d.text)
-      if (d.delivery === 'placed') {
-        if (msg.at > (d.placedAt ?? d.createdAt)) this.resolve(d, same ? 'sent' : 'replaced', msg.ref)
-        continue
-      }
       if (msg.at <= d.createdAt) continue
-      // An attempt whose answer was lost may have placed it after all.
-      if (d.attempts > 0 && same) this.resolve(d, 'sent', msg.ref)
-      // Blocked by their own draft, which their send emptied: try again now.
-      else if (d.delivery === 'blocked_existing_draft' && !d.maybePlaced) {
+      if (d.delivery === 'blocked_existing_draft' && !d.maybePlaced) {
         if (this.update(d, { nextAttemptAt: this.io.now() })) this.io.track(this.place(d.id))
-      }
-      // Never tried: nothing of ours reached Slack.
-      else if (d.attempts === 0) this.resolve(d, 'withdrawn', msg.ref)
-      // Tried, maybe placed (a lost answer, or a block that may be our own draft): they answered it their way.
-      else this.resolve(d, 'replaced', msg.ref)
+      } else this.withdrawnByPerson(d)
     }
   }
 
-  /** A deleted source withdraws a draft not yet in the message box; a placed one is the person's now (15.4). */
+  /** A deleted source withdraws a draft not yet in the message box (15.4). */
   sourceDeleted(ref: string): void {
     const d = this.io.repo.drafts.pendingByReplyTo(ref)
-    const gone = d && d.delivery !== 'placed' ? this.end(d, 'withdrawn', { decidedBy: 'source_deleted' }) : null
+    const gone = d ? this.end(d, 'withdrawn', { decidedBy: 'source_deleted' }) : null
     if (gone) this.changed(gone)
   }
 
@@ -314,19 +266,29 @@ export class DraftDesk {
     return this.io.repo.messages.get(ref)?.deleted === true || this.io.repo.inbox.get(ref)?.state === 'withdrawn'
   }
 
-  /** The person's post decided it: the item it answers is answered by the person (15.7). */
-  private resolve(d: DraftRow, state: 'sent' | 'replaced' | 'withdrawn', ref: string): void {
-    const done = this.end(d, state, { sentRef: state === 'withdrawn' ? null : ref, decidedBy: 'person' })
-    if (!done) return
-    this.changed(done)
-    if (d.replyTo === null) return
-    this.io.inbox.move(d.replyTo, ['drafted', ...UNRESOLVED_STATES], 'answered')
-    this.io.track(this.io.clearWorking(d.replyTo))
+  /** The person answered there first: withdrawn, and the item it answers is answered by them (15.7). */
+  private withdrawnByPerson(d: DraftRow): void {
+    const done = this.end(d, 'withdrawn', { decidedBy: 'person' })
+    if (done) this.changed(done)
+    if (done && d.replyTo !== null) this.answer(d.replyTo)
   }
 
-  private blocked(d: DraftRow, detail: string | null, maybePlaced = d.maybePlaced): DraftRow | null {
+  /** Slack took it: final, the person's now; the item it answers is answered as a direct post would answer it (U12). */
+  private placed(d: DraftRow, fields: Pick<DraftFields, 'slackDraftId' | 'placedAt' | 'deliveryError'>): DraftRow | null {
+    const done = this.end(d, 'placed', { delivery: 'placed', ...fields })
+    if (done && d.replyTo !== null) this.answer(d.replyTo)
+    return done
+  }
+
+  private answer(ref: string): void {
+    this.io.inbox.move(ref, ['drafted', ...UNRESOLVED_STATES], 'answered')
+    this.io.track(this.io.clearWorking(ref))
+  }
+
+  /** The person has a draft there (or it is one of ours placed earlier): retried on their next post there and on the backoff. */
+  private blocked(d: DraftRow): DraftRow | null {
     return this.update(d, {
-      delivery: 'blocked_existing_draft', maybePlaced, nextAttemptAt: this.io.now() + retryDelay(d.attempts), deliveryError: detail,
+      delivery: 'blocked_existing_draft', maybePlaced: false, nextAttemptAt: this.io.now() + retryDelay(d.attempts), deliveryError: null,
     })
   }
 
@@ -341,7 +303,7 @@ export class DraftDesk {
   }
 
   /** A pending draft ends; null when it moved meanwhile. */
-  private end(d: DraftRow, state: 'sent' | 'replaced' | 'withdrawn' | 'failed', fields: DraftFields & { decidedBy: DraftDecider }): DraftRow | null {
+  private end(d: DraftRow, state: Exclude<DraftState, 'pending'>, fields: DraftFields): DraftRow | null {
     return this.io.repo.drafts.cas(d.id, d.state, d.updatedAt, state, { nextAttemptAt: null, ...fields }) ? this.get(d.id) : null
   }
 

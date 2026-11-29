@@ -249,7 +249,7 @@ class CoreEngineImpl implements CoreEngine {
     this.track(this.caughtUpThen(ws, this.recoverUnknownPosts(adapter)
       .catch((err: unknown) => this.log('warn', 'lookup of unclear posts failed', { err }))
       .then(() => {
-        // Catch-up takes the conversations it must read before any draft check can resolve one (7.5 step 3).
+        // Catch-up takes the conversations it must read before any draft check can withdraw one (7.5 step 3).
         const catchUp = this.catchUp(adapter, snapshot)
         this.recovered.add(ws)
         this.desk.deliverQueued(ws)
@@ -578,7 +578,7 @@ class CoreEngineImpl implements CoreEngine {
     return this.repo.agentPosts.listByState('unknown').concat(this.repo.agentPosts.listByState('posting')).some((p) => p.conversation === conversation)
   }
 
-  /** 15.7: the person posted. It resolves the draft waiting there (U11) and answers items in its scope. */
+  /** 15.7: the person posted. It answers items in its scope, and withdraws (or retries, if blocked) a draft of ours not placed there yet. */
   private personPosted(msg: ChatMessage): void {
     this.desk.personPosted(msg)
     let scope: string | null
@@ -1077,14 +1077,11 @@ class CoreEngineImpl implements CoreEngine {
           tier: wake.tier, downgraded: wake.downgraded, refs: wake.refs, ...(wake.thread !== null && { thread: wake.thread }),
         },
         appendedItemTier: this.appendedItemTier(conversation.ref, thread, replyTo),
-        draftWaiting: this.desk.waitingAt(conversation.ref, thread),
         sessionId: req.sessionId,
         resolvedTier: tier,
       }
       const d = decide(input, settings)
-      if (d.result === 'refused') {
-        return result('refused', tier, d.why === 'draft_waiting' ? "draft_waiting: a draft is already waiting there; it can't be changed" : d.why)
-      }
+      if (d.result === 'refused') return result('refused', tier, d.why)
       if (d.result === 'queued_draft') {
         // The draft goes exactly where the row says (15.5): with the replied-to message unreadable, that is unknown.
         if (replyTo !== null && source === null && req.thread === undefined) {
@@ -1475,11 +1472,12 @@ function draftOutcome(d: DraftRow, why: string, where: string): { status: SendRe
     return { status: 'refused', why: `draft_not_placed: the draft could not be placed (${d.deliveryError ?? 'unknown error'}); nothing was placed or posted` }
   }
   if (d.state === 'withdrawn') return { status: 'refused', why: 'deleted' }
+  if (d.state === 'placed') {
+    return { status: 'queued_draft', why: `${why}; placed in the person's Slack message box for ${where}. It is theirs now: they send, edit or delete it in Slack, and Tsukumo can't change it or see it again` }
+  }
   switch (d.delivery) {
-    case 'placed':
-      return { status: 'queued_draft', why: `${why}; placed in the person's Slack message box for ${where}: they send it (or edit it first) from Slack, and it can't be changed from here` }
     case 'blocked_existing_draft':
-      return { status: 'queued_draft', why: `${why}; not placed yet: the person already has a draft or a half-typed message in ${where}. It goes into their message box after they next send there` }
+      return { status: 'queued_draft', why: `${why}; not placed yet: Slack says ${where} already has a draft in the person's message box (theirs, a half-typed message, or an earlier one). Slack keeps one draft per conversation and thread, so this one waits and goes in after they next send there (or on a retry)` }
     default:
       if (d.attempts === 0) return { status: 'queued_draft', why: `${why}; not placed yet: it goes into the person's Slack message box for ${where} once Slack is connected` }
       return { status: 'queued_draft', why: `${why}; not placed yet: Slack did not take it (${d.deliveryError ?? 'no answer'}); retrying` }

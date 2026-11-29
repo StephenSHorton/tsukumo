@@ -61,7 +61,7 @@ describe('meta', () => {
     repo.meta.set('k', 'v1')
     repo.meta.set('k', 'v2')
     expect(repo.meta.get('k')).toBe('v2')
-    expect(repo.meta.get('schema_version')).toBe('3')
+    expect(repo.meta.get('schema_version')).toBe('4')
   })
 })
 
@@ -490,7 +490,7 @@ describe('drafts (15.4)', () => {
     id, platform: 'slack', conversation: DM, thread: null, replyTo: m(DM, 1), text: 'reply',
     files: [], state: 'pending', why: 'tier draft for DM', origin: { kind: 'wake', wakeId: 'w_a' },
     sessionId: 's1', delivery: 'queued', slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0,
-    maybePlaced: false, nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: T0, ...over,
+    maybePlaced: false, nextAttemptAt: null, deliveryError: null, decidedBy: null, createdAt: T0, ...over,
   })
 
   test('insert and get round-trip, including files, origin and delivery fields', () => {
@@ -502,16 +502,17 @@ describe('drafts (15.4)', () => {
     expect(repo.drafts.get('d_aaaaaaaa')).toEqual({ ...d, updatedAt: T0 })
   })
 
-  test('cas: delivery fields keep pending, then sent; stale token loses', () => {
+  test('cas: delivery fields keep pending, then placed (final); stale token loses', () => {
     repo.drafts.insert(draft('d_aaaaaaaa'))
     clock.t = T0 + 1
-    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'pending', { delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 1, attempts: 1 })).toBe(true)
+    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'pending', { delivery: 'blocked_existing_draft', attempts: 1, nextAttemptAt: T0 + 300_000 })).toBe(true)
     expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'withdrawn')).toBe(false)
     clock.t = T0 + 2
-    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0 + 1, 'sent', { sentRef: m(DM, 3), decidedBy: 'person' })).toBe(true)
+    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0 + 1, 'placed', {
+      delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 2, attempts: 2, nextAttemptAt: null,
+    })).toBe(true)
     expect(repo.drafts.get('d_aaaaaaaa')).toMatchObject({
-      state: 'sent', text: 'reply', delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 1, attempts: 1,
-      sentRef: m(DM, 3), decidedBy: 'person',
+      state: 'placed', text: 'reply', delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 2, attempts: 2, nextAttemptAt: null,
     })
   })
 
@@ -524,7 +525,7 @@ describe('drafts (15.4)', () => {
 
   test('list: oldest first, by state', () => {
     repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2 }))
-    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'sent' }))
+    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'placed' }))
     expect(repo.drafts.list().map((d) => d.id)).toEqual(['d_aaaaaaaa', 'd_bbbbbbbb'])
     expect(repo.drafts.list('pending').map((d) => d.id)).toEqual(['d_bbbbbbbb'])
   })
@@ -534,7 +535,7 @@ describe('drafts (15.4)', () => {
     repo.drafts.insert(draft('d_root0000', { conversation: CHAN, replyTo: root }))
     repo.drafts.insert(draft('d_inthread', { conversation: CHAN, thread: root, replyTo: m(CHAN, 2) }))
     repo.drafts.insert(draft('d_other000', { conversation: CHAN, thread: m(CHAN, 5), replyTo: m(CHAN, 6) }))
-    repo.drafts.insert(draft('d_decided0', { conversation: CHAN, thread: root, state: 'sent' }))
+    repo.drafts.insert(draft('d_decided0', { conversation: CHAN, thread: root, state: 'placed' }))
     expect(repo.drafts.pendingAt(CHAN, root).map((d) => d.id)).toEqual(['d_inthread'])
     expect(repo.drafts.pendingAt(CHAN, null).map((d) => d.id)).toEqual(['d_root0000'])
     expect(repo.drafts.pendingAt(DM, null)).toEqual([])
