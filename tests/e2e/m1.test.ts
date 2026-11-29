@@ -37,7 +37,7 @@ async function draftForDm(x: E2E): Promise<{ source: string; draftId: string; wa
 
   // Draft tier (U11): nothing posted anywhere, one draft placed in the DM's message box, and the pane hears of it.
   expect(x.slack.posts).toHaveLength(0)
-  expect(x.slack.draftCalls).toEqual([expect.objectContaining({ conversation: DM, replyTo: m.ref, text: 'Here are the notes.' })])
+  expect(x.slack.draftCalls).toEqual([expect.objectContaining({ conversation: DM, text: 'Here are the notes.' })])
   await waitFor(() => x.events.some((ev) => ev.type === 'draft' && ev.draft.id === r.draftId && ev.draft.delivery === 'placed'))
   return { source: m.ref, draftId: r.draftId!, wake }
 }

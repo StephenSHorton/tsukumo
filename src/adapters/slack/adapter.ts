@@ -1,6 +1,6 @@
 // The Slack adapter (6.2): one per workspace, user token + Socket Mode, no bot.
 
-import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapter.ts'
+import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend } from '../adapter.ts'
 import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
 import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
@@ -164,14 +164,14 @@ export class SlackAdapter implements Adapter {
 
   /**
    * U11: the draft goes into the person's own message box (drafts.create, an
-   * undocumented client method that takes the user token). Thread rule as for
-   * post(). Create only: Slack refuses update, delete, info and list for this
+   * undocumented client method that takes the user token). The destination
+   * is the core's: `req.thread` or the top level, never re-derived. Create only: Slack refuses update, delete, info and list for this
    * token, so a placed draft is the person's from here on.
    */
   async placeDraft(req: DraftRequest): Promise<DraftPlacement> {
     try {
       const channel = this.channelOf(req.conversation)
-      const threadTs = await this.threadFor(channel, req)
+      const threadTs = req.thread === undefined ? undefined : this.messageIn(channel, req.thread)
       const res = await this.writeRetrying(() => this.web.call('drafts.create', this.o.userToken, {
         blocks: toRichText(req.text),
         destinations: [threadTs === undefined ? { channel_id: channel } : { channel_id: channel, thread_ts: threadTs }],
@@ -187,10 +187,12 @@ export class SlackAdapter implements Adapter {
     } catch (err) {
       if (err instanceof SlackApiError && err.slackError === DRAFT_EXISTS) return { ok: false, why: 'draft_exists' }
       const detail = err instanceof Error ? err.message : String(err)
-      const transient = err instanceof RateLimited || err instanceof TransientBeforeSend || err instanceof Unknown
-      // Everything else is for good: an unknown method or token type, auth, the channel, a malformed request.
+      // Rate limited or refused before sending: surely not placed.
+      if (err instanceof RateLimited || err instanceof TransientBeforeSend) return { ok: false, why: 'transient', detail, unclear: false }
+      // Everything else of these is for good: an unknown method or token type, auth, the channel, a malformed request.
       const permanent = err instanceof SlackApiError || err instanceof AuthRevoked || err instanceof NotInConversation || err instanceof Invalid
-      return { ok: false, why: transient || !permanent ? 'transient' : 'refused', detail }
+      if (permanent) return { ok: false, why: 'refused', detail }
+      return { ok: false, why: 'transient', detail, unclear: true }
     }
   }
 

@@ -72,12 +72,13 @@ describe('openDb / migrate', () => {
     ins.run('d_deleted0', CONV, 't', 'withdrawn', 0, null, 'source_deleted')
     v1.query(`INSERT INTO settings (key, value_json, set_at) VALUES ('selfDm.replyReplaces', 'true', 1)`).run()
     migrate(v1)
-    expect(schemaVersion(v1)).toBe(2)
-    const rows = v1.query<Record<string, unknown>, []>('SELECT id, state, text, delivery, attempts, decided_by FROM drafts ORDER BY id').all()
+    expect(schemaVersion(v1)).toBe(SCHEMA_VERSION)
+    const rows = v1.query<Record<string, unknown>, []>('SELECT id, state, text, delivery, attempts, maybe_placed, decided_by FROM drafts ORDER BY id').all()
+    // 003: no draft from before it has had a placement call.
     expect(rows).toEqual([
-      { id: 'd_deleted0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, decided_by: 'source_deleted' },
-      { id: 'd_discard0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, decided_by: 'legacy' },
-      { id: 'd_pending0', state: 'pending', text: 'edited text', delivery: 'queued', attempts: 0, decided_by: null },
+      { id: 'd_deleted0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, maybe_placed: 0, decided_by: 'source_deleted' },
+      { id: 'd_discard0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, maybe_placed: 0, decided_by: 'legacy' },
+      { id: 'd_pending0', state: 'pending', text: 'edited text', delivery: 'queued', attempts: 0, maybe_placed: 0, decided_by: null },
     ])
     const cols = v1.query<{ name: string }, []>('PRAGMA table_info(drafts)').all().map((c) => c.name)
     expect(cols).not.toContain('self_dm_ref')

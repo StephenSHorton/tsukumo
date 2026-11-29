@@ -35,9 +35,12 @@ export interface PostRequest {
 export interface DraftRequest {
   /** Conversation ref. */
   conversation: string
-  /** Thread root ref; with `replyTo`, the same thread rule as a post (6.2). */
+  /**
+   * Thread root ref, as the core resolved it (6.2 thread rule); none = the top
+   * level. Never re-derived by the adapter, so the stored destination is where
+   * the draft goes.
+   */
   thread?: string
-  replyTo?: string
   text: string
   /** Lowercase uuid v4, the same on every retry of one draft. */
   clientMsgId: string
@@ -49,8 +52,14 @@ export type DraftPlacement =
   | { ok: true; draftId: string; at: number }
   /** A draft is already in that message box (the person's own, or one of ours whose answer was lost). */
   | { ok: false; why: 'draft_exists' }
-  /** transient: try again later. refused: permanent, `detail` names the platform's reason. */
-  | { ok: false; why: 'transient' | 'refused'; detail: string }
+  /**
+   * Try again later. `unclear`: the call may have reached the platform (a
+   * timeout, a lost answer), so the draft may be in the message box after all;
+   * false when it surely was not sent (rate limited, refused before sending).
+   */
+  | { ok: false; why: 'transient'; detail: string; unclear: boolean }
+  /** Permanent: `detail` names the platform's reason. */
+  | { ok: false; why: 'refused'; detail: string }
 
 /** After an unclear failure (7.4). */
 export interface PostLookup {

@@ -12,7 +12,7 @@ const row = (over: Partial<DraftRow> = {}): DraftRow => ({
   id: 'd_AB12CD34', platform: 'slack', conversation: CONV, thread: null, replyTo: null, text: 'hello', files: [],
   state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: 's1', delivery: 'placed',
   slackDraftId: 'Dr0FIXTURE01', clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: 1_000, attempts: 1,
-  nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: 1_000, updatedAt: 1_000, ...over,
+  maybePlaced: false, nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: 1_000, updatedAt: 1_000, ...over,
 })
 
 test('draft ids are d_ + 8 base32', () => {

@@ -156,8 +156,12 @@ export class FakeAdapter implements Adapter {
     yield* this.select((m) => m.ref === thread || m.thread === thread, opts)
   }
 
+  /** When set, getMessage() throws it (a lookup that failed, not a missing message). */
+  getMessageError: Error | null = null
+
   async getMessage(ref: string): Promise<ChatMessage | null> {
     this.calls.getMessage++
+    if (this.getMessageError) throw this.getMessageError
     return this.messages.get(ref) ?? null
   }
 

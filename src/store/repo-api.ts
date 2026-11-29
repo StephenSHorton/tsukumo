@@ -121,7 +121,9 @@ export interface DraftRow {
   /** The platform's time for the placed draft (epoch ms): only later person posts resolve it. */
   placedAt: number | null
   attempts: number
-  /** Next placement attempt (epoch ms); null = when the adapter is next up. */
+  /** A placement call may have reached the platform without a clear answer (15.5): a block may be our own draft. */
+  maybePlaced: boolean
+  /** Next placement attempt (epoch ms); null = once the adapter is next up and caught up. */
   nextAttemptAt: number | null
   /** Why it was not placed (delivery failed), or the last transient error. */
   deliveryError: string | null
@@ -133,7 +135,7 @@ export interface DraftRow {
 }
 
 export type DraftFields = Partial<Pick<DraftRow,
-  'sentRef' | 'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'nextAttemptAt' | 'deliveryError'>>
+  'sentRef' | 'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'maybePlaced' | 'nextAttemptAt' | 'deliveryError'>>
 
 /** A stored message (`messages` row). Fields not stored are derived from the ref and the conversations row. */
 export interface StoredMessage {

@@ -260,25 +260,20 @@ describe('placeDraft (6.2 Drafts, U11)', () => {
     expect(p.text).toBeUndefined()
   })
 
-  test('the same thread rule as a post: thread_ts in the destination, none at the top of a DM', async () => {
-    const replies: Record<string, unknown> = {
-      '1700000000.000100': { ts: '1700000000.000100', user: OTHER },
-      '1700000100.000200': { ts: '1700000100.000200', thread_ts: '1700000050.000100', user: OTHER },
-    }
-    const { adapter, api } = await started((a) => a
-      .on('drafts.create', fixture('drafts-create-ok'))
-      .on('conversations.replies', (p) => ({ ok: true, messages: [replies[p.ts ?? '']].filter(Boolean) })))
-    const dest = async (req: { conversation: string; thread?: string; replyTo?: string }) => {
+  test('the destination is the core\'s: thread_ts only for a given thread, never derived from a message', async () => {
+    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
+    const dest = async (req: { conversation: string; thread?: string }) => {
       await adapter.placeDraft({ ...draft, ...req })
       return JSON.parse(api.callsTo('drafts.create').at(-1)?.params.destinations ?? '')
     }
     expect(await dest({ conversation: conv(CHANNEL), thread: msgRef(CHANNEL, '1700000050.000100') }))
       .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000050.000100' }])
-    expect(await dest({ conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000000.000100') }))
-      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000000.000100' }])
-    expect(await dest({ conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000100.000200') }))
-      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000050.000100' }])
-    expect(await dest({ conversation: conv(DM), replyTo: msgRef(DM, '1700000000.000100') })).toEqual([{ channel_id: DM }])
+    expect(await dest({ conversation: conv(CHANNEL) })).toEqual([{ channel_id: CHANNEL }])
+    expect(await dest({ conversation: conv(DM) })).toEqual([{ channel_id: DM }])
+    // No lookup of a message: the stored destination is where the draft goes.
+    expect(api.count('conversations.replies')).toBe(0)
+    expect(await adapter.placeDraft({ ...draft, conversation: conv(DM), thread: msgRef(CHANNEL, '1700000050.000100') }))
+      .toMatchObject({ ok: false, why: 'refused' })
   })
 
   test('attached_draft_exists → draft_exists (the person has a draft there)', async () => {
@@ -295,16 +290,12 @@ describe('placeDraft (6.2 Drafts, U11)', () => {
     }
   })
 
-  test('rate limits and network failures are transient; a missing source message is refused without drafts.create', async () => {
+  test('rate limits are transient and surely not placed; a lost answer is transient and unclear', async () => {
     const t = await started((a) => a.on('drafts.create', () => fetchError('ECONNRESET')))
-    expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient' })
+    expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient', unclear: true })
     const r = await started((a) => a.on('drafts.create', () => new Response('{}', { status: 429, headers: { 'retry-after': '1' } })))
-    expect(await r.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient' })
+    expect(await r.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient', unclear: false })
     expect(r.api.count('drafts.create')).toBe(3)
-    const gone = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')).on('conversations.replies', { ok: true, messages: [] }))
-    expect(await gone.adapter.placeDraft({ ...draft, conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000000.000100') }))
-      .toMatchObject({ ok: false, why: 'refused' })
-    expect(gone.api.count('drafts.create')).toBe(0)
   })
 
   test('never calls drafts.update, drafts.delete, drafts.info or drafts.list (create only with a user token)', async () => {

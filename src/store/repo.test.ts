@@ -61,7 +61,7 @@ describe('meta', () => {
     repo.meta.set('k', 'v1')
     repo.meta.set('k', 'v2')
     expect(repo.meta.get('k')).toBe('v2')
-    expect(repo.meta.get('schema_version')).toBe('2')
+    expect(repo.meta.get('schema_version')).toBe('3')
   })
 })
 
@@ -482,13 +482,13 @@ describe('drafts (15.4)', () => {
     id, platform: 'slack', conversation: DM, thread: null, replyTo: m(DM, 1), text: 'reply',
     files: [], state: 'pending', why: 'tier draft for DM', origin: { kind: 'wake', wakeId: 'w_a' },
     sessionId: 's1', delivery: 'queued', slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0,
-    nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: T0, ...over,
+    maybePlaced: false, nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null, createdAt: T0, ...over,
   })
 
   test('insert and get round-trip, including files, origin and delivery fields', () => {
     const d = draft('d_aaaaaaaa', {
       files: ['/tmp/a.png'], origin: { kind: 'other', detail: 'peer' }, delivery: 'blocked_existing_draft',
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', attempts: 2, nextAttemptAt: T0 + 900_000, deliveryError: 'x',
+      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', attempts: 2, maybePlaced: true, nextAttemptAt: T0 + 900_000, deliveryError: 'x',
     })
     repo.drafts.insert(d)
     expect(repo.drafts.get('d_aaaaaaaa')).toEqual({ ...d, updatedAt: T0 })

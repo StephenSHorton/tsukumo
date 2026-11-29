@@ -142,6 +142,8 @@ class CoreEngineImpl implements CoreEngine {
   private snapshots = new Map<string, Map<string, string>>()
   private readonly accountState = new Map<string, AccountState>()
   private readonly downSnapshots = new Map<string, Map<string, string>>()
+  /** Catch-ups running per workspace (start-up and gaps can overlap); drafts wait for them (7.5 step 9). */
+  private readonly catchingUp = new Map<string, number>()
   private readonly warnings = new Set<string>()
   /** Workspace → what its last catch-up could not do (7.5 step 10). */
   private readonly catchupFailures = new Map<string, string>()
@@ -181,7 +183,8 @@ class CoreEngineImpl implements CoreEngine {
     this.desk = new DraftDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
       adapterFor: (ref) => this.adapterFor(ref),
-      accountUp: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up',
+      ready: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up'
+        && !this.downSnapshots.has(workspace) && !this.catchingUp.has(workspace),
       conversation: (ref) => this.conversationRow(ref),
       withLock: (conversation, fn) => this.withLock(conversation, fn),
       emit: (e) => this.emit(e),
@@ -237,9 +240,25 @@ class CoreEngineImpl implements CoreEngine {
     this.repo.accounts.upsert({ ...account, connectedAt: this.now(), lastEventAt: prev?.lastEventAt ?? null })
     const snapshot = this.snapshots.get(account.workspace) ?? this.repo.conversations.snapshotWatermarks(account.workspace)
     // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5), then drafts never placed go out (15.5).
-    this.track(this.recoverUnknownPosts(adapter).then(() => this.catchUp(adapter, snapshot)).finally(() => this.desk.deliverQueued(account.workspace)))
+    this.track(this.caughtUpThen(account.workspace, this.recoverUnknownPosts(adapter).then(() => this.catchUp(adapter, snapshot))))
     // Items of this workspace that waited for its adapter can go out now.
     this.pump()
+  }
+
+  /**
+   * Holds draft placement in `workspace` while `catchUp` runs; then places
+   * what waited (7.5 step 9, 15.5). Counted at once, so a timer firing before
+   * the catch-up's first read already waits.
+   */
+  private caughtUpThen(workspace: string, catchUp: Promise<void>): Promise<void> {
+    this.catchingUp.set(workspace, (this.catchingUp.get(workspace) ?? 0) + 1)
+    return catchUp.finally(() => {
+      const left = (this.catchingUp.get(workspace) ?? 1) - 1
+      if (left > 0) this.catchingUp.set(workspace, left)
+      else this.catchingUp.delete(workspace)
+      if (left <= 0) this.desk.deliverQueued(workspace)
+      this.scheduleTimers()
+    })
   }
 
   /** Failed adapter starts whose backoff is over. */
@@ -332,7 +351,7 @@ class CoreEngineImpl implements CoreEngine {
       case 'gap': {
         const snapshot = this.downSnapshots.get(ev.workspace) ?? this.repo.conversations.snapshotWatermarks(ev.workspace)
         this.downSnapshots.delete(ev.workspace)
-        this.track(this.catchUp(adapter, snapshot).finally(() => this.desk.deliverQueued(ev.workspace)))
+        this.track(this.caughtUpThen(ev.workspace, this.catchUp(adapter, snapshot)))
         return
       }
       case 'message':
@@ -965,6 +984,10 @@ class CoreEngineImpl implements CoreEngine {
         return result('refused', tier, d.why === 'draft_waiting' ? "draft_waiting: a draft is already waiting there; it can't be changed" : d.why)
       }
       if (d.result === 'queued_draft') {
+        // The draft goes exactly where the row says (15.5): with the replied-to message unreadable, that is unknown.
+        if (replyTo !== null && source === null && req.thread === undefined) {
+          return result('refused', tier, 'draft_not_placed: the message being answered could not be read, so the thread for the draft is unknown; nothing was placed or posted. Try again, or pass thread')
+        }
         const created = this.desk.create({
           platform: conversation.platform, conversation: conversation.ref, thread, replyTo, text: req.text, files,
           why: d.why, origin, sessionId: req.sessionId,
@@ -1344,7 +1367,8 @@ function draftOutcome(d: DraftRow, why: string, where: string): { status: SendRe
     case 'blocked_existing_draft':
       return { status: 'queued_draft', why: `${why}; not placed yet: the person already has a draft or a half-typed message in ${where}. It goes into their message box after they next send there` }
     default:
-      return { status: 'queued_draft', why: `${why}; not placed yet: Slack did not take it (${d.deliveryError ?? 'not connected'}); retrying` }
+      if (d.attempts === 0) return { status: 'queued_draft', why: `${why}; not placed yet: it goes into the person's Slack message box for ${where} once Slack is connected and caught up` }
+      return { status: 'queued_draft', why: `${why}; not placed yet: Slack did not take it (${d.deliveryError ?? 'no answer'}); retrying` }
   }
 }
 

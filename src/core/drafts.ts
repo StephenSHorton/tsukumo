@@ -91,7 +91,12 @@ export interface DraftIO {
   now(): number
   log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
   adapterFor(ref: string): Adapter | undefined
-  accountUp(workspace: string): boolean
+  /**
+   * The account is up and caught up (no catch-up running or owed): only then
+   * is a placement attempted, so a send made while the router could not hear
+   * is seen before the same text goes back into the message box (7.5 step 9).
+   */
+  ready(workspace: string): boolean
   conversation(ref: string): Conversation | null
   /** The conversation's post mutex (6.1): every placement attempt runs under it. */
   withLock<T>(conversation: string, fn: () => Promise<T>): Promise<T>
@@ -131,7 +136,7 @@ export class DraftDesk {
     this.io.repo.drafts.insert({
       id, platform: d.platform, conversation: d.conversation, thread: d.thread, replyTo: d.replyTo, text: d.text,
       files: d.files, state: 'pending', why: d.why, origin: d.origin, sessionId: d.sessionId, delivery: 'queued',
-      slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0, nextAttemptAt: null, deliveryError: null,
+      slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null,
       sentRef: null, decidedBy: null, createdAt: this.io.now(),
     })
     if (d.replyTo !== null) this.io.inbox.move(d.replyTo, UNRESOLVED_STATES, 'drafted')
@@ -162,8 +167,8 @@ export class DraftDesk {
     if (d.replyTo !== null && this.sourceGone(d.replyTo)) return this.end(d, 'withdrawn', { decidedBy: 'source_deleted' })
     const adapter = this.io.adapterFor(d.conversation)
     const workspace = workspaceOf(d.conversation)
-    // Placed after the adapter is next up and caught up (deliverQueued).
-    if (!adapter || workspace === null || !this.io.accountUp(workspace)) return d.nextAttemptAt === null ? d : this.update(d, { nextAttemptAt: null })
+    // Left as it is: deliverQueued takes it once the adapter is up and caught up, the timer keeps its retry.
+    if (!adapter || workspace === null || !this.io.ready(workspace)) return d
     if (!adapter.placeDraft) return this.fail(d, `drafts are not supported on ${adapter.platform}`)
     // drafts.create takes uploaded file ids only; a text-only draft would drop them unseen.
     if (d.files.length > 0) return this.fail(d, 'files cannot be put in a Slack draft', false)
@@ -172,18 +177,19 @@ export class DraftDesk {
     if (others.some((o) => o.delivery === 'placed')) return this.blocked(d, 'another of our drafts is in that message box')
 
     const clientMsgId = d.clientMsgId ?? randomUUID()
-    const tried = this.update(d, { clientMsgId, attempts: d.attempts + 1 })
+    // Set before the call, so a crash mid-call counts as a call that may have landed.
+    const wasMaybe = d.maybePlaced
+    const tried = this.update(d, { clientMsgId, attempts: d.attempts + 1, maybePlaced: true })
     if (!tried) return this.get(id)
     d = tried
     this.placing.add(id)
     let r: DraftPlacement
     try {
       r = await adapter.placeDraft({
-        conversation: d.conversation, text: d.text, clientMsgId,
-        ...(d.thread !== null && { thread: d.thread }), ...(d.replyTo !== null && { replyTo: d.replyTo }),
+        conversation: d.conversation, text: d.text, clientMsgId, ...(d.thread !== null && { thread: d.thread }),
       })
     } catch (err) {
-      r = { ok: false, why: 'transient', detail: err instanceof Error ? err.message : String(err) }
+      r = { ok: false, why: 'transient', detail: err instanceof Error ? err.message : String(err), unclear: true }
     } finally {
       this.placing.delete(id)
     }
@@ -192,15 +198,21 @@ export class DraftDesk {
     if (r.ok) {
       return this.update(now, { delivery: 'placed', slackDraftId: r.draftId, placedAt: r.at, nextAttemptAt: null, deliveryError: null })
     }
-    if (r.why === 'draft_exists') return this.blocked(now, null)
+    // The block may be our own draft only if an earlier call may have landed.
+    if (r.why === 'draft_exists') return this.blocked(now, null, wasMaybe)
     if (r.why === 'refused') return this.fail(now, r.detail)
-    return this.update(now, { delivery: 'queued', nextAttemptAt: this.io.now() + retryDelay(now.attempts), deliveryError: r.detail })
+    return this.update(now, {
+      delivery: 'queued', maybePlaced: wasMaybe || r.unclear, nextAttemptAt: this.io.now() + retryDelay(now.attempts), deliveryError: r.detail,
+    })
   }
 
   /**
    * 15.7 for drafts: the person's post at a draft's destination (conversation
    * and thread; the top level for a top-level draft) resolves it. Only posts
    * newer than the draft count, so catch-up replaying older ones changes nothing.
+   * A draft not placed yet is resolved too (their post answers the item, and a
+   * later placement would put a stale draft in their message box), except one
+   * blocked by a draft surely theirs: their send emptied the box, so it goes in now.
    */
   personPosted(msg: ChatMessage): void {
     const thread = inThread(msg) ? msg.thread! : null
@@ -213,10 +225,14 @@ export class DraftDesk {
       if (msg.at <= d.createdAt) continue
       // An attempt whose answer was lost may have placed it after all.
       if (d.attempts > 0 && same) this.resolve(d, 'sent', msg.ref)
-      // Their send emptied the message box: try again now.
-      else if (d.delivery === 'blocked_existing_draft') {
+      // Blocked by their own draft, which their send emptied: try again now (once caught up).
+      else if (d.delivery === 'blocked_existing_draft' && !d.maybePlaced) {
         if (this.update(d, { nextAttemptAt: this.io.now() })) this.io.track(this.place(d.id))
-      } else if (d.attempts === 0) this.resolve(d, 'withdrawn', msg.ref)
+      }
+      // Never tried: nothing of ours reached Slack.
+      else if (d.attempts === 0) this.resolve(d, 'withdrawn', msg.ref)
+      // Tried, maybe placed (a lost answer, or a block that may be our own draft): they answered it their way.
+      else this.resolve(d, 'replaced', msg.ref)
     }
   }
 
@@ -227,28 +243,39 @@ export class DraftDesk {
     if (gone) this.changed(gone)
   }
 
-  /** Starts every placement retry that is due (15.5). */
+  /** Starts every placement retry that is due, in workspaces up and caught up (15.5). */
   retryDue(now: number): void {
-    for (const d of this.io.repo.drafts.list('pending')) {
-      if (awaitingPlacement(d) && !this.placing.has(d.id) && d.nextAttemptAt !== null && d.nextAttemptAt <= now) {
-        this.io.track(this.place(d.id))
-      }
-    }
+    for (const d of this.timed()) if (d.nextAttemptAt! <= now) this.io.track(this.place(d.id))
   }
 
-  /** When the next placement retry is due, or null. */
+  /**
+   * When the next placement retry is due, or null. Workspaces not ready are
+   * left out (deliverQueued takes theirs), so an overdue retry there never
+   * keeps the timer firing.
+   */
   nextRetryAt(): number | null {
-    const due = this.io.repo.drafts.list('pending')
-      .filter((d) => awaitingPlacement(d) && !this.placing.has(d.id) && d.nextAttemptAt !== null)
-      .map((d) => d.nextAttemptAt!)
+    const due = this.timed().map((d) => d.nextAttemptAt!)
     return due.length > 0 ? Math.min(...due) : null
   }
 
-  /** After a workspace is up and caught up (7.5 step 9): drafts never placed and not waiting on a retry. */
+  /**
+   * After a workspace is up and caught up (7.5 step 9): drafts never placed,
+   * and retries that fell due (or were held) while it was not ready.
+   */
   deliverQueued(workspace: string): void {
+    const now = this.io.now()
     for (const d of this.io.repo.drafts.list('pending')) {
-      if (d.delivery === 'queued' && d.nextAttemptAt === null && workspaceOf(d.conversation) === workspace) this.io.track(this.place(d.id))
+      if (!awaitingPlacement(d) || this.placing.has(d.id) || workspaceOf(d.conversation) !== workspace) continue
+      if (d.nextAttemptAt === null || d.nextAttemptAt <= now) this.io.track(this.place(d.id))
     }
+  }
+
+  /** Drafts waiting on a placement retry, in workspaces up and caught up. */
+  private timed(): DraftRow[] {
+    return this.io.repo.drafts.list('pending').filter((d) => {
+      const ws = workspaceOf(d.conversation)
+      return awaitingPlacement(d) && !this.placing.has(d.id) && d.nextAttemptAt !== null && ws !== null && this.io.ready(ws)
+    })
   }
 
   view(d: DraftRow): DraftView {
@@ -274,8 +301,10 @@ export class DraftDesk {
     this.io.track(this.io.clearWorking(d.replyTo))
   }
 
-  private blocked(d: DraftRow, detail: string | null): DraftRow | null {
-    return this.update(d, { delivery: 'blocked_existing_draft', nextAttemptAt: this.io.now() + retryDelay(d.attempts), deliveryError: detail })
+  private blocked(d: DraftRow, detail: string | null, maybePlaced = d.maybePlaced): DraftRow | null {
+    return this.update(d, {
+      delivery: 'blocked_existing_draft', maybePlaced, nextAttemptAt: this.io.now() + retryDelay(d.attempts), deliveryError: detail,
+    })
   }
 
   /** Slack refused it for good: failed, a warning naming why, and the item back where it can be seen (15.5). */
