@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ThreadRow } from '../store/repo-api.ts'
-import { answeredInCatchup, messageIdAt, planCatchup } from './catchup.ts'
+import { answeredInCatchup, messageIdAt, messageIdMs, planCatchup } from './catchup.ts'
 import type { ChatMessage, ConversationKind } from './types.ts'
 
 const WS = 'slack:T0123ABCD'
@@ -88,5 +88,13 @@ describe('answeredInCatchup (7.5 step 5)', () => {
     expect(answeredInCatchup([mention, laterTop]).has(mention.ref)).toBe(false)
     const inItsThread = m(CHAN, 'channel', { thread: mention.ref, fromSelf: true })
     expect(answeredInCatchup([mention, inItsThread]).has(mention.ref)).toBe(true)
+  })
+})
+
+describe('messageIdMs (7.5 step 3)', () => {
+  test('inverts messageIdAt on both platforms, to the second on Slack', () => {
+    expect(messageIdMs('slack', messageIdAt('slack', NOW + 999))).toBe(NOW)
+    expect(messageIdMs('slack', '1700000000.123456')).toBe(1_700_000_000_123)
+    expect(messageIdMs('discord', messageIdAt('discord', NOW))).toBe(NOW)
   })
 })

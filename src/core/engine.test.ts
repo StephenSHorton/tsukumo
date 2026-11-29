@@ -3,9 +3,9 @@ import { rmSync } from 'node:fs'
 import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
-import { CATCHUP_READ_LIMIT } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
-  ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, type Harness,
+  ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
 } from './engine.testkit.ts'
 
 let h: Harness
@@ -1413,6 +1413,94 @@ describe('catch-up (7.5)', () => {
     expect([2, 3].map((n) => y.repo.inbox.get(ref(DM, n))?.state)).toEqual(['queued', 'queued'])
     expect(y.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
     h = y
+  })
+
+  /** A fake that records which conversations history() read. */
+  class Recording extends FakeAdapter {
+    readonly historyOf: string[] = []
+    override async *history(c: string, o: { oldest?: string; limit: number }) {
+      this.historyOf.push(c)
+      yield* super.history(c, o)
+    }
+  }
+
+  /** DM quiet since message 1, GDM active right before the stop (message 5000), CHAN with no watermark. */
+  function searchSetup(): { x: Harness; adapter: Recording } {
+    const adapter = new Recording(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    x.repo.messages.upsertWithWatermark({ msg: msg(GDM, 5_000), author: 'other', via: 'live', conversation: conv(GDM), dedupeKey: 'g5000' })
+    return { x, adapter }
+  }
+
+  test('7.5 step 3: only conversations search names, ones active at the stop, and tracked threads are read; the search starts at the earliest read', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map([[CHAN, ts(6_000)], [DM, ts(1)]]))
+    x.repo.threads.note(ref(DM, 1), DM, { personIn: true, lastReplyAt: T0 - 1 })
+    adapter.seedMessage(msg(CHAN, 6_000))
+    adapter.seedMessage(msg(DM, 7_000, { threadN: 1 }))
+    await x.start()
+    // DM: search's newest there is not after its watermark, so only its tracked thread is read.
+    expect(adapter.historyOf.sort()).toEqual([CHAN, GDM].sort())
+    expect(adapter.calls.replies).toBeGreaterThanOrEqual(1)
+    expect(x.repo.inbox.get(ref(DM, 7_000))?.state).toBe('queued')
+    expect(x.repo.messages.get(ref(CHAN, 6_000))).not.toBeNull()
+    // Since the earliest start: CHAN has no watermark, so the lookback floor.
+    expect(adapter.searches[0]).toBe(T0 - 24 * 3_600_000 - (T0 % 1000))
+    // The second search (index lag) came after the settle wait, and named nothing new.
+    expect(adapter.searches).toHaveLength(2)
+    expect(x.sleeps).toContain(SEARCH_SETTLE_MS)
+    expect(x.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
+    const st = await x.data({ op: 'status', sessionId: ASSISTANT })
+    expect(st.accounts[0]!.catchup).toEqual({ done: 3, total: 3 })
+  })
+
+  test('7.5 step 3: a conversation with an open inbox item or a pending draft is read although search does not name it', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map())
+    x.repo.inbox.insert({
+      ref: ref(DM, 1), conversation: DM, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null, deferUntil: null,
+      note: null, overdueNotified: false, createdAt: T0 - 1,
+    })
+    await x.start()
+    expect(adapter.historyOf.sort()).toEqual([DM, GDM].sort())
+  })
+
+  test('7.5 step 3, index lag: a conversation only the second search names is read then', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.seedMessage(msg(DM, 8_000))
+    adapter.scriptSearch((_since, n) => (n === 1 ? new Map() : new Map([[DM, ts(8_000)]])))
+    await x.start()
+    expect(adapter.historyOf).toEqual([GDM, DM])
+    expect(x.repo.inbox.get(ref(DM, 8_000))?.state).toBe('queued')
+    const st = await x.data({ op: 'status', sessionId: ASSISTANT })
+    expect(st.accounts[0]!.catchup).toEqual({ done: 2, total: 2 })
+  })
+
+  test('7.5 step 3: a search that fails falls back to reading every listed conversation, and says so in the log', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new RateLimited(30_000))
+    await x.start()
+    expect(adapter.historyOf.sort()).toEqual([CHAN, DM, GDM].sort())
+    expect(adapter.searches).toHaveLength(1)
+  })
+
+  test('7.5 step 3: stopped before the second search, every skipped conversation keeps its marker for the next run', async () => {
+    const adapter = new (class extends Recording {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        yield* super.history(c, o)
+        // The router stops once the first batch (GDM) is read, during the settle wait.
+        void x.engine.stop()
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    x.repo.messages.upsertWithWatermark({ msg: msg(GDM, 5_000), author: 'other', via: 'live', conversation: conv(GDM), dedupeKey: 'g5000' })
+    adapter.scriptSearch(() => new Map())
+    await x.start()
+    expect(adapter.historyOf).toEqual([GDM])
+    expect(adapter.searches).toHaveLength(1)
+    expect(Object.keys(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!)).sort()).toEqual([CHAN, DM].sort())
   })
 
   test('R3: a crash between receipt and storage leaves the watermark behind; the restart catches the message', async () => {

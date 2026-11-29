@@ -34,6 +34,8 @@ export interface Conversation {
   /** Display name: "#general", "DM with Alice", "Alice, Bob". Untrusted text. */
   name: string
   memberCount?: number
+  /** The listing could not name it without a call (a Slack DM): resolved on use (6.2 Names); a stored name is kept. */
+  namePending?: boolean
 }
 
 export interface Attachment { name: string; mime?: string; size?: number; url?: string; id?: string }

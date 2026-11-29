@@ -68,6 +68,21 @@ export class FakeAdapter implements Adapter {
     this.messages.set(m.ref, m)
   }
 
+  /** Search's answer (7.5 step 3); until scripted the fake has no search, as Discord. */
+  changedSince?: (since: number) => Promise<Map<string, string>>
+  /** Every `since` changedSince was asked for. */
+  readonly searches: number[] = []
+
+  /** Gives the fake a search: conversation ref → newest message id, or a throw. */
+  scriptSearch(answer: (since: number, n: number) => Map<string, string> | Error): void {
+    this.changedSince = async (since) => {
+      this.searches.push(since)
+      const a = answer(since, this.searches.length)
+      if (a instanceof Error) throw a
+      return a
+    }
+  }
+
   /** Scripts the next post() calls, in order. Unscripted posts succeed at once. */
   scriptPost(s: PostScript): void {
     this.scripts.push(s)

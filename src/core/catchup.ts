@@ -6,7 +6,8 @@
 import type { Adapter } from '../adapters/adapter.ts'
 import { AuthRevoked, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import type { Repo, ThreadRow } from '../store/repo-api.ts'
-import { compareMessageRefs, parseRef } from './refs.ts'
+import { OPEN_STATES } from './inbox.ts'
+import { compareMessageIds, compareMessageRefs, parseRef, workspaceOf } from './refs.ts'
 import type { ChatMessage, ConversationKind, Platform } from './types.ts'
 
 /** DMs first: they are the most likely to be waiting on the person (7.5 step 3). */
@@ -199,6 +200,8 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const platform = adapter.platform
   const now = io.now()
   const lookbackMs = io.repo.settings.get('catchupHours') * HOUR_MS
+  // Before the first await: a draft check running beside catch-up may resolve these (7.5 step 3).
+  const always = waitingConversations(io.repo, ws)
   io.failed(ws, null)
   const from = seedPending(io.repo, platform, ws, snapshot)
   const listed = await untilDone(io, 'listConversations', () => adapter.listConversations())
@@ -208,38 +211,127 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   }
   const conversations = listed.value
   for (const c of conversations) io.repo.conversations.upsert(c, io.now())
-  const plan = planCatchup({
+  const full = planCatchup({
     platform, conversations, snapshot: new Map(Object.entries(from)), now,
     activeThreads: io.repo.threads.listActive(now - TRACKED_THREAD_MS), lookbackMs,
   })
-  // One marker per history read, at the read's own start (so a finished read clears it); a
+  // One marker per listed conversation, at its read's own start (so a finished read clears it); a
   // conversation no longer listed (left, archived, the self-DM) has nothing to read.
   const starts = new Map<string, string>()
-  for (const read of plan) if (read.kind === 'history') starts.set(read.conversation, read.oldest)
+  for (const read of full) if (read.kind === 'history') starts.set(read.conversation, read.oldest)
   writePending(io.repo, ws, Object.fromEntries(starts))
-  const left = new Map<string, number>()
-  for (const read of plan) left.set(read.conversation, (left.get(read.conversation) ?? 0) + 1)
-  const failedIn = new Set<string>()
-  let done = 0
-  io.progress(ws, 0, plan.length)
-  for (const read of plan) {
-    const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
-    if (r.outcome === 'stopped') return
-    if (r.outcome === 'auth') {
-      io.log('error', 'catch-up stopped: the token was refused', { workspace: ws })
-      io.failed(ws, 'stopped: the token was refused')
-      return
+
+  const searchedAt = io.now()
+  const changed = await changedSince(io, adapter, starts)
+  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot))
+  const run = new CatchupRun(io, adapter, starts)
+  const ended = await run.reads(first)
+  if (ended || changed === null) return
+  // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
+  await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
+  if (io.stopped()) return
+  const again = await changedSince(io, adapter, starts)
+  const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
+  const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
+  if (await run.reads(late)) return
+  // Neither search names the rest: nothing changed there since its start.
+  for (const r of unread) if (!late.includes(r)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
+}
+
+/** Waits after the first search before the second (7.5 step 3, index lag). */
+export const SEARCH_SETTLE_MS = 5 * 60_000
+/** A conversation whose watermark is this close to the newest one was active when the router stopped (7.5 step 3). */
+const ACTIVE_AT_STOP_MS = 10 * 60_000
+
+/** Conversations with an open inbox item or a pending draft: always read (7.5 step 3). */
+function waitingConversations(repo: Repo, workspace: string): Set<string> {
+  const out = new Set<string>()
+  for (const i of repo.inbox.listByState([...OPEN_STATES])) if (workspaceOf(i.conversation) === workspace) out.add(i.conversation)
+  for (const d of repo.drafts.list('pending')) if (workspaceOf(d.conversation) === workspace) out.add(d.conversation)
+  return out
+}
+
+/** Epoch ms of a message id (the inverse of messageIdAt, to the platform's precision). */
+export function messageIdMs(platform: Platform, id: string): number {
+  if (platform === 'slack') return Math.floor(Number(id) * 1000)
+  return Number(BigInt(id) >> 22n) + 1_420_070_400_000
+}
+
+/**
+ * The adapter's changed conversations since the earliest read start, or
+ * null (read every listed one) when it has no search or the search failed.
+ */
+async function changedSince(io: CatchupIO, adapter: Adapter, starts: ReadonlyMap<string, string>): Promise<Map<string, string> | null> {
+  if (!adapter.changedSince || starts.size === 0) return null
+  const since = Math.min(...[...starts.values()].map((id) => messageIdMs(adapter.platform, id)))
+  try {
+    return await adapter.changedSince(since)
+  } catch (err) {
+    io.log('warn', 'catch-up search failed; reading every listed conversation', { workspace: adapter.account.workspace, err })
+    return null
+  }
+}
+
+function newerThanStart(platform: Platform, conversation: string, starts: ReadonlyMap<string, string>, changed: ReadonlyMap<string, string>): boolean {
+  const newest = changed.get(conversation)
+  const start = starts.get(conversation)
+  return newest !== undefined && start !== undefined && compareMessageIds(platform, newest, start) > 0
+}
+
+/** 7.5 step 3: read when search shows a newer message, something waits there, or it was active when the router stopped. */
+function pick(
+  platform: Platform, conversation: string, starts: ReadonlyMap<string, string>, changed: ReadonlyMap<string, string>,
+  always: ReadonlySet<string>, snapshot: ReadonlyMap<string, string>,
+): boolean {
+  if (always.has(conversation) || newerThanStart(platform, conversation, starts, changed)) return true
+  const mark = snapshot.get(conversation)
+  if (mark === undefined) return false
+  const newest = Math.max(...[...snapshot.values()].map((id) => messageIdMs(platform, id)))
+  return messageIdMs(platform, mark) >= newest - ACTIVE_AT_STOP_MS
+}
+
+/** The reads of one catch-up run, in one or two batches (7.5 step 3), with progress and pending markers. */
+class CatchupRun {
+  readonly historyRead = new Set<string>()
+  private readonly failedIn = new Set<string>()
+  private done = 0
+  private total = 0
+
+  constructor(private readonly io: CatchupIO, private readonly adapter: Adapter, private readonly starts: ReadonlyMap<string, string>) {}
+
+  /** True when the run must end (stopped, or the token was refused). */
+  async reads(plan: readonly CatchupRead[]): Promise<boolean> {
+    const { io, adapter } = this
+    const ws = adapter.account.workspace
+    const left = new Map<string, number>()
+    for (const read of plan) left.set(read.conversation, (left.get(read.conversation) ?? 0) + 1)
+    const withHistory = new Set(plan.filter((r) => r.kind === 'history').map((r) => r.conversation))
+    this.total += plan.length
+    io.progress(ws, this.done, this.total)
+    for (const read of plan) {
+      const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
+      if (r.outcome === 'stopped') return true
+      if (r.outcome === 'auth') {
+        io.log('error', 'catch-up stopped: the token was refused', { workspace: ws })
+        io.failed(ws, 'stopped: the token was refused')
+        return true
+      }
+      if (read.kind === 'history') this.historyRead.add(read.conversation)
+      if (r.outcome === 'failed') {
+        this.failedIn.add(read.conversation)
+        io.failed(ws, `could not read ${this.failedIn.size} ${this.failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
+      }
+      const remaining = left.get(read.conversation)! - 1
+      left.set(read.conversation, remaining)
+      const start = this.starts.get(read.conversation)
+      // Only a conversation whose history was read here: a tracked thread's replies alone leave its span unread.
+      if (remaining === 0 && withHistory.has(read.conversation) && start !== undefined && !this.failedIn.has(read.conversation)) {
+        clearPending(io.repo, adapter.platform, ws, read.conversation, start)
+      }
+      // A failed read is not done: status shows it short, beside the warning saying why.
+      if (r.outcome !== 'failed') io.progress(ws, ++this.done, this.total)
     }
-    if (r.outcome === 'failed') {
-      failedIn.add(read.conversation)
-      io.failed(ws, `could not read ${failedIn.size} ${failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
-    }
-    const remaining = left.get(read.conversation)! - 1
-    left.set(read.conversation, remaining)
-    const start = starts.get(read.conversation)
-    if (remaining === 0 && start !== undefined && !failedIn.has(read.conversation)) clearPending(io.repo, platform, ws, read.conversation, start)
-    // A failed read is not done: status shows it short, beside the warning saying why.
-    if (r.outcome !== 'failed') io.progress(ws, ++done, plan.length)
+    return false
   }
 }
 

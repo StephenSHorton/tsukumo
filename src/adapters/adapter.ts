@@ -99,7 +99,16 @@ export interface Adapter {
   /** Discord only. */
   typing?(conversation: string, on: boolean): Promise<void>
 
+  /** Every conversation the person is in, with no per-conversation call: a name that needs one is `namePending` (6.2 Names). */
   listConversations(): Promise<Conversation[]>
+  /** Slack: display names for conversations listed `namePending` (a DM's other person), resolved on use and cached. */
+  conversationNames?(refs: readonly string[]): Promise<Map<string, string>>
+  /**
+   * Slack: conversation ref → newest message id, for every conversation with
+   * a message after `since` (epoch ms) that search can see (7.5 step 3).
+   * Throws when it cannot say for sure (an error, a 429, too many pages).
+   */
+  changedSince?(since: number): Promise<Map<string, string>>
   /** `oldest` is a message id (ts or snowflake), exclusive. */
   history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage>
   /** `thread` is the root ref; yields the root and its replies. */
