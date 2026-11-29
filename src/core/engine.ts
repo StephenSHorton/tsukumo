@@ -13,14 +13,14 @@ import {
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
 import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
-import { runCatchup } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, readAfter, runCatchup } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide } from './gate.ts'
 import { Inbox, OPEN_STATES, randomBase32, UNRESOLVED_STATES } from './inbox.ts'
 import { type DetachGrace, nextDueAt, runDueTimers } from './inbox-timers.ts'
 import { resolveTier } from './policy.ts'
-import { compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
+import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type {
   Account, ChatMessage, Classified, ClassifyContext, ConnectionState, Conversation, GateInput, NormalizedEvent,
   SettingKey, Settings, Tier,
@@ -142,8 +142,10 @@ class CoreEngineImpl implements CoreEngine {
   private snapshots = new Map<string, Map<string, string>>()
   private readonly accountState = new Map<string, AccountState>()
   private readonly downSnapshots = new Map<string, Map<string, string>>()
-  /** Catch-ups running per workspace (start-up and gaps can overlap); drafts wait for them (7.5 step 9). */
+  /** Catch-ups running per workspace (start-up and gaps can overlap); drafts placed meanwhile check their destination (15.5). */
   private readonly catchingUp = new Map<string, number>()
+  /** Workspaces whose start-up lookup of `unknown` posts is done: drafts are placed only there (15.5 Not ready). */
+  private readonly recovered = new Set<string>()
   private readonly warnings = new Set<string>()
   /** Workspace → what its last catch-up could not do (7.5 step 10). */
   private readonly catchupFailures = new Map<string, string>()
@@ -183,8 +185,9 @@ class CoreEngineImpl implements CoreEngine {
     this.desk = new DraftDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
       adapterFor: (ref) => this.adapterFor(ref),
-      ready: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up'
-        && !this.downSnapshots.has(workspace) && !this.catchingUp.has(workspace),
+      ready: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up' && this.recovered.has(workspace),
+      caughtUp: (workspace) => !this.downSnapshots.has(workspace) && !this.catchingUp.has(workspace),
+      checkDestination: (d) => this.checkDestination(d),
       conversation: (ref) => this.conversationRow(ref),
       withLock: (conversation, fn) => this.withLock(conversation, fn),
       emit: (e) => this.emit(e),
@@ -239,16 +242,27 @@ class CoreEngineImpl implements CoreEngine {
     const prev = this.repo.accounts.get(account.workspace)
     this.repo.accounts.upsert({ ...account, connectedAt: this.now(), lastEventAt: prev?.lastEventAt ?? null })
     const snapshot = this.snapshots.get(account.workspace) ?? this.repo.conversations.snapshotWatermarks(account.workspace)
-    // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5), then drafts never placed go out (15.5).
-    this.track(this.caughtUpThen(account.workspace, this.recoverUnknownPosts(adapter).then(() => this.catchUp(adapter, snapshot))))
+    // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5). Drafts go out
+    // beside it, each after a check of its own destination (15.5), once no post of ours is unclear.
+    const ws = account.workspace
+    this.track(this.caughtUpThen(ws, this.recoverUnknownPosts(adapter)
+      .catch((err: unknown) => this.log('warn', 'lookup of unclear posts failed', { err }))
+      .then(() => {
+        // Catch-up takes the conversations it must read before any draft check can resolve one (7.5 step 3).
+        const catchUp = this.catchUp(adapter, snapshot)
+        this.recovered.add(ws)
+        this.desk.deliverQueued(ws)
+        this.scheduleTimers()
+        return catchUp
+      })))
     // Items of this workspace that waited for its adapter can go out now.
     this.pump()
   }
 
   /**
-   * Holds draft placement in `workspace` while `catchUp` runs; then places
-   * what waited (7.5 step 9, 15.5). Counted at once, so a timer firing before
-   * the catch-up's first read already waits.
+   * Marks `workspace` not caught up while `catchUp` runs, so drafts placed
+   * meanwhile check their destination first; then places what still waits
+   * (15.5). Counted at once, so a timer firing before the first read checks too.
    */
   private caughtUpThen(workspace: string, catchUp: Promise<void>): Promise<void> {
     this.catchingUp.set(workspace, (this.catchingUp.get(workspace) ?? 0) + 1)
@@ -498,6 +512,38 @@ class CoreEngineImpl implements CoreEngine {
       kind: conversation.kind, ...(senderId !== undefined && { senderId }),
     })
     return r?.tier ?? 'draft'
+  }
+
+  /**
+   * 15.5 Not caught up: the draft's own destination, read now, from the
+   * earlier of its conversation's watermark and its creation; the person's
+   * posts there go through 15.7. Not stored: catch-up stores them, so the
+   * watermark never passes a span it has not read. The caller holds the mutex,
+   * so our own posts there are recorded and live self events wait.
+   */
+  private async checkDestination(d: DraftRow): Promise<boolean> {
+    const adapter = this.adapterFor(d.conversation)
+    if (!adapter) return false
+    const unclear = this.repo.agentPosts.listByState('unknown').concat(this.repo.agentPosts.listByState('posting'))
+    if (unclear.some((p) => p.conversation === d.conversation)) return false
+    const created = messageIdAt(adapter.platform, d.createdAt)
+    const mark = this.repo.conversations.get(d.conversation)?.watermark ?? null
+    const oldest = mark !== null && compareMessageIds(adapter.platform, mark, created) < 0 ? mark : created
+    const limit = CATCHUP_READ_LIMIT
+    let found: ChatMessage[]
+    try {
+      found = await readAfter((from) => (d.thread !== null
+        ? adapter.replies(d.thread, { oldest: from, limit })
+        : adapter.history(d.conversation, { oldest: from, limit })), oldest)
+    } catch (err) {
+      this.log('warn', 'draft destination check failed; the draft waits for its retry', { draft: d.id, err })
+      return false
+    }
+    const posts = found
+      .filter((m) => m.fromSelf && m.conversation === d.conversation && m.conversationKind !== 'self_dm' && this.repo.agentPosts.byRef(m.ref) === null)
+      .sort((a, b) => a.at - b.at || compareMessageRefs(a.ref, b.ref))
+    for (const m of posts) this.personPosted(m)
+    return true
   }
 
   /** 15.7: the person posted. It resolves the draft waiting there (U11) and answers items in its scope. */
@@ -1367,7 +1413,7 @@ function draftOutcome(d: DraftRow, why: string, where: string): { status: SendRe
     case 'blocked_existing_draft':
       return { status: 'queued_draft', why: `${why}; not placed yet: the person already has a draft or a half-typed message in ${where}. It goes into their message box after they next send there` }
     default:
-      if (d.attempts === 0) return { status: 'queued_draft', why: `${why}; not placed yet: it goes into the person's Slack message box for ${where} once Slack is connected and caught up` }
+      if (d.attempts === 0) return { status: 'queued_draft', why: `${why}; not placed yet: it goes into the person's Slack message box for ${where} once Slack is connected` }
       return { status: 'queued_draft', why: `${why}; not placed yet: Slack did not take it (${d.deliveryError ?? 'no answer'}); retrying` }
   }
 }

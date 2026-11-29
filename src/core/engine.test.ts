@@ -754,7 +754,7 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
-  test('7.5 step 9: the person answered while the router was down: catch-up runs first, so the old draft is withdrawn, not placed', async () => {
+  test('7.5 step 9: the person answered while the router was down: the draft\'s destination check sees it, so the old draft is withdrawn, not placed', async () => {
     legacy('d_LEGACY01')
     h.adapter.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }))
     const again = await crashAndRestart()
@@ -763,7 +763,7 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
-  test('7.5 step 9: an overdue retry at start waits for catch-up, so a send made while the router was down resolves it, not a duplicate', async () => {
+  test('15.5 Not caught up: an overdue retry at start checks its destination first, so a send made while the router was down resolves it, not a duplicate', async () => {
     h.repo.drafts.insert({
       id: 'd_RETRY001', platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'Sounds good, see you then', files: [],
       state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
@@ -773,12 +773,104 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     h.adapter.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'Sounds good, see you then' }))
     const again = harness({ dir: h.dir, adapter: h.adapter })
     await again.engine.start()
-    // The overdue timer fires before catch-up has read anything.
-    expect(again.timer === null || again.timer.at > again.clock.t).toBe(true)
     again.engine.runTimers()
     await again.engine.idle()
     expect(again.repo.drafts.get('d_RETRY001')).toMatchObject({ state: 'sent', sentRef: ref(DM, LATER) })
     expect(h.adapter.draftCalls).toHaveLength(0)
+    again.repo.close()
+  })
+
+  /** The fake adapter, with a conversation listing (so the whole catch-up) held until `release()`. */
+  class SlowCatchup extends FakeAdapter {
+    private readonly gate = Promise.withResolvers<void>()
+    release(): void {
+      this.gate.resolve()
+    }
+    override async listConversations() {
+      await this.gate.promise
+      return super.listConversations()
+    }
+  }
+
+  /** Lets background work run until `done()` holds (no timers: the fake adapter answers at once). */
+  async function until(done: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(0)
+  }
+
+  test('15.5: a queued draft is placed at start without waiting for a slow catch-up; its check reads only its own conversation', async () => {
+    legacy('d_LEGACY01')
+    const slow = new SlowCatchup(account)
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => slow.draftCalls.length > 0)
+    expect(slow.draftCalls.map((c) => c.text)).toEqual(['old draft'])
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'placed', attempts: 1 })
+    // Catch-up is still held at its listing.
+    expect(slow.calls).toMatchObject({ history: 1, replies: 0, listConversations: 0 })
+    const st = await again.engine.op({ op: 'status', sessionId: ASSISTANT })
+    expect(st.ok && st.data.accounts[0]!.catchup).toBeUndefined()
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
+  test('15.5: during a slow catch-up, the person\'s post found by the check resolves the draft (not placed) and is not stored', async () => {
+    legacy('d_LEGACY01')
+    const slow = new SlowCatchup(account)
+    slow.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }))
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => again.repo.drafts.get('d_LEGACY01')!.state !== 'pending')
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person', sentRef: null })
+    expect(slow.draftCalls).toHaveLength(0)
+    // The watermark stays behind: catch-up stores it, from the span it has not read yet.
+    expect(again.repo.messages.get(ref(DM, LATER))).toBeNull()
+    slow.release()
+    await again.engine.idle()
+    expect(again.repo.messages.get(ref(DM, LATER))!.via).toBe('catchup')
+    again.repo.close()
+  })
+
+  test('15.5: a thread draft\'s check reads that thread; a placed-maybe retry matched there is sent', async () => {
+    h.repo.drafts.insert({
+      id: 'd_THREAD01', platform: 'slack', conversation: CHAN, thread: ref(CHAN, 5), replyTo: ref(CHAN, 5), text: 'On it, will report back', files: [],
+      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
+      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: true,
+      nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout', sentRef: null, decidedBy: null, createdAt: h.clock.t - 10,
+    })
+    const slow = new SlowCatchup(account)
+    slow.seedMessage(msg(CHAN, 5))
+    slow.seedMessage(msg(CHAN, LATER, { ...fromSelf, threadN: 5, text: 'On it, will report back!' }))
+    // At the top level of the channel: not the draft's destination.
+    slow.seedMessage(msg(CHAN, LATER + 1, { ...fromSelf, text: 'unrelated' }))
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => again.repo.drafts.get('d_THREAD01')!.state !== 'pending')
+    expect(again.repo.drafts.get('d_THREAD01')).toMatchObject({ state: 'sent', sentRef: ref(CHAN, LATER) })
+    expect(slow.calls).toMatchObject({ history: 0, replies: 1 })
+    expect(slow.draftCalls).toHaveLength(0)
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
+  test('15.5: a check that cannot read places nothing; the draft keeps its attempts and waits for the backoff', async () => {
+    legacy('d_LEGACY01')
+    let reads = 0
+    const slow = new (class extends SlowCatchup {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        // The check's read (catch-up is held at its listing); catch-up's own reads succeed.
+        if (++reads === 1) throw new TransientBeforeSend('offline')
+        yield* super.history(c, o)
+      }
+    })(account)
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => again.repo.drafts.get('d_LEGACY01')!.nextAttemptAt !== null)
+    expect(slow.draftCalls).toHaveLength(0)
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'queued', attempts: 0, nextAttemptAt: again.clock.t + 5 * 60_000 })
+    slow.release()
+    await again.engine.idle()
     again.repo.close()
   })
 

@@ -249,12 +249,13 @@ class CatchupStopped extends Error {}
 /**
  * Everything after `oldest`: a read that comes back full is followed by
  * another from its newest message, so no span is cut at the read size.
+ * `beforeRead` runs before each read (catch-up ends there on stop).
  */
-async function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<ChatMessage>, oldest: string): Promise<ChatMessage[]> {
+export async function readAfter(read: (oldest: string) => AsyncIterable<ChatMessage>, oldest: string, beforeRead: () => void = () => {}): Promise<ChatMessage[]> {
   const out: ChatMessage[] = []
   let from = oldest
   for (;;) {
-    if (io.stopped()) throw new CatchupStopped()
+    beforeRead()
     const page: ChatMessage[] = []
     for await (const m of read(from)) page.push(m)
     out.push(...page)
@@ -264,6 +265,12 @@ async function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<Ch
     if (next === undefined || next === from) return out
     from = next
   }
+}
+
+function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<ChatMessage>, oldest: string): Promise<ChatMessage[]> {
+  return readAfter(read, oldest, () => {
+    if (io.stopped()) throw new CatchupStopped()
+  })
 }
 
 async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<void> {

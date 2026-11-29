@@ -91,12 +91,17 @@ export interface DraftIO {
   now(): number
   log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
   adapterFor(ref: string): Adapter | undefined
-  /**
-   * The account is up and caught up (no catch-up running or owed): only then
-   * is a placement attempted, so a send made while the router could not hear
-   * is seen before the same text goes back into the message box (7.5 step 9).
-   */
+  /** The account is up and its start-up lookup of `unknown` posts is done: only then is a placement attempted (15.5 Not ready). */
   ready(workspace: string): boolean
+  /** No catch-up of the workspace is running or owed: live events are heard, so no destination check is needed (15.5 Not caught up). */
+  caughtUp(workspace: string): boolean
+  /**
+   * 15.5 Not caught up: reads the draft's own destination and applies the
+   * person's posts found there (15.7). The caller holds the conversation's
+   * mutex. False when it could not tell (a failed read, a post of ours still
+   * unclear there): then nothing is placed.
+   */
+  checkDestination(d: DraftRow): Promise<boolean>
   conversation(ref: string): Conversation | null
   /** The conversation's post mutex (6.1): every placement attempt runs under it. */
   withLock<T>(conversation: string, fn: () => Promise<T>): Promise<T>
@@ -167,11 +172,20 @@ export class DraftDesk {
     if (d.replyTo !== null && this.sourceGone(d.replyTo)) return this.end(d, 'withdrawn', { decidedBy: 'source_deleted' })
     const adapter = this.io.adapterFor(d.conversation)
     const workspace = workspaceOf(d.conversation)
-    // Left as it is: deliverQueued takes it once the adapter is up and caught up, the timer keeps its retry.
+    // Left as it is: deliverQueued takes it once the adapter is up, the timer keeps its retry.
     if (!adapter || workspace === null || !this.io.ready(workspace)) return d
     if (!adapter.placeDraft) return this.fail(d, `drafts are not supported on ${adapter.platform}`)
     // drafts.create takes uploaded file ids only; a text-only draft would drop them unseen.
     if (d.files.length > 0) return this.fail(d, 'files cannot be put in a Slack draft', false)
+    if (!this.io.caughtUp(workspace)) {
+      // A send the person made while Tsukumo could not hear must be seen first (15.5 Not caught up).
+      if (!(await this.io.checkDestination(d))) {
+        const now = this.get(id)
+        return now && awaitingPlacement(now) ? this.update(now, { nextAttemptAt: this.io.now() + retryDelay(now.attempts) }) : now
+      }
+      d = this.get(id)
+      if (!d || !awaitingPlacement(d)) return d
+    }
     // One live draft of ours per message box: this one waits until the person sends the other.
     const others = this.io.repo.drafts.pendingAt(d.conversation, d.thread).filter((o) => o.id !== id)
     if (others.some((o) => o.delivery === 'placed')) return this.blocked(d, 'another of our drafts is in that message box')
@@ -225,7 +239,7 @@ export class DraftDesk {
       if (msg.at <= d.createdAt) continue
       // An attempt whose answer was lost may have placed it after all.
       if (d.attempts > 0 && same) this.resolve(d, 'sent', msg.ref)
-      // Blocked by their own draft, which their send emptied: try again now (once caught up).
+      // Blocked by their own draft, which their send emptied: try again now.
       else if (d.delivery === 'blocked_existing_draft' && !d.maybePlaced) {
         if (this.update(d, { nextAttemptAt: this.io.now() })) this.io.track(this.place(d.id))
       }
@@ -243,7 +257,7 @@ export class DraftDesk {
     if (gone) this.changed(gone)
   }
 
-  /** Starts every placement retry that is due, in workspaces up and caught up (15.5). */
+  /** Starts every placement retry that is due, in workspaces that are up (15.5). */
   retryDue(now: number): void {
     for (const d of this.timed()) if (d.nextAttemptAt! <= now) this.io.track(this.place(d.id))
   }
@@ -259,8 +273,8 @@ export class DraftDesk {
   }
 
   /**
-   * After a workspace is up and caught up (7.5 step 9): drafts never placed,
-   * and retries that fell due (or were held) while it was not ready.
+   * Once a workspace is ready (15.5 Start-up), and again after a catch-up:
+   * drafts never placed, and retries that fell due (or were held) meanwhile.
    */
   deliverQueued(workspace: string): void {
     const now = this.io.now()
@@ -270,7 +284,7 @@ export class DraftDesk {
     }
   }
 
-  /** Drafts waiting on a placement retry, in workspaces up and caught up. */
+  /** Drafts waiting on a placement retry, in workspaces that are ready. */
   private timed(): DraftRow[] {
     return this.io.repo.drafts.list('pending').filter((d) => {
       const ws = workspaceOf(d.conversation)
