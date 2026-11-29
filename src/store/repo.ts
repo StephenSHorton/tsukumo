@@ -476,10 +476,8 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
           toState, nextToken(fromUpdatedAt), ...set.params, id, fromState, fromUpdatedAt,
         ) === 1
       },
-      pendingByReplyTo: (replyTo) => {
-        const r = one("SELECT * FROM drafts WHERE reply_to = ? AND state = 'pending' ORDER BY created_at DESC LIMIT 1", replyTo)
-        return r && toDraft(r)
-      },
+      pendingByReplyTo: (replyTo) =>
+        all("SELECT * FROM drafts WHERE reply_to = ? AND state = 'pending' ORDER BY created_at, id", replyTo).map(toDraft),
       list: (state) =>
         (state === undefined
           ? all('SELECT * FROM drafts ORDER BY created_at, id')

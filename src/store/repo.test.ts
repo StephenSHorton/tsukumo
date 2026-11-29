@@ -516,11 +516,12 @@ describe('drafts (15.4)', () => {
     })
   })
 
-  test('pendingByReplyTo ignores decided drafts', () => {
+  test('pendingByReplyTo: every pending draft answering it, oldest first; decided ones left out', () => {
     repo.drafts.insert(draft('d_aaaaaaaa', { state: 'withdrawn' }))
-    expect(repo.drafts.pendingByReplyTo(m(DM, 1))).toBeNull()
+    expect(repo.drafts.pendingByReplyTo(m(DM, 1))).toEqual([])
     repo.drafts.insert(draft('d_bbbbbbbb'))
-    expect(repo.drafts.pendingByReplyTo(m(DM, 1))?.id).toBe('d_bbbbbbbb')
+    repo.drafts.insert(draft('d_cccccccc', { createdAt: T0 + 5 }))
+    expect(repo.drafts.pendingByReplyTo(m(DM, 1)).map((d) => d.id)).toEqual(['d_bbbbbbbb', 'd_cccccccc'])
   })
 
   test('list: oldest first, by state', () => {

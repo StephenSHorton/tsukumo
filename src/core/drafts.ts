@@ -225,11 +225,12 @@ export class DraftDesk {
     }
   }
 
-  /** A deleted source withdraws a draft not yet in the message box (15.4). */
+  /** A deleted source withdraws every draft answering it that is not in the message box yet (15.4). */
   sourceDeleted(ref: string): void {
-    const d = this.io.repo.drafts.pendingByReplyTo(ref)
-    const gone = d ? this.end(d, 'withdrawn', { decidedBy: 'source_deleted' }) : null
-    if (gone) this.changed(gone)
+    for (const d of this.io.repo.drafts.pendingByReplyTo(ref)) {
+      const gone = this.end(d, 'withdrawn', { decidedBy: 'source_deleted' })
+      if (gone) this.changed(gone)
+    }
   }
 
   /** Starts every placement retry that is due, in workspaces that are up (15.5). */

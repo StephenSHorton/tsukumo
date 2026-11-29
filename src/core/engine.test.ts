@@ -1390,6 +1390,15 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     expect(h.adapter.draftCalls).toHaveLength(2)
   })
 
+  test('15.4: source deleted withdraws every draft answering it that is not placed yet, not just the newest', async () => {
+    await h.live(msg(DM, 1))
+    stored('d_OLDER001', { replyTo: ref(DM, 1), delivery: 'blocked_existing_draft', attempts: 1 })
+    stored('d_NEWER001', { replyTo: ref(DM, 1), delivery: 'blocked_existing_draft', attempts: 1, createdAt: h.clock.t + 1 })
+    h.adapter.emit({ type: 'delete', eventId: 'del-1', ref: ref(DM, 1) })
+    await h.engine.idle()
+    for (const id of ['d_OLDER001', 'd_NEWER001']) expect(h.repo.drafts.get(id)).toMatchObject({ state: 'withdrawn', decidedBy: 'source_deleted' })
+  })
+
   test('7.5: the person\'s answer found by catch-up after downtime withdraws a draft not placed yet', async () => {
     h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
     await first()
