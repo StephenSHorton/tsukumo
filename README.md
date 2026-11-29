@@ -18,7 +18,7 @@ Nothing to host. It runs on your machine, keeps its state in one local file, and
 - **It wakes on you, not on a bot.** DMs to you, @mentions of you, and replies in threads you're in. Plain channel chatter is not a wake.
 - **It answers as you.** Replies are posted from your own Slack account. Slack shows them as sent through your app, "<Your name>'s AI".
 - **Your other sessions can help.** The assistant can ask any other Claude Code session on your machine ("you own that PR, what's its status?") and use the answer.
-- **You stay in charge.** Drafts show in a pane in Claude Code and in your Slack DM with yourself, so you can approve with ✅ from your phone.
+- **You stay in charge.** A draft goes straight into your own Slack message box for that conversation, as if you had typed it. You edit it if you like and press Send, from any device; or write something else. Tsukumo never sends a draft for you.
 
 ## The speak-for-me gate
 
@@ -27,7 +27,7 @@ Every message gets a tier from your rules. The default is **draft**.
 | Tier | What happens |
 | --- | --- |
 | `auto` | The assistant may reply directly. |
-| `draft` | The reply is held until you send it (pane, `/tsukumo send`, or ✅ in your self-DM). |
+| `draft` | The reply is put in your Slack message box for that conversation; you send it from Slack. |
 | `notify` | No reply; you get a one-line summary. |
 | `ignore` | No wake at all. |
 
@@ -38,7 +38,15 @@ Set rules per person, per conversation, per kind (DMs, group DMs, channels) or a
 /tsukumo policy kind channel notify
 ```
 
-Even in `auto`, anything that commits you becomes a draft: dates and deadlines, money, decisions, HR or personal matters, things you haven't said before, `@here`, new channel posts, files, and posts outside the conversation that woke it. This is enforced in code, not only in the prompt. If you reply yourself first, the draft is withdrawn. Only you can change rules or send drafts, by typing a `/tsukumo` command or pressing a pane button; no chat message and no tool can.
+Even in `auto`, anything that commits you becomes a draft: dates and deadlines, money, decisions, HR or personal matters, things you haven't said before, `@here`, new channel posts, files, and posts outside the conversation that woke it. This is enforced in code, not only in the prompt. Only you can change rules, by typing a `/tsukumo` command or pressing a pane button, and only you can send a draft, from Slack; no chat message and no tool can.
+
+### How drafts work
+
+- Your next message in that conversation (and thread) settles the draft: it counts as **sent** if it is the draft or an edit of it, and as **replaced** if you wrote something else. Either way the message it answered is done.
+- One draft per conversation and thread. If you already have something typed there, the draft waits (the pane says "blocked") and goes in after you next send there, or on a retry.
+- Once a draft is in your message box Tsukumo can't change or remove it: Slack lets an app create a draft with your token, but not edit, delete or read one. Delete it in Slack if you don't want it.
+- Slack does not notify you about a new draft. The Claude Code pane lists every pending one (read only) and the assistant session shows a notification; a phone signal is an open item.
+- Drafts use `drafts.create`, a Slack method that is not in Slack's public API docs. Slack could change or remove it; if it stops working, drafts fail with Slack's error, shown in `/tsukumo status` and to the assistant, and nothing is posted.
 
 ## Setup
 
