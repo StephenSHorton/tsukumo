@@ -9,8 +9,7 @@ export interface AdapterContext {
   log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
   now(): number
   /**
-   * True when `ref` is a message Tsukumo posted (agent_posts, which includes
-   * self-DM previews). The adapter calls `chat.update`/`chat.delete` only on
+   * True when `ref` is a message Tsukumo posted (agent_posts). The adapter calls `chat.update`/`chat.delete` only on
    * such refs and refuses any other before the platform call (9.3).
    */
   isOwnPost(ref: string): boolean
@@ -31,6 +30,27 @@ export interface PostRequest {
   /** This part's agent_posts id; Slack sends it as message metadata so findOwnPost can match it (6.2, 7.4). */
   postId: string
 }
+
+/** A draft for the person's own message box (U11, 15.5). */
+export interface DraftRequest {
+  /** Conversation ref. */
+  conversation: string
+  /** Thread root ref; with `replyTo`, the same thread rule as a post (6.2). */
+  thread?: string
+  replyTo?: string
+  text: string
+  /** Lowercase uuid v4, the same on every retry of one draft. */
+  clientMsgId: string
+}
+
+/** How a placement went. Never thrown: the core keeps the draft and retries or fails it. */
+export type DraftPlacement =
+  /** `at`: the platform's time for the draft (epoch ms). */
+  | { ok: true; draftId: string; at: number }
+  /** A draft is already in that message box (the person's own, or one of ours whose answer was lost). */
+  | { ok: false; why: 'draft_exists' }
+  /** transient: try again later. refused: permanent, `detail` names the platform's reason. */
+  | { ok: false; why: 'transient' | 'refused'; detail: string }
 
 /** After an unclear failure (7.4). */
 export interface PostLookup {
@@ -53,8 +73,14 @@ export interface Adapter {
   stop(): Promise<void>
 
   post(req: PostRequest): Promise<{ ref: string }>
-  /** Edit one of our own messages (self-DM previews). Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
+  /** Edit one of our own messages. Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
   update(ref: string, text: string): Promise<void>
+  /**
+   * Slack: puts a draft in the person's own message box for that conversation
+   * and thread (`drafts.create`, U11). Create only: a placed draft can never be
+   * changed, removed or read. Platforms without it fail drafts as refused.
+   */
+  placeDraft?(req: DraftRequest): Promise<DraftPlacement>
   /**
    * Adds or removes a reaction. Resolves true when the platform changed
    * something; false when it was already there or already gone (on Slack the

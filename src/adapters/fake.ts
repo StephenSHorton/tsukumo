@@ -1,11 +1,12 @@
 // A scripted adapter for tests (design v2, section 12.1). Tests push
 // NormalizedEvents through it, seed conversations and messages, and read back
-// every post/update/react call. A post can be held open so a test emits the
-// echo before post() returns (A1, G7), and can fail before or after it lands
-// (R20). No timers: everything is driven by the test.
+// every post/update/react/placeDraft call. A post can be held open so a test
+// emits the echo before post() returns (A1, G7), and can fail before or after
+// it lands (R20). A draft placement answers as scripted, else placed (U11).
+// No timers: everything is driven by the test.
 
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
-import type { Adapter, AdapterContext, PostRequest } from './adapter.ts'
+import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from './adapter.ts'
 import { Invalid, Unknown } from './adapter.ts'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
 
@@ -19,6 +20,9 @@ export type PostScript =
   | { kind: 'fail_after' }
   /** Records the post, then waits for `release()` before returning. */
   | { kind: 'hold' }
+
+/** How the next placeDraft() answers: a failure, or a throw (as an adapter bug would). */
+export type DraftScript = Exclude<DraftPlacement, { ok: true }> | { throw: Error }
 
 export interface HeldPost {
   ref: string
@@ -34,6 +38,8 @@ export class FakeAdapter implements Adapter {
   readonly posts: FakePost[] = []
   readonly updates: Array<{ ref: string; text: string }> = []
   readonly reactions: Array<{ ref: string; emoji: string; on: boolean }> = []
+  /** Every placeDraft() call, whatever it answered. */
+  readonly draftCalls: DraftRequest[] = []
   readonly calls = { history: 0, replies: 0, getMessage: 0, listConversations: 0 }
   started = false
 
@@ -41,6 +47,7 @@ export class FakeAdapter implements Adapter {
   private readonly conversations: Conversation[] = []
   private readonly messages = new Map<string, ChatMessage>()
   private readonly scripts: PostScript[] = []
+  private readonly draftScripts: DraftScript[] = []
   private readonly held: HeldPost[] = []
   private readonly heldWaiters: Array<(h: HeldPost) => void> = []
   private seq = 0
@@ -64,6 +71,11 @@ export class FakeAdapter implements Adapter {
   /** Scripts the next post() calls, in order. Unscripted posts succeed at once. */
   scriptPost(s: PostScript): void {
     this.scripts.push(s)
+  }
+
+  /** Scripts the next placeDraft() answers, in order. Unscripted ones are placed. */
+  scriptDraft(s: DraftScript): void {
+    this.draftScripts.push(s)
   }
 
   /** Resolves with the next held post once post() has recorded it. */
@@ -107,6 +119,14 @@ export class FakeAdapter implements Adapter {
   async update(ref: string, text: string): Promise<void> {
     if (!this.ctx?.isOwnPost(ref)) throw new Invalid('not our own post')
     this.updates.push({ ref, text })
+  }
+
+  async placeDraft(req: DraftRequest): Promise<DraftPlacement> {
+    this.draftCalls.push(req)
+    const script = this.draftScripts.shift()
+    if (script && 'throw' in script) throw script.throw
+    if (script) return script
+    return { ok: true, draftId: `Dr${String(this.draftCalls.length).padStart(4, '0')}FAKE`, at: this.ctx?.now() ?? 0 }
   }
 
   /** Reactions already on a message, as `${ref} ${emoji}`: an add of one resolves false, as Slack's already_reacted. */

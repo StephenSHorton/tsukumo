@@ -124,14 +124,12 @@ describe('live events → NormalizedEvent', () => {
     expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([conv(PRIVATE), conv(DM)])
   })
 
-  test('self ✅ in the self-DM → reaction event with ✅ and the preview ref', async () => {
+  test('reaction_added (still sent by an app installed from an older manifest) is acked and ignored (U11)', async () => {
     const { farm, ctx } = await started()
-    farm.last().deliver(fixture('reaction-self-dm-approve'))
+    farm.last().deliver(fixture('reaction-added'))
     await settle()
-    expect(ctx.of('reaction')).toEqual([{
-      type: 'reaction', eventId: `slack:1700000550.000700:${SELF}:white_check_mark:1700000600.000800`,
-      added: true, userId: SELF, emoji: '✅', target: msgRef(SELF_DM, '1700000550.000700'),
-    }])
+    expect(farm.last().sent).toEqual([{ envelope_id: 'env-react-0001' }])
+    expect(ctx.events.filter((e) => e.type !== 'connection')).toEqual([])
   })
 
   test('edit, delete, ignored system subtype', async () => {
@@ -244,6 +242,75 @@ describe('post (6.2 Posting)', () => {
     expect(await adapter.post({ conversation: conv(DM), text: 'x', files: ['/tmp/a'], postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(await adapter.post({ conversation: 'slack:T0999ZZZZ/D0111AAAA', text: 'x', postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(api.count('chat.postMessage')).toBe(0)
+  })
+})
+
+describe('placeDraft (6.2 Drafts, U11)', () => {
+  const draft = { conversation: conv(DM), text: 'Sounds good, *see* you then', clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b' }
+
+  test('drafts.create with rich text blocks, the destination, the client id; placed at Slack\'s time', async () => {
+    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
+    expect(await adapter.placeDraft(draft)).toEqual({ ok: true, draftId: 'Dr0FIXTURE01', at: 1700001000123 })
+    const p = api.callsTo('drafts.create')[0]?.params ?? {}
+    expect(JSON.parse(p.destinations ?? '')).toEqual([{ channel_id: DM }])
+    expect(JSON.parse(p.blocks ?? '')).toEqual([{ type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+      { type: 'text', text: 'Sounds good, ' }, { type: 'text', text: 'see', style: { bold: true } }, { type: 'text', text: ' you then' },
+    ] }] }])
+    expect(p).toMatchObject({ client_msg_id: draft.clientMsgId, file_ids: '[]', is_from_composer: 'false' })
+    expect(p.text).toBeUndefined()
+  })
+
+  test('the same thread rule as a post: thread_ts in the destination, none at the top of a DM', async () => {
+    const replies: Record<string, unknown> = {
+      '1700000000.000100': { ts: '1700000000.000100', user: OTHER },
+      '1700000100.000200': { ts: '1700000100.000200', thread_ts: '1700000050.000100', user: OTHER },
+    }
+    const { adapter, api } = await started((a) => a
+      .on('drafts.create', fixture('drafts-create-ok'))
+      .on('conversations.replies', (p) => ({ ok: true, messages: [replies[p.ts ?? '']].filter(Boolean) })))
+    const dest = async (req: { conversation: string; thread?: string; replyTo?: string }) => {
+      await adapter.placeDraft({ ...draft, ...req })
+      return JSON.parse(api.callsTo('drafts.create').at(-1)?.params.destinations ?? '')
+    }
+    expect(await dest({ conversation: conv(CHANNEL), thread: msgRef(CHANNEL, '1700000050.000100') }))
+      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000050.000100' }])
+    expect(await dest({ conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000000.000100') }))
+      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000000.000100' }])
+    expect(await dest({ conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000100.000200') }))
+      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000050.000100' }])
+    expect(await dest({ conversation: conv(DM), replyTo: msgRef(DM, '1700000000.000100') })).toEqual([{ channel_id: DM }])
+  })
+
+  test('attached_draft_exists → draft_exists (the person has a draft there)', async () => {
+    const { adapter } = await started((a) => a.on('drafts.create', fixture('drafts-create-attached-draft-exists')))
+    expect(await adapter.placeDraft(draft)).toEqual({ ok: false, why: 'draft_exists' })
+  })
+
+  test('not_allowed_token_type and other Slack errors → refused, naming the error', async () => {
+    const { adapter } = await started((a) => a.on('drafts.create', fixture('drafts-create-not-allowed-token-type')))
+    expect(await adapter.placeDraft(draft)).toEqual({ ok: false, why: 'refused', detail: 'drafts.create: not_allowed_token_type' })
+    for (const error of ['unknown_method', 'invalid_auth', 'channel_not_found', 'invalid_blocks']) {
+      const t = await started((a) => a.on('drafts.create', slackError(error)))
+      expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'refused' })
+    }
+  })
+
+  test('rate limits and network failures are transient; a missing source message is refused without drafts.create', async () => {
+    const t = await started((a) => a.on('drafts.create', () => fetchError('ECONNRESET')))
+    expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient' })
+    const r = await started((a) => a.on('drafts.create', () => new Response('{}', { status: 429, headers: { 'retry-after': '1' } })))
+    expect(await r.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient' })
+    expect(r.api.count('drafts.create')).toBe(3)
+    const gone = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')).on('conversations.replies', { ok: true, messages: [] }))
+    expect(await gone.adapter.placeDraft({ ...draft, conversation: conv(CHANNEL), replyTo: msgRef(CHANNEL, '1700000000.000100') }))
+      .toMatchObject({ ok: false, why: 'refused' })
+    expect(gone.api.count('drafts.create')).toBe(0)
+  })
+
+  test('never calls drafts.update, drafts.delete, drafts.info or drafts.list (create only with a user token)', async () => {
+    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
+    await adapter.placeDraft(draft)
+    expect(api.calls.map((c) => c.method).filter((m) => m.startsWith('drafts.'))).toEqual(['drafts.create'])
   })
 })
 
