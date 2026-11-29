@@ -1546,6 +1546,26 @@ describe('inbox ops (7.6, 8.5)', () => {
     expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 2), emoji: '👀', on: false })
   })
 
+  test('R17/U12: a placed draft answers its item as a post would: our 👀 goes, also when a retry places it', async () => {
+    await setPolicyAuto(BOB)
+    await h.live(msg(DM, 2, { authorId: BOB, authorName: 'Bob' }))
+    await h.live(msg(DM, 3, { authorId: BOB, authorName: 'Bob' }))
+    expect(h.adapter.reactions.filter((r) => r.on).map((r) => r.ref)).toEqual([ref(DM, 2), ref(DM, 3)])
+    const origin = await h.start_()
+    const now = await send({ replyTo: ref(DM, 2), turnOrigin: origin, needsApproval: true, reason: 'a date' })
+    expect(h.repo.drafts.get(now.draftId!)!.state).toBe('placed')
+    await h.engine.idle()
+    expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 2), emoji: '👀', on: false })
+    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
+    const later = await send({ replyTo: ref(DM, 3), turnOrigin: origin, needsApproval: true, reason: 'a date' })
+    await h.engine.idle()
+    expect(h.adapter.reactions.filter((r) => r.ref === ref(DM, 3) && !r.on)).toEqual([])
+    await h.advance(5 * 60_000)
+    expect(h.repo.drafts.get(later.draftId!)!.state).toBe('placed')
+    expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 3), emoji: '👀', on: false })
+    expect(h.repo.ourReactions.listAddedBefore(Number.MAX_SAFE_INTEGER)).toEqual([])
+  })
+
   test('R17/6.2: a 👀 the person already put on the message is not recorded, so a reply, skip or the hard stop never removes it', async () => {
     await setPolicyAuto()
     h.adapter.present.add(`${ref(DM, 1)} 👀`)
