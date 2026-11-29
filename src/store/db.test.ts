@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import type { Database } from 'bun:sqlite'
+import { Database } from 'bun:sqlite'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
-import { SCHEMA_VERSION } from './schema.ts'
+import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts'
 
 const NOW = 1_800_000_000_000
 const CONV = 'slack:T0123ABCD/D0456EFGH'
@@ -56,6 +56,33 @@ describe('openDb / migrate', () => {
   test('refuses a database from a newer build', () => {
     db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(SCHEMA_VERSION + 1))
     expect(() => migrate(db)).toThrow(/newer than this build/)
+  })
+
+  test('002 (U11): a v1 database keeps its drafts; pending ones are queued for placement, old states and deciders mapped', () => {
+    const v1 = new Database(':memory:')
+    v1.exec(MIGRATIONS[0]!.sql)
+    v1.query("INSERT INTO meta (key, value) VALUES ('schema_version', '1')").run()
+    const ins = v1.query(
+      `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, edited, why, origin_json,
+         session_id, self_dm_ref, decided_by, created_at, updated_at)
+       VALUES (?, 'slack', ?, NULL, ?, 't', ?, ?, 'tier draft', '{"kind":"person"}', 's1', ?, ?, 1, 1)`,
+    )
+    ins.run('d_pending0', CONV, 'edited text', 'pending', 1, `${CONV}/1700000000.000001`, null)
+    ins.run('d_discard0', CONV, 't', 'discarded', 0, `${CONV}/1700000000.000002`, 'pane')
+    ins.run('d_deleted0', CONV, 't', 'withdrawn', 0, null, 'source_deleted')
+    v1.query(`INSERT INTO settings (key, value_json, set_at) VALUES ('selfDm.replyReplaces', 'true', 1)`).run()
+    migrate(v1)
+    expect(schemaVersion(v1)).toBe(2)
+    const rows = v1.query<Record<string, unknown>, []>('SELECT id, state, text, delivery, attempts, decided_by FROM drafts ORDER BY id').all()
+    expect(rows).toEqual([
+      { id: 'd_deleted0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, decided_by: 'source_deleted' },
+      { id: 'd_discard0', state: 'withdrawn', text: 't', delivery: null, attempts: 0, decided_by: 'legacy' },
+      { id: 'd_pending0', state: 'pending', text: 'edited text', delivery: 'queued', attempts: 0, decided_by: null },
+    ])
+    const cols = v1.query<{ name: string }, []>('PRAGMA table_info(drafts)').all().map((c) => c.name)
+    expect(cols).not.toContain('self_dm_ref')
+    expect(v1.query('SELECT 1 FROM settings').all()).toEqual([])
+    v1.close()
   })
 
   test('works in memory', () => {

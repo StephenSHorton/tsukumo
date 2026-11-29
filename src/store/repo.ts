@@ -4,8 +4,8 @@
 // - A thread root with replies is stored with `thread` = its own ref (5.2
 //   ChatMessage.thread). "Top level" therefore means `thread IS NULL OR thread = ref`,
 //   and a thread scope includes its root row.
-// - A draft answering a thread root may sit at the top level (`reply_to` = root),
-//   so a thread's draft scope also matches on `reply_to`.
+// - A draft's `thread` is where it goes (the resolved thread, 15.5), so its
+//   destination is matched on `thread` alone, never on `reply_to`.
 
 import type { Database } from 'bun:sqlite'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
@@ -13,7 +13,7 @@ import {
   SETTING_DEFAULTS, type Attachment, type AuthorKind, type ConversationKind, type Platform, type PolicyRule,
   type SettingKey, type Settings, type Tier, type WakeReason,
 } from '../core/types.ts'
-import type { DraftState, InboxState, PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
+import type { DraftDelivery, DraftState, InboxState, PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
 import { openDb, prune } from './db.ts'
 import type {
   AccountRow, AgentPostRow, AgentPostState, ConversationRow, DraftDecider, DraftFields, DraftRow, InboxFields,
@@ -99,12 +99,14 @@ function toDraft(r: Raw): DraftRow {
   return {
     id: str(r.id!), platform: str(r.platform!) as Platform, conversation: str(r.conversation!),
     thread: strOrNull(r.thread!), replyTo: strOrNull(r.reply_to!), text: str(r.text!),
-    originalText: str(r.original_text!), files: r.files_json === null ? [] : (JSON.parse(str(r.files_json!)) as string[]),
-    state: str(r.state!) as DraftState, edited: r.edited === 1, why: str(r.why!),
+    files: r.files_json === null ? [] : (JSON.parse(str(r.files_json!)) as string[]),
+    state: str(r.state!) as DraftState, why: str(r.why!),
     origin: JSON.parse(str(r.origin_json!)) as TurnOrigin, sessionId: str(r.session_id!),
-    selfDmRef: strOrNull(r.self_dm_ref!), sentRef: strOrNull(r.sent_ref!),
-    decidedBy: strOrNull(r.decided_by!) as DraftDecider | null, createdAt: num(r.created_at!),
-    updatedAt: num(r.updated_at!),
+    delivery: strOrNull(r.delivery!) as DraftDelivery | null, slackDraftId: strOrNull(r.slack_draft_id!),
+    clientMsgId: strOrNull(r.client_msg_id!), placedAt: numOrNull(r.placed_at!), attempts: num(r.attempts!),
+    nextAttemptAt: numOrNull(r.next_attempt_at!), deliveryError: strOrNull(r.delivery_error!),
+    sentRef: strOrNull(r.sent_ref!), decidedBy: strOrNull(r.decided_by!) as DraftDecider | null,
+    createdAt: num(r.created_at!), updatedAt: num(r.updated_at!),
   }
 }
 
@@ -450,25 +452,25 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         return r && toDraft(r)
       },
       insert: (row) => void exec(
-        `INSERT INTO drafts (id, platform, conversation, thread, reply_to, text, original_text, files_json, state, edited,
-           why, origin_json, session_id, self_dm_ref, sent_ref, decided_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        row.id, row.platform, row.conversation, row.thread, row.replyTo, row.text, row.originalText,
-        row.files.length ? JSON.stringify(row.files) : null, row.state, bool(row.edited), row.why,
-        JSON.stringify(row.origin), row.sessionId, row.selfDmRef, row.sentRef, row.decidedBy, row.createdAt, row.createdAt,
+        `INSERT INTO drafts (id, platform, conversation, thread, reply_to, text, original_text, files_json, state, why,
+           origin_json, session_id, delivery, slack_draft_id, client_msg_id, placed_at, attempts, next_attempt_at,
+           delivery_error, sent_ref, decided_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        row.id, row.platform, row.conversation, row.thread, row.replyTo, row.text, row.text,
+        row.files.length ? JSON.stringify(row.files) : null, row.state, row.why, JSON.stringify(row.origin), row.sessionId,
+        row.delivery, row.slackDraftId, row.clientMsgId, row.placedAt, row.attempts, row.nextAttemptAt, row.deliveryError,
+        row.sentRef, row.decidedBy, row.createdAt, row.createdAt,
       ),
       cas: (id, fromState, fromUpdatedAt, toState, fields: DraftFields = {}) => {
         const set = setClause(fields, {
-          text: 'text', edited: 'edited', selfDmRef: 'self_dm_ref', sentRef: 'sent_ref', decidedBy: 'decided_by',
+          sentRef: 'sent_ref', decidedBy: 'decided_by', delivery: 'delivery', slackDraftId: 'slack_draft_id',
+          clientMsgId: 'client_msg_id', placedAt: 'placed_at', attempts: 'attempts', nextAttemptAt: 'next_attempt_at',
+          deliveryError: 'delivery_error',
         })
         return exec(
           `UPDATE drafts SET state = ?, updated_at = ?${set.sql} WHERE id = ? AND state = ? AND updated_at = ?`,
           toState, nextToken(fromUpdatedAt), ...set.params, id, fromState, fromUpdatedAt,
         ) === 1
-      },
-      bySelfDmRef: (ref) => {
-        const r = one('SELECT * FROM drafts WHERE self_dm_ref = ?', ref)
-        return r && toDraft(r)
       },
       pendingByReplyTo: (replyTo) => {
         const r = one("SELECT * FROM drafts WHERE reply_to = ? AND state = 'pending' ORDER BY created_at DESC LIMIT 1", replyTo)
@@ -479,14 +481,10 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
           ? all('SELECT * FROM drafts ORDER BY created_at, id')
           : all('SELECT * FROM drafts WHERE state = ? ORDER BY created_at, id', state)
         ).map(toDraft),
-      pendingInScope: (conversation, thread) =>
+      pendingAt: (conversation, thread) =>
         (thread === null
           ? all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread IS NULL ORDER BY created_at, id", conversation)
-          : all(
-            `SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND (thread = ? OR reply_to = ?)
-             ORDER BY created_at, id`,
-            conversation, thread, thread,
-          )
+          : all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread = ? ORDER BY created_at, id", conversation, thread)
         ).map(toDraft),
     },
 

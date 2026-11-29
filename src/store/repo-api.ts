@@ -13,7 +13,7 @@
 //   greater than fromUpdatedAt, so a stale token can never match again.
 //   A same-state cas (from === to) only changes fields.
 
-import type { DraftState, InboxState, TurnOrigin, WakeState } from '../ipc/protocol.ts'
+import type { DraftDelivery, DraftState, InboxState, TurnOrigin, WakeState } from '../ipc/protocol.ts'
 import type {
   Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, Platform, PolicyRule, SettingKey,
   Settings, Tier, WakeReason,
@@ -90,35 +90,50 @@ export type NewAgentPost = Omit<AgentPostRow, 'ref' | 'state' | 'postedAt'>
 
 export type ReserveResult = { ok: true } | { ok: false; why: 'duplicate'; existing: AgentPostRow }
 
-export type DraftDecider =
-  | 'pane' | 'command' | 'self_dm' | 'person_replied' | 'source_deleted' | 'superseded' | 'model'
+/**
+ * Who or what decided a draft (15.4). `legacy`: decided in the flow before
+ * U11 (self-DM, pane or command decisions; migration 002).
+ */
+export type DraftDecider = 'person' | 'source_deleted' | 'slack' | 'legacy'
 
 export interface DraftRow {
   /** 'd_' + 8 base32. */
   id: string
   platform: Platform
   conversation: string
+  /** Where it goes: the resolved thread root, or null for the top level. */
   thread: string | null
   replyTo: string | null
   text: string
-  originalText: string
   /** Absolute local paths. */
   files: string[]
   state: DraftState
-  edited: boolean
   /** The gate's reason. */
   why: string
   origin: TurnOrigin
   sessionId: string
-  /** The preview post in the self-DM. */
-  selfDmRef: string | null
+  /** Null only on rows decided before U11. */
+  delivery: DraftDelivery | null
+  /** drafts.create's draft id, once placed. */
+  slackDraftId: string | null
+  /** Minted before the first placement attempt and reused on every retry. */
+  clientMsgId: string | null
+  /** The platform's time for the placed draft (epoch ms): only later person posts resolve it. */
+  placedAt: number | null
+  attempts: number
+  /** Next placement attempt (epoch ms); null = when the adapter is next up. */
+  nextAttemptAt: number | null
+  /** Why it was not placed (delivery failed), or the last transient error. */
+  deliveryError: string | null
+  /** The person's message that resolved it (sent or replaced). */
   sentRef: string | null
   decidedBy: DraftDecider | null
   createdAt: number
   updatedAt: number
 }
 
-export type DraftFields = Partial<Pick<DraftRow, 'text' | 'edited' | 'selfDmRef' | 'sentRef' | 'decidedBy'>>
+export type DraftFields = Partial<Pick<DraftRow,
+  'sentRef' | 'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'nextAttemptAt' | 'deliveryError'>>
 
 /** A stored message (`messages` row). Fields not stored are derived from the ref and the conversations row. */
 export interface StoredMessage {
@@ -302,14 +317,12 @@ export interface Repo {
     get(id: string): DraftRow | null
     insert(row: Omit<DraftRow, 'updatedAt'>): void
     cas(id: string, fromState: DraftState, fromUpdatedAt: number, toState: DraftState, fields?: DraftFields): boolean
-    /** The draft whose self-DM preview is `ref` (ClassifyContext.selfDmDraftByPreview). */
-    bySelfDmRef(ref: string): DraftRow | null
-    /** The pending draft answering `replyTo`, superseded by a new one (7.4). */
+    /** The newest pending draft answering `replyTo` (its source was deleted, 15.4). */
     pendingByReplyTo(replyTo: string): DraftRow | null
     /** Oldest first; all states when omitted. */
     list(state?: DraftState): DraftRow[]
-    /** Pending drafts in a person post's scope (15.7). thread null = top level. */
-    pendingInScope(conversation: string, thread: string | null): DraftRow[]
+    /** Pending drafts at exactly this destination, oldest first (15.6 rule 12, 15.7). thread null = top level. */
+    pendingAt(conversation: string, thread: string | null): DraftRow[]
   }
 
   policy: {
