@@ -529,7 +529,7 @@ async function runCommand($: EngineInterface, args: string, originKind: string):
       return r.ok ? policyText(r.data) : `Could not read the rules: ${r.error}`
     }
     case 'drafts': {
-      const r = await op($, { op: 'list_drafts', state: 'pending' })
+      const r = await op($, { op: 'list_drafts' })
       return r.ok ? draftsText(r.data) : `Could not list drafts: ${r.error}`
     }
     default:

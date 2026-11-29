@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { parseCommand, USAGE } from '../hooks/commands'
+import { draftsText, parseCommand, USAGE } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
@@ -636,6 +636,18 @@ describe('/tsukumo', () => {
       }),
     ])
     expect(w.argvs.flat().join(' ')).not.toContain(SECRET)
+  })
+
+  test('/tsukumo drafts lists what the pane shows: pending and failed, not placed', async ($, on) => {
+    const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
+    const w = world(on, { answer: req => (req.op === 'list_drafts' ? { ok: true, data: [DRAFT, WAITING, FAILED] } : undefined) })
+    await start($)
+    const ran = await commandAs($, 'drafts', 'composer')
+    expect(w.ops('list_drafts').map(r => r.state)).toEqual([undefined])
+    expect(ran.text).toContain(WAITING.id)
+    expect(ran.text).toContain(FAILED.id)
+    expect(ran.text).not.toContain(DRAFT.id)
+    expect(draftsText([DRAFT])).toBe('No drafts outside your Slack message box.')
   })
 })
 

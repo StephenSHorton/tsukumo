@@ -1,6 +1,7 @@
 // `/tsukumo` (design v2, 8.5): what the person typed, as data. The hook in
 // register.tsx checks the origin first and then runs the command.
 
+import { notPlaced } from './look'
 import type { ConversationKind, DraftView, Platform, PolicyRule, PolicyScope, RouterStatus, Tier } from '../types'
 
 export type ScopeKind = 'sender' | 'conversation' | 'kind' | 'default'
@@ -143,8 +144,10 @@ const DELIVERY_WORD: Record<NonNullable<DraftView['delivery']>, string> = {
 }
 
 /** `/tsukumo drafts`: refs, not names or chat text, since the model reads command output too (9.2). */
-export function draftsText(drafts: readonly DraftView[]): string {
-  if (drafts.length === 0) return 'No drafts waiting to go into Slack.'
+export function draftsText(all: readonly DraftView[]): string {
+  // The pane's rows (pending or failed): placed drafts are the person's, not listed.
+  const drafts = notPlaced(all)
+  if (drafts.length === 0) return 'No drafts outside your Slack message box.'
   return drafts
     .map(d => {
       const where = d.delivery ? ` · ${DELIVERY_WORD[d.delivery]}` : ''

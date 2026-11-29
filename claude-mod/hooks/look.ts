@@ -57,6 +57,11 @@ export function draftChip(d: DraftView): { text: string; color: string } {
   return { text: 'draft', color: SLACK.blue }
 }
 
+/** Drafts not in the person's message box (pending, or failed), oldest first: the pane's rows and `/tsukumo drafts`. */
+export function notPlaced(drafts: readonly DraftView[]): DraftView[] {
+  return drafts.filter(d => d.state === 'pending' || d.state === 'failed').sort((a, b) => a.createdAt - b.createdAt)
+}
+
 /** Why a draft is not in the person's message box, as the pane says it (U11, U12). */
 export function draftWaits(d: DraftView): string {
   if (d.state === 'failed') return `not placed: ${d.error ?? 'Slack refused it'}`

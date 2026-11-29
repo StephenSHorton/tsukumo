@@ -5,7 +5,7 @@
 // discard: Tsukumo cannot send, change or remove a draft.
 
 import type { DraftView } from '../../types'
-import { age, draftChip, draftWaits, oneLine, plainSlack, SLACK } from '../look'
+import { age, draftChip, draftWaits, notPlaced, oneLine, plainSlack, SLACK } from '../look'
 import { quoted, type Ui } from './row'
 
 export type DraftsModel = {
@@ -19,11 +19,6 @@ export type DraftsActions = {
 }
 
 export const draftKey = (id: string) => `d-${id}`
-
-/** Drafts not in the person's message box (pending, or failed), oldest first. */
-export function notPlaced(drafts: readonly DraftView[]): DraftView[] {
-  return drafts.filter(d => d.state === 'pending' || d.state === 'failed').sort((a, b) => a.createdAt - b.createdAt)
-}
 
 const WHERE_MAX = 28
 
