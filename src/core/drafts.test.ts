@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import type { DraftRow } from '../store/repo-api.ts'
 import { isStale, newDraftId, retryDelay, toDraftView } from './drafts.ts'
 import type { Conversation } from './types.ts'

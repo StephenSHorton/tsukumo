@@ -1157,8 +1157,7 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     draftId = (await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: 'Sounds good, see you then' })).draftId!
   }
   const draft = () => h.repo.drafts.get(draftId)!
-  const personPost = (n: number, text: string, over: Partial<ReturnType<typeof msg>> & { threadN?: number } = {}) =>
-    h.live(msg(DM, n, { ...fromSelf, text, ...over }))
+  const personPost = (n: number, text: string) => h.live(msg(DM, n, { ...fromSelf, text }))
   /** A pending row as an earlier attempt left it, never retried by the timer during the test. */
   const stored = (id: string, over: Partial<Parameters<typeof h.repo.drafts.insert>[0]>) => h.repo.drafts.insert({
     id, platform: 'slack', conversation: DM, thread: null, replyTo: null, text: 'Sounds good, see you then', files: [],
