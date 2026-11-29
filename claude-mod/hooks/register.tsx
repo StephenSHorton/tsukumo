@@ -41,7 +41,6 @@ const draftsAtom = atom({ plugin: 'tsukumo', key: 'drafts' } as const, [])
 const inboxAtom = atom({ plugin: 'tsukumo', key: 'inbox' } as const, [])
 const queueAtom = atom({ plugin: 'tsukumo', key: 'queue' } as const, [])
 const expandedAtom = atom({ plugin: 'tsukumo', key: 'expanded' } as const, [])
-const editingAtom = atom({ plugin: 'tsukumo', key: 'editing' } as const, null)
 const turnAtom = atom({ plugin: 'tsukumo', key: 'turn' } as const, null)
 const appendedAtom = atom({ plugin: 'tsukumo', key: 'appendedWake' } as const, null)
 const promptsAtom = atom({ plugin: 'tsukumo', key: 'personPrompts' } as const, [])
@@ -301,13 +300,16 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
   }
 }
 
-/** A draft was created or changed: the pane updates; a new one notifies the person (15.5). */
+/**
+ * A draft was created or changed: the pane updates; one newly in the person's
+ * Slack message box notifies them once (15.5). Slack itself does not notify.
+ */
 async function onDraft($: EngineInterface, draft: DraftView) {
-  const known = (await read($, draftsAtom)).some(d => d.id === draft.id)
+  const before = (await read($, draftsAtom)).find(d => d.id === draft.id)
   await update($, draftsAtom, list => [...list.filter(d => d.id !== draft.id), draft])
-  if (known || draft.state !== 'pending') return
+  if (draft.state !== 'pending' || draft.delivery !== 'placed' || before?.delivery === 'placed') return
   const who = draft.replyTo ? `reply to ${draft.replyTo.authorName}` : 'new post'
-  const text = `Draft ${who} in ${draft.conversation.name}: ${oneLine(draft.text, 80)}`
+  const text = `Draft ${who} in ${draft.conversation.name}, in your Slack message box: ${oneLine(draft.text, 80)}`
   try {
     const sent = await $.ui.notify(text, { title: 'Tsukumo' })
     if (sent.isSent) return
@@ -568,9 +570,6 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
       const r = await op($, { op: 'set_policy', scope, tier: cmd.tier }, { person })
       return r.ok ? policyText(r.data) : `Not changed: ${r.error}`
     }
-    case 'send':
-    case 'discard':
-      return decideDraft($, cmd.draftId, cmd.verb, cmd.verb === 'send' ? cmd.text : undefined, person)
     case 'set': {
       const r = await op($, { op: 'set_setting', key: cmd.key, value: cmd.value }, { person })
       return r.ok ? `${r.data.key} = ${JSON.stringify(r.data.value)}` : `Not changed: ${r.error}`
@@ -578,14 +577,6 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
     default:
       return USAGE
   }
-}
-
-async function decideDraft($: EngineInterface, draftId: string, action: 'send' | 'discard', text: string | undefined, person: PersonOp): Promise<string> {
-  const r = await op($, { op: 'decide_draft', draftId, action, ...(text !== undefined ? { text } : {}) }, { person })
-  if (!r.ok) return `Draft ${draftId} not ${action === 'send' ? 'sent' : 'discarded'}: ${r.error}`
-  await update($, draftsAtom, list => [...list.filter(d => d.id !== draftId), r.data])
-  const said = r.data.state === 'sent' ? 'sent' : r.data.state
-  return `Draft ${draftId}: ${said}${r.data.error ? ` (${r.data.error})` : ''}`
 }
 
 // ---- The pane and the band (8.5) ----
@@ -602,22 +593,6 @@ async function refreshPane($: EngineInterface) {
   if (drafts.ok) await update($, draftsAtom, () => drafts.data)
 }
 
-async function paneDecide($: EngineInterface, draftId: string, action: 'send' | 'discard', text?: string) {
-  // An edit cleared to nothing is not "send the original": the field stays open.
-  if (text !== undefined && !text.trim()) {
-    $.ui.toast('Tsukumo: the edit is empty, so nothing was sent; type the text or press Cancel')
-    return
-  }
-  const person = await personOp($, 'pane')
-  if (!person) {
-    $.ui.toast('Tsukumo is not reachable; nothing was changed')
-    return
-  }
-  await update($, editingAtom, () => null)
-  $.ui.toast(await decideDraft($, draftId, action, text, person))
-  await refreshPane($)
-}
-
 async function paneDismiss($: EngineInterface, ref: string) {
   const person = await personOp($, 'pane')
   if (!person) return
@@ -630,27 +605,19 @@ async function toggleKey($: EngineInterface, key: string) {
   await update($, expandedAtom, list => (list.includes(key) ? list.filter(k => k !== key) : [...list, key].slice(-50)))
 }
 
-async function startEdit($: EngineInterface, draftId: string, text: string) {
-  await update($, editingAtom, () => ({ draftId, text }))
-}
-
 function uiOf($: EngineInterface, e: RenderInput<'Pane'> | RenderInput<'AbovePrompt'>): Ui {
   const table = $.ui.resolve(e)
-  return { Box: table.Box, Text: table.Text, Button: table.Button, Input: table.Input, ...('Svg' in table ? { Svg: table.Svg } : {}) }
+  return { Box: table.Box, Text: table.Text, Button: table.Button, ...('Svg' in table ? { Svg: table.Svg } : {}) }
 }
 
 async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<RenderElement> {
-  const [status, link, isAssistant, drafts, rows, expanded, editing, now, sessionId] = await Promise.all([
+  const [status, link, isAssistant, drafts, rows, expanded, now, sessionId] = await Promise.all([
     read($, statusAtom), read($, linkAtom), read($, isAssistantAtom), read($, draftsAtom), read($, inboxAtom),
-    read($, expandedAtom), read($, editingAtom), $.clock.now(), $.session.id(),
+    read($, expandedAtom), $.clock.now(), $.session.id(),
   ])
-  const model = { status, link, isAssistant, drafts, rows, expanded, editing, now, sessionId, columns: Math.max(30, e.props.bodyColumns - 2) }
+  const model = { status, link, isAssistant, drafts, rows, expanded, now, sessionId, columns: Math.max(30, e.props.bodyColumns - 2) }
   return pane(uiOf($, e), model, {
     toggle: key => void toggleKey($, key),
-    send: (id, text) => void paneDecide($, id, 'send', text),
-    edit: (id, text) => void startEdit($, id, text),
-    cancelEdit: () => void update($, editingAtom, () => null),
-    discard: id => void paneDecide($, id, 'discard'),
     dismiss: ref => void paneDismiss($, ref),
     refresh: () => void refreshPane($),
   })
@@ -666,7 +633,7 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
 
 async function begin($: EngineInterface, cwd: string) {
   sessionCwd = cwd
-  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your Slack assistant, drafts and inbox (status, assistant, policy, send, discard…)' })
+  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your Slack assistant, drafts and inbox (status, assistant, policy, drafts…)' })
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
   $.clock.every(WATCHDOG_EVERY_MS, () => void checkSilence($))
   const isAssistant = await registerSession($)

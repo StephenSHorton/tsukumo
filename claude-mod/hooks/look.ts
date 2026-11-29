@@ -52,8 +52,23 @@ export function tierColor(tier: Tier): string | undefined {
 /** A draft's chip: its word and colour. */
 export function draftChip(d: DraftView): { text: string; color: string } {
   if (d.state === 'failed') return { text: 'failed', color: SLACK.red }
+  if (d.delivery === 'blocked_existing_draft') return { text: 'blocked', color: SLACK.yellow }
   if (d.stale) return { text: 'stale', color: SLACK.yellow }
-  return { text: d.edited ? 'edited' : 'draft', color: SLACK.blue }
+  return { text: 'draft', color: SLACK.blue }
+}
+
+/** What a pending draft waits for, as the pane says it (U11). */
+export function draftWaits(d: DraftView): string {
+  switch (d.delivery) {
+    case 'blocked_existing_draft':
+      return 'blocked: you have a draft open there'
+    case 'queued':
+      return d.error ? `not in Slack yet (${d.error}): retrying` : 'not in Slack yet'
+    case 'failed':
+      return `not placed: ${d.error ?? 'Slack refused it'}`
+    default:
+      return 'waiting for you to send in Slack'
+  }
 }
 
 /** An age as a short word: now, 4m, 3h, 2d. */

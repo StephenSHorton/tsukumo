@@ -1,10 +1,10 @@
 // The Tsukumo pane (design v2, 8.5): a header (Slack's mark, accounts, the
-// assistant, warnings), then drafts and the inbox as compact rows. Drawn from
+// assistant, warnings), then drafts (read only) and the inbox as compact rows. Drawn from
 // plain data; register.tsx reads the state and hands in the actions.
 
 import type { Link, RouterStatus } from '../../types'
 import { MARK_GLYPH, SLACK, slackMarkSvg } from '../look'
-import { type DraftActions, type DraftsModel, draftsSection } from './drafts'
+import { type DraftsModel, draftsSection } from './drafts'
 import { type InboxActions, type InboxModel, inboxSection } from './inbox'
 import type { Ui } from './row'
 
@@ -17,7 +17,7 @@ export type PaneModel = DraftsModel &
     sessionId: string
   }
 
-export type PaneActions = DraftActions & InboxActions & { refresh: () => void }
+export type PaneActions = InboxActions & { refresh: () => void }
 
 /** Slack's state in one phrase, and whether it is fine. */
 export function slackState(status: RouterStatus | null): { text: string; isUp: boolean } {
@@ -83,7 +83,7 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
         </Text>
       ))}
       <Box marginTop={1} flexDirection="column">
-        {draftsSection(ui, model, act)}
+        {draftsSection(ui, model)}
       </Box>
       {inboxSection(ui, model, act)}
     </Box>

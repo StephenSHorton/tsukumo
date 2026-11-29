@@ -2,12 +2,12 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { parseCommand } from '../hooks/commands'
+import { parseCommand, USAGE } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
 import { enqueueWake, withdrawFrom } from '../hooks/submit'
-import { buildOp, resultText } from '../hooks/tools'
+import { buildOp, resultText, TOOLS } from '../hooks/tools'
 import type { DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
 
 // Made-up ids only.
@@ -50,7 +50,7 @@ function message(ref: string, text: string) {
 
 const DRAFT: DraftView = {
   id: 'd_ab12cd34', platform: 'slack', conversation, replyTo: message(MSG, 'Can you send the deploy notes?'),
-  text: 'Sure, sending them after lunch.', edited: false, state: 'pending', why: 'tier draft for DM with Alex',
+  text: 'Sure, sending them after lunch.', state: 'pending', delivery: 'placed', why: 'tier draft for DM with Alex',
   createdAt: 0, ageMs: 3 * 60_000, stale: false,
 }
 
@@ -137,8 +137,6 @@ function defaultAnswer(req: Request): OpResult {
       return { ok: true, data: { status: 'queued_draft', platform: 'slack', draftId: 'd_1', tier: 'draft', why: 'tier draft' } }
     case 'list_drafts':
       return { ok: true, data: [DRAFT] }
-    case 'decide_draft':
-      return { ok: true, data: { ...DRAFT, state: 'sent' } }
     case 'status':
       return { ok: true, data: STATUS }
     case 'set_policy':
@@ -210,7 +208,8 @@ describe('pure parts', () => {
     })
     expect(buildOp('skip_message', { ref: MSG })).toEqual({ ok: true, body: { op: 'skip', ref: MSG } })
     expect(buildOp('defer_message', { ref: MSG, minutes: 721 }).ok).toBe(false)
-    expect(buildOp('withdraw_draft', { draft_id: 'd_1' })).toEqual({ ok: true, body: { op: 'withdraw_draft', draftId: 'd_1' } })
+    expect(buildOp('withdraw_draft', { draft_id: 'd_1' })).toEqual({ ok: false, error: 'unknown tool withdraw_draft' })
+    expect(TOOLS.map(s => s.name)).not.toContain('withdraw_draft')
     expect(buildOp('tsukumo_status', {})).toEqual({ ok: true, body: { op: 'status' } })
     expect(buildOp('get_messages', { platform: 'slack', conversation: DM, limit: 500 })).toEqual({
       ok: true, body: { op: 'get_messages', conversation: DM, limit: 100 },
@@ -226,10 +225,14 @@ describe('pure parts', () => {
     expect(drafts).not.toContain('deploy notes')
     expect(drafts).not.toContain('authorName')
     expect(drafts).toContain(MSG)
+    expect(JSON.parse(drafts)[0]).toMatchObject({ delivery: 'placed', state: 'pending' })
   })
 
-  test('commands parse, keeping a replacement text whole', () => {
-    expect(parseCommand('send d_1  Sure,\nafter lunch')).toEqual({ verb: 'send', draftId: 'd_1', text: 'Sure,\nafter lunch' })
+  test('commands parse; send and discard are gone and say drafts are sent from Slack (U11)', () => {
+    for (const args of ['send d_1  Sure,\nafter lunch', 'discard d_1']) {
+      expect(parseCommand(args)).toEqual({ verb: 'usage', why: expect.stringContaining('in your Slack message box') })
+    }
+    expect(USAGE).not.toMatch(/send <draft-id>|discard/)
     expect(parseCommand('policy sender U0789XYZ auto')).toEqual({ verb: 'policy-set', scope: 'sender', target: 'U0789XYZ', tier: 'auto' })
     expect(parseCommand('policy kind dm clear')).toEqual({ verb: 'policy-set', scope: 'kind', target: 'dm', tier: null })
     expect(parseCommand('set catchupHours 12')).toEqual({ verb: 'set', key: 'catchupHours', value: 12 })
@@ -636,53 +639,23 @@ describe('/tsukumo', () => {
 
 describe('the pane and the band', () => {
   for (const surface of ['terminal', 'desktop'] as const) {
-    test(`a draft is one collapsed row; opening it shows the source and Send sends it as the person (${surface})`, async ($, on) => {
-      const w = world(on)
+    test(`a pending draft is one read-only row saying it waits in Slack; no buttons (${surface})`, async ($, on) => {
+      const w = world(on, {
+        answer: req => (req.op === 'list_drafts'
+          ? { ok: true, data: [DRAFT, { ...DRAFT, id: 'd_blocked1', delivery: 'blocked_existing_draft', conversation: { ...conversation, name: '#general' } }, { ...DRAFT, id: 'd_sent0001', state: 'sent' }] }
+          : undefined),
+      })
       await start($)
       await commandAs($, '', 'composer')
       const ui = await $.ui.mount({ ...PANE, surface } as never)
+      expect(await ui.find({ type: 'Text', text: 'DM with Alex' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: / · waiting for you to send in Slack / })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: / · blocked: you have a draft open there / })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /deploy notes/ })).toBeUndefined()
-      expect(await ui.find({ type: 'Button', key: `send-${DRAFT.id}` })).toBeUndefined()
-
-      await ui.press({ key: `row-d-${DRAFT.id}` })
-      expect(await ui.find({ type: 'Text', text: /deploy notes/ })).toBeDefined()
-      await ui.press({ key: `send-${DRAFT.id}` })
-      expect(w.ops('decide_draft')).toEqual([expect.objectContaining({ draftId: DRAFT.id, action: 'send', person: { secret: SECRET, via: 'pane' } })])
-      await ui.unmount()
-    })
-  }
-
-  for (const surface of ['terminal', 'desktop'] as const) {
-    test(`Edit then Send sends the replacement text; Discard discards (${surface})`, async ($, on) => {
-      const w = world(on)
-      await start($)
-      await commandAs($, '', 'composer')
-      const ui = await $.ui.mount({ ...PANE, surface } as never)
-      await ui.press({ key: `row-d-${DRAFT.id}` })
-      await ui.press({ key: `edit-${DRAFT.id}` })
-      await ui.input({ key: `text-${DRAFT.id}`, text: 'Sending them now.' })
-      expect(w.ops('decide_draft')).toEqual([
-        expect.objectContaining({ draftId: DRAFT.id, action: 'send', text: 'Sending them now.', person: { secret: SECRET, via: 'pane' } }),
-      ])
-      // The row stays open after a send; the refreshed list still holds the draft (the fake router lists it).
-      await ui.press({ key: `discard-${DRAFT.id}` })
-      expect(w.ops('decide_draft')[1]).toEqual(expect.objectContaining({ draftId: DRAFT.id, action: 'discard', person: { secret: SECRET, via: 'pane' } }))
-      await ui.unmount()
-    })
-
-    test(`an edit cleared to nothing (or blanks) sends nothing, and the field stays open (${surface})`, async ($, on) => {
-      const w = world(on)
-      await start($)
-      await commandAs($, '', 'composer')
-      const ui = await $.ui.mount({ ...PANE, surface } as never)
-      await ui.press({ key: `row-d-${DRAFT.id}` })
-      await ui.press({ key: `edit-${DRAFT.id}` })
-      await ui.input({ key: `text-${DRAFT.id}`, text: '' })
-      await ui.input({ key: `text-${DRAFT.id}`, text: '  \n ' })
+      for (const key of [`row-d-${DRAFT.id}`, `send-${DRAFT.id}`, `edit-${DRAFT.id}`, `discard-${DRAFT.id}`]) {
+        expect(await ui.find({ type: 'Button', key })).toBeUndefined()
+      }
       expect(w.ops('decide_draft')).toEqual([])
-      expect(w.toasts.at(-1)).toContain('nothing was sent')
-      await ui.input({ key: `text-${DRAFT.id}`, text: 'Sending them now.' })
-      expect(w.ops('decide_draft')).toEqual([expect.objectContaining({ text: 'Sending them now.' })])
       await ui.unmount()
     })
 
@@ -717,7 +690,16 @@ describe('the pane and the band', () => {
     on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
-    expect(w.toasts.some(t => t.startsWith('Draft reply to Alex in DM with Alex'))).toBe(true)
+    expect(w.toasts.some(t => t.startsWith('Draft reply to Alex in DM with Alex, in your Slack message box'))).toBe(true)
+  })
+
+  test('a draft not yet in Slack does not notify; it does once it is placed, and only once', async ($, on) => {
+    const queued = { ...DRAFT, delivery: 'blocked_existing_draft' as const }
+    const w = world(on, { attach: { chunks: [line({ type: 'draft', draft: queued }), line({ type: 'draft', draft: DRAFT }), line({ type: 'draft', draft: DRAFT })], hold: new Promise(() => {}) } })
+    on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(w.toasts.filter(t => t.startsWith('Draft reply to Alex'))).toHaveLength(1)
   })
 })
 

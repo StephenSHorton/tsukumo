@@ -13,7 +13,7 @@ export type Built = { ok: true; body: OpBody } | { ok: false; error: string }
 type Args = Readonly<Record<string, unknown>>
 
 const PLATFORMS: readonly Platform[] = ['slack', 'discord']
-const DRAFT_STATES: readonly DraftState[] = ['pending', 'sent', 'discarded', 'withdrawn', 'failed']
+const DRAFT_STATES: readonly DraftState[] = ['pending', 'sent', 'replaced', 'withdrawn', 'failed']
 const MAX_MESSAGES = 100
 const MAX_DEFER_MINUTES = 720
 
@@ -53,7 +53,8 @@ export const TOOLS: readonly ToolSpec[] = [
   {
     name: 'send_as_me',
     description:
-      "Post as the person, through their speak-for-me gate: it is posted, held as a draft for their approval, or refused, and the result's `why` says which. " +
+      "Post as the person, through their speak-for-me gate: it is posted, put in the person's own Slack message box as a draft for them to send, or refused, and the result's `why` says which. " +
+      "A draft can't be changed or withdrawn once placed, and a second draft to the same conversation and thread is refused (draft_waiting); draft_not_placed means nothing reached Slack. " +
       'Set needs_approval: true (with a reason) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they have not said before, or whenever unsure. ' +
       'Answer a wake with platform, conversation and reply_to from its ref.',
     inputSchema: schema(
@@ -63,7 +64,7 @@ export const TOOLS: readonly ToolSpec[] = [
         thread: str('Thread root message ref, to reply in a thread'),
         reply_to: REF,
         text: str('The message, written as the person would write it'),
-        needs_approval: { type: 'boolean', description: 'Hold it as a draft for the person' },
+        needs_approval: { type: 'boolean', description: "Make it a draft in the person's Slack message box" },
         reason: str('Why it needs approval'),
         allow_duplicate: { type: 'boolean', description: 'Post a second answer to the same message (only in a turn the person typed)' },
       },
@@ -87,13 +88,8 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'list_drafts',
-    description: 'Drafts held for the person, newest first. Read only: no tool can send a draft.',
+    description: "Drafts placed in (or waiting for) the person's Slack message box, newest first. Read only: no tool can send, change or withdraw a draft.",
     inputSchema: schema({ state: { type: 'string', enum: DRAFT_STATES } }),
-  },
-  {
-    name: 'withdraw_draft',
-    description: 'Withdraw a draft you wrote (it is not sent).',
-    inputSchema: schema({ draft_id: str('Draft id from send_as_me or list_drafts') }, ['draft_id']),
   },
   {
     name: 'list_sessions',
@@ -209,10 +205,6 @@ export function buildOp(tool: string, args: Args): Built {
       if (args.state !== undefined && !state) return missing('state')
       return { ok: true, body: only({ op: 'list_drafts' as const, state }) }
     }
-    case 'withdraw_draft': {
-      const draftId = text(args, 'draft_id')
-      return draftId ? { ok: true, body: { op: 'withdraw_draft', draftId } } : missing('draft_id')
-    }
     case 'list_sessions':
       return { ok: true, body: { op: 'list_sessions' } }
     case 'tsukumo_status':
@@ -232,7 +224,7 @@ function draftForModel(d: DraftView) {
     replyTo: d.replyTo?.ref,
     state: d.state,
     text: d.text,
-    edited: d.edited,
+    delivery: d.delivery,
     why: d.why,
     ageMinutes: Math.round(d.ageMs / 60_000),
     stale: d.stale,
@@ -246,6 +238,5 @@ export function resultText(op: OpName, result: OpResult): string {
   const data = result.data as unknown
   if (op === 'get_messages' || op === 'get_message') return JSON.stringify((data as { fenced: string }).fenced)
   if (op === 'list_drafts') return JSON.stringify((data as DraftView[]).map(draftForModel))
-  if (op === 'withdraw_draft') return JSON.stringify(draftForModel(data as DraftView))
   return JSON.stringify(data)
 }

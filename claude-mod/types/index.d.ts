@@ -58,12 +58,16 @@ export interface PersonOp { secret: string; via: 'command' | 'pane' }
 export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
   | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
 
-export type DraftState = 'pending' | 'sent' | 'discarded' | 'withdrawn' | 'failed'
+export type DraftState = 'pending' | 'sent' | 'replaced' | 'withdrawn' | 'failed'
+
+/** Where a draft stands in the person's Slack message box (U11). */
+export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'
 
 export interface DraftView {
   id: string; platform: Platform; conversation: Conversation; thread?: string
   replyTo?: ChatMessage
-  text: string; edited: boolean; state: DraftState
+  text: string; state: DraftState
+  delivery?: DraftDelivery
   why: string
   createdAt: number; ageMs: number; stale: boolean
   sourceEdited?: boolean
@@ -118,8 +122,6 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
   | { op: 'list_drafts'; state?: DraftState }
-  | { op: 'withdraw_draft'; draftId: string }
-  | { op: 'decide_draft'; draftId: string; action: 'send' | 'discard'; text?: string }
   | { op: 'designate_assistant'; takeOver?: boolean }
   | { op: 'release_assistant' }
   | { op: 'set_paused'; paused: boolean }
@@ -156,8 +158,6 @@ export interface OpResultMap {
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
-  withdraw_draft: DraftView
-  decide_draft: DraftView
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }
@@ -228,7 +228,6 @@ declare module 'claude-code' {
       inbox: InboxRow[]
       queue: QueuedWake[]
       expanded: string[]
-      editing: { draftId: string; text: string } | null
       turn: TurnRecord | null
       appendedWake: AppendedWake | null
       personPrompts: PersonPrompt[]

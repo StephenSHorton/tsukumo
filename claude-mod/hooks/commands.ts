@@ -15,8 +15,6 @@ export type Command =
   | { verb: 'policy' }
   | { verb: 'policy-set'; scope: ScopeKind; target: string; tier: Tier | null }
   | { verb: 'drafts' }
-  | { verb: 'send'; draftId: string; text?: string }
-  | { verb: 'discard'; draftId: string }
   | { verb: 'set'; key: string; value: string | number | boolean }
   | { verb: 'setup' }
   | { verb: 'usage'; why?: string }
@@ -28,8 +26,7 @@ export const USAGE = [
   '/tsukumo pause | resume                    stop or restart wakes (messages keep queueing)',
   '/tsukumo policy                            list your rules',
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
-  '/tsukumo drafts                            pending drafts',
-  '/tsukumo send <draft-id> [replacement text] | discard <draft-id>',
+  '/tsukumo drafts                            pending drafts (each is in your Slack message box: send it from Slack)',
   '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, idleMinutes, sdkPostsAsPerson',
   '/tsukumo setup                             how to connect Slack',
 ].join('\n')
@@ -78,16 +75,9 @@ export function parseCommand(args: string): Command {
     }
     case 'drafts':
       return { verb: 'drafts' }
-    case 'send': {
-      // The replacement keeps its own spacing and line breaks.
-      const [, draftId, replacement = ''] = /^\s*\S+\s+(\S+)\s*([\s\S]*)$/.exec(args) ?? []
-      if (!draftId) return { verb: 'usage', why: 'Give the draft id.' }
-      return replacement.trim() ? { verb: 'send', draftId, text: replacement.trim() } : { verb: 'send', draftId }
-    }
-    case 'discard': {
-      const [draftId] = rest
-      return draftId ? { verb: 'discard', draftId } : { verb: 'usage', why: 'Give the draft id.' }
-    }
+    case 'send':
+    case 'discard':
+      return { verb: 'usage', why: "Drafts are in your Slack message box: send, edit or delete them there. Tsukumo can't change one." }
     case 'set': {
       const [key = '', ...value] = rest
       if (!SETTING_KEYS.includes(key) || value.length === 0) return { verb: 'usage', why: `Settings: ${SETTING_KEYS.join(', ')}.` }
@@ -145,10 +135,20 @@ export function policyText(rules: readonly PolicyRule[]): string {
   return rules.map(r => `${scopeText(r.scope)} → ${r.tier} (set ${new Date(r.setAt).toISOString()} by ${r.setVia})`).join('\n')
 }
 
+const DELIVERY_WORD: Record<NonNullable<DraftView['delivery']>, string> = {
+  placed: 'in your Slack message box',
+  blocked_existing_draft: 'blocked: you have a draft open there',
+  queued: 'not in Slack yet',
+  failed: 'not placed',
+}
+
 /** `/tsukumo drafts`: refs, not names or chat text, since the model reads command output too (9.2). */
 export function draftsText(drafts: readonly DraftView[]): string {
   if (drafts.length === 0) return 'No pending drafts.'
   return drafts
-    .map(d => `${d.id} · ${d.conversation.ref}${d.replyTo ? ` · answers ${d.replyTo.ref}` : ''} · held: ${d.why}${d.stale ? ' · stale' : ''}\n  ${d.text.replace(/\n/g, '\n  ')}`)
+    .map(d => {
+      const where = d.delivery ? ` · ${DELIVERY_WORD[d.delivery]}` : ''
+      return `${d.id} · ${d.conversation.ref}${d.replyTo ? ` · answers ${d.replyTo.ref}` : ''}${where} · held: ${d.why}${d.stale ? ' · stale' : ''}\n  ${d.text.replace(/\n/g, '\n  ')}`
+    })
     .join('\n')
 }

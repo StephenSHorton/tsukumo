@@ -1,67 +1,46 @@
-// The pane's drafts (design v2, 8.5, 15.5): pending first, one row each; an
-// open row shows the message it answers, the draft, why it was held, and
-// Send, Edit (then Send) and Discard. Every button is a person's own act.
+// The pane's drafts (design v2, 8.5, U11): read only. A draft lives in the
+// person's own Slack message box; they send it from Slack. One compact row per
+// pending draft says where it is and what it waits for. No buttons: Tsukumo
+// cannot send, change or remove a draft once it is in Slack.
 
 import type { DraftView } from '../../types'
-import { age, draftChip, plainSlack, SLACK } from '../look'
-import { itemRow, quoted, type Ui } from './row'
-
-export type DraftActions = {
-  toggle: (key: string) => void
-  send: (draftId: string, text?: string) => void
-  edit: (draftId: string, text: string) => void
-  cancelEdit: () => void
-  discard: (draftId: string) => void
-}
+import { age, draftChip, draftWaits, oneLine, SLACK } from '../look'
+import type { Ui } from './row'
 
 export type DraftsModel = {
   drafts: readonly DraftView[]
-  expanded: readonly string[]
-  editing: { draftId: string; text: string } | null
   columns: number
 }
 
-/** Pending and failed drafts, the ones a person can act on, oldest first. */
-export function actionable(drafts: readonly DraftView[]): DraftView[] {
-  return drafts.filter(d => d.state === 'pending' || d.state === 'failed').sort((a, b) => a.createdAt - b.createdAt)
+/** Pending drafts, oldest first. */
+export function pending(drafts: readonly DraftView[]): DraftView[] {
+  return drafts.filter(d => d.state === 'pending').sort((a, b) => a.createdAt - b.createdAt)
 }
 
-export const draftKey = (id: string) => `d-${id}`
+const WHERE_MAX = 28
 
-function openDraft(ui: Ui, d: DraftView, model: DraftsModel, act: DraftActions) {
-  const { Box, Text, Button, Input } = ui
-  const isEditing = model.editing?.draftId === d.id
+function draftRow(ui: Ui, d: DraftView, columns: number) {
+  const { Box, Text } = ui
+  const chip = draftChip(d)
+  const where = oneLine(d.conversation.name, WHERE_MAX)
+  const waits = draftWaits(d)
+  const when = age(d.ageMs)
+  // chip, "Draft in ", " · ", the age and the spaces between
+  const room = columns - (chip.text.length + 1 + 9 + where.length + 3 + 1 + when.length)
   return (
-    <Box key={`open-${d.id}`} flexDirection="column" paddingLeft={2}>
-      {d.replyTo ? <Text dimColor>{`answers ${d.replyTo.authorName}:`}</Text> : <Text dimColor>a new message</Text>}
-      {d.replyTo ? quoted(ui, `src-${d.id}`, plainSlack(d.replyTo.text)) : null}
-      {isEditing ? (
-        <Input key={`text-${d.id}`} label="Draft" value={model.editing?.text ?? d.text} submitLabel="Send" onSubmit={text => act.send(d.id, text)} />
-      ) : (
-        <Text wrap="wrap">{d.text}</Text>
-      )}
-      <Text dimColor wrap="wrap">{`held: ${d.why}${d.stale ? ` · stale, ${age(d.ageMs)} old` : ''}`}</Text>
-      {d.error ? (
-        <Text color={SLACK.red} wrap="wrap">
-          {d.error}
-        </Text>
-      ) : null}
-      <Box gap={1}>
-        {isEditing ? null : <Button key={`send-${d.id}`} label="Send" variant="primary" onPress={() => act.send(d.id)} />}
-        {isEditing ? (
-          <Button key={`cancel-${d.id}`} label="Cancel" onPress={act.cancelEdit} />
-        ) : (
-          <Button key={`edit-${d.id}`} label="Edit" onPress={() => act.edit(d.id, d.text)} />
-        )}
-        <Button key={`discard-${d.id}`} label="Discard" onPress={() => act.discard(d.id)} />
-      </Box>
+    <Box key={`d-${d.id}`}>
+      <Text color={chip.color}>{chip.text}</Text>
+      <Text>{` Draft in `}</Text>
+      <Text bold>{where}</Text>
+      <Text dimColor>{` · ${oneLine(waits, Math.max(8, room))} `}</Text>
+      <Text dimColor>{when}</Text>
     </Box>
   )
 }
 
-export function draftsSection(ui: Ui, model: DraftsModel, act: DraftActions) {
+export function draftsSection(ui: Ui, model: DraftsModel) {
   const { Box, Text } = ui
-  const list = actionable(model.drafts)
+  const list = pending(model.drafts)
   return (
     <Box key="drafts" flexDirection="column">
       <Box gap={1}>
@@ -72,27 +51,8 @@ export function draftsSection(ui: Ui, model: DraftsModel, act: DraftActions) {
           </Text>
         ) : null}
       </Box>
-      {list.length === 0 ? <Text dimColor>No drafts waiting for you.</Text> : null}
-      {list.map(d => {
-        const key = draftKey(d.id)
-        const isOpen = model.expanded.includes(key)
-        return (
-          <Box key={key} flexDirection="column">
-            {itemRow(ui, {
-              key,
-              isOpen,
-              from: d.replyTo?.authorName ?? 'new post',
-              conversation: d.conversation.name,
-              chip: draftChip(d),
-              age: age(d.ageMs),
-              text: d.text,
-              columns: model.columns,
-              onToggle: () => act.toggle(key),
-            })}
-            {isOpen ? openDraft(ui, d, model, act) : null}
-          </Box>
-        )
-      })}
+      {list.length === 0 ? <Text dimColor>No drafts waiting in Slack.</Text> : null}
+      {list.map(d => draftRow(ui, d, model.columns))}
     </Box>
   )
 }

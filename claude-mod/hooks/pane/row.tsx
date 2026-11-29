@@ -6,7 +6,7 @@ import type { Elements } from 'claude-code'
 
 import { oneLine } from '../look'
 
-export type Ui = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button' | 'Input'> & { Svg?: Elements['desktop']['Svg'] }
+export type Ui = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button'> & { Svg?: Elements['desktop']['Svg'] }
 
 export type RowParts = {
   key: string
