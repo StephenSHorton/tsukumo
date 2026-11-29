@@ -362,7 +362,7 @@ async function changedSince(
   } catch (err) {
     return fallback('failed', { err })
   }
-  const canary = canaryOf(platform, snapshot, since, io.now() - SEARCH_SETTLE_MS)
+  const canary = canaryOf(io.repo, adapter.account.workspace, snapshot, since, io.now() - SEARCH_SETTLE_MS)
   if (canary !== null) {
     const seen = changed.get(canary.conversation)
     if (seen === undefined || compareMessageIds(platform, seen, canary.id) < 0) return fallback('missed a stored message', { conversation: canary.conversation })
@@ -371,17 +371,25 @@ async function changedSince(
 }
 
 /**
- * The newest stored message (a snapshot watermark) after `since` and old
- * enough to be indexed: a search answer that does not name it is short, not
- * empty news, so it is not trusted (an `after:` query misread, a scope cut).
+ * The newest stored message after `since`, old enough to be indexed, that
+ * search returns (has text, not a bot post: Slack search leaves out bot and
+ * attachment-only posts) and that was stored before this run (at or before its
+ * conversation's snapshot watermark). A search answer that does not name it is
+ * short, not empty news, so it is not trusted (an `after:` query misread, a
+ * scope cut).
  */
-function canaryOf(platform: Platform, snapshot: ReadonlyMap<string, string>, since: number, indexedBy: number): { conversation: string; id: string } | null {
-  let best: { conversation: string; id: string; at: number } | null = null
-  for (const [conversation, id] of snapshot) {
-    const at = messageIdMs(platform, id)
-    if (at > since && at <= indexedBy && (best === null || at > best.at)) best = { conversation, id, at }
+function canaryOf(
+  repo: Repo, workspace: string, snapshot: ReadonlyMap<string, string>, since: number, indexedBy: number,
+): { conversation: string; id: string } | null {
+  if (indexedBy < since) return null
+  for (const m of repo.messages.searchable(workspace, since + 1, indexedBy, 50)) {
+    const parts = parseRef(m.ref, 'message')
+    if (parts === null) continue
+    const { platform, messageId: id } = parts
+    const watermark = snapshot.get(m.conversation)
+    if (watermark !== undefined && compareMessageIds(platform, id, watermark) <= 0) return { conversation: m.conversation, id }
   }
-  return best && { conversation: best.conversation, id: best.id }
+  return null
 }
 
 function newerThanStart(platform: Platform, conversation: string, starts: ReadonlyMap<string, string>, changed: ReadonlyMap<string, string>): boolean {

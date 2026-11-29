@@ -281,6 +281,12 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         const r = one('SELECT * FROM messages WHERE ref = ?', ref)
         return r && toMessage(r)
       },
+      searchable: (workspace, from, to, limit) =>
+        all(
+          `SELECT ref, conversation FROM messages WHERE conversation LIKE ? AND author_kind != 'bot' AND deleted = 0
+             AND trim(text) != '' AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`,
+          `${workspace}/%`, from, to, limit,
+        ).map((r) => ({ ref: str(r.ref!), conversation: str(r.conversation!) })),
       list: (conversation, { thread, limit, before }) => {
         const where = ['conversation = ?']
         const params: SqlValue[] = [conversation]

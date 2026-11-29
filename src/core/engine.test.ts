@@ -1813,6 +1813,16 @@ describe('catch-up (7.5)', () => {
     expect(x.logs).toContain('warn catch-up search missed a stored message; reading every listed conversation')
   })
 
+  test('7.5 step 3, canary: a newer bot post search never returns does not make the answer untrusted', async () => {
+    const { x, adapter } = searchSetup()
+    // CHAN's newest stored message is a bot alert (no text): Slack search leaves those out.
+    x.repo.messages.upsertWithWatermark({ msg: { ...msg(CHAN, 5_500), text: '' }, author: 'bot', via: 'live', conversation: conv(CHAN), dedupeKey: 'c5500' })
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(x.logs.some((l) => l.includes('missed a stored message'))).toBe(false)
+    expect(adapter.historyOf).not.toContain(DM)
+  })
+
   test('7.5 step 3: stopped before the second search, every skipped conversation keeps its marker for the next run', async () => {
     const adapter = new (class extends Recording {
       override async *history(c: string, o: { oldest?: string; limit: number }) {
