@@ -29,11 +29,8 @@ describe('planEvent (6.2 Events, Edits/deletes, Dedupe keys)', () => {
     expect(planEvent(eventOf('message-deleted'))).toEqual({ type: 'delete', channel: DM, ts: '1700000000.000100', key: `slack:${DM}:1700000000.000100:delete` })
   })
 
-  test('reaction key is item ts, user, reaction, event ts', () => {
-    expect(planEvent(eventOf('reaction-self-dm-approve'))).toEqual({
-      type: 'reaction', channel: SELF_DM, ts: '1700000550.000700', user: SELF, reaction: 'white_check_mark',
-      key: dedupeKey.reaction('1700000550.000700', SELF, 'white_check_mark', '1700000600.000800'),
-    })
+  test('reaction_added is ignored: reactions approve nothing (U11)', () => {
+    expect(planEvent(eventOf('reaction-added'))).toEqual({ type: 'ignore', why: 'event reaction_added' })
   })
 
   test('system subtypes are ignored; listed subtypes are messages', () => {

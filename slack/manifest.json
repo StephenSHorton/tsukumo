@@ -21,7 +21,6 @@
         "mpim:read",
         "im:write",
         "chat:write",
-        "reactions:read",
         "reactions:write",
         "users:read",
         "search:read"
@@ -34,8 +33,7 @@
         "message.im",
         "message.mpim",
         "message.channels",
-        "message.groups",
-        "reaction_added"
+        "message.groups"
       ]
     },
     "interactivity": {

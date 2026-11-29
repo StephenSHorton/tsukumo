@@ -28,14 +28,11 @@ export interface RawMessage {
 
 export interface RawFile { id?: string; name?: string; title?: string; mimetype?: string; size?: number; url_private?: string }
 
-/** An Events API `event` (message or reaction). */
+/** An Events API `event`. */
 export interface RawEvent extends RawMessage {
-  event_ts?: string
   message?: RawMessage
   previous_message?: RawMessage
   deleted_ts?: string
-  reaction?: string
-  item?: { type?: string; channel?: string; ts?: string }
 }
 
 /** Subtypes that are ordinary messages (6.2 Events). Anything else not handled below is a system message and ignored. */
@@ -55,7 +52,6 @@ export const dedupeKey = {
   message: (channel: string, ts: string) => `slack:${channel}:${ts}`,
   edit: (channel: string, ts: string, editedTs: string) => `slack:${channel}:${ts}:edit:${editedTs}`,
   delete: (channel: string, ts: string) => `slack:${channel}:${ts}:delete`,
-  reaction: (itemTs: string, user: string, reaction: string, eventTs: string) => `slack:${itemTs}:${user}:${reaction}:${eventTs}`,
 }
 
 /** Slack ts → epoch ms. */
@@ -154,21 +150,19 @@ export function toChatMessage(m: RawMessage, channel: string, scope: NormalizeSc
   return msg
 }
 
-/** What an Events API `message`/`reaction_added` event becomes, before names are resolved. */
+/** What an Events API `message` event becomes, before names are resolved. */
 export type EventPlan =
   | { type: 'message'; channel: string; raw: RawMessage; key: string }
   | { type: 'edit'; channel: string; raw: RawMessage; key: string }
   | { type: 'delete'; channel: string; ts: string; key: string }
-  | { type: 'reaction'; channel: string; ts: string; user: string; reaction: string; key: string }
   | { type: 'ignore'; why: string }
 
-/** Classifies a raw event by shape only (6.2 Events, Edits/deletes). */
+/**
+ * Classifies a raw event by shape only (6.2 Events, Edits/deletes). Anything
+ * but a message is ignored, including the `reaction_added` an app installed
+ * from an older manifest still sends (U11).
+ */
 export function planEvent(e: RawEvent): EventPlan {
-  if (e.type === 'reaction_added') {
-    const { item } = e
-    if (item?.type !== 'message' || !item.channel || !item.ts || !e.user || !e.reaction) return { type: 'ignore', why: 'reaction on a non-message' }
-    return { type: 'reaction', channel: item.channel, ts: item.ts, user: e.user, reaction: e.reaction, key: dedupeKey.reaction(item.ts, e.user, e.reaction, e.event_ts ?? '') }
-  }
   if (e.type !== 'message') return { type: 'ignore', why: `event ${e.type ?? 'unknown'}` }
   const channel = e.channel
   if (!channel) return { type: 'ignore', why: 'message without channel' }

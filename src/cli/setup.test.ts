@@ -49,7 +49,7 @@ describe('slack/manifest.json', () => {
     expect(MANIFEST.oauth_config.scopes.user).toEqual([
       'channels:history', 'groups:history', 'im:history', 'mpim:history',
       'channels:read', 'groups:read', 'im:read', 'mpim:read',
-      'im:write', 'chat:write', 'reactions:read', 'reactions:write', 'users:read', 'search:read',
+      'im:write', 'chat:write', 'reactions:write', 'users:read', 'search:read',
     ])
     expect(MANIFEST.oauth_config.scopes.bot).toBeUndefined()
     expect(MANIFEST.features).toBeUndefined()
@@ -58,7 +58,7 @@ describe('slack/manifest.json', () => {
 
   test('subscribes to user events only, with Socket Mode on and no interactivity', () => {
     expect(MANIFEST.settings.event_subscriptions).toEqual({
-      user_events: ['message.im', 'message.mpim', 'message.channels', 'message.groups', 'reaction_added'],
+      user_events: ['message.im', 'message.mpim', 'message.channels', 'message.groups'],
     })
     expect(MANIFEST.settings.socket_mode_enabled).toBe(true)
     expect(MANIFEST.settings.interactivity.is_enabled).toBe(false)
