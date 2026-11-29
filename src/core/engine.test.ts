@@ -874,6 +874,121 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
+  test('15.5: the person sends in the DM while the check\'s read is slow: their send, parked behind the mutex, resolves the draft before any placement', async () => {
+    legacy('d_LEGACY01')
+    const read = Promise.withResolvers<void>()
+    let entered = false
+    const slow = new (class extends SlowCatchup {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        entered = true
+        await read.promise
+        yield* super.history(c, o)
+      }
+    })(account)
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => entered)
+    // Live, during the check: a self message waits for the mutex the attempt holds (6.1).
+    slow.emit({ type: 'message', eventId: 'live-send', msg: msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }), via: 'live' })
+    for (let i = 0; i < 20; i++) await Bun.sleep(0)
+    read.resolve()
+    await until(() => again.repo.drafts.get('d_LEGACY01')!.state !== 'pending')
+    expect(slow.draftCalls).toHaveLength(0)
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
+    slow.release()
+    await again.engine.idle()
+    expect(again.repo.messages.get(ref(DM, LATER))!.authorKind).toBe('person')
+    again.repo.close()
+  })
+
+  test('15.5: a post of ours found by the check is not the person\'s: the draft is placed', async () => {
+    legacy('d_LEGACY01')
+    const id = 'p_OURS0001'
+    h.repo.agentPosts.reserve({
+      id, conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    h.repo.agentPosts.confirm(id, ref(DM, LATER), h.clock.t)
+    const slow = new SlowCatchup(account)
+    slow.seedMessage(msg(DM, LATER, { ...fromSelf, isBot: true, text: 'posted by the assistant' }))
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => slow.draftCalls.length > 0)
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'placed' })
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
+  test('15.5 Not ready: a failed start-up lookup still lets drafts go out, but not where a post of ours is still unclear', async () => {
+    legacy('d_LEGACY01')
+    h.repo.drafts.insert({
+      id: 'd_LEGACY02', platform: 'slack', conversation: GDM, thread: null, replyTo: null, text: 'group draft', files: [],
+      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
+      clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null, sentRef: null, decidedBy: null,
+      createdAt: h.clock.t,
+    })
+    // Left `posting` by a crash: `unknown` at start, looked up before any placement (7.4).
+    h.repo.agentPosts.reserve({
+      id: 'p_UNCLEAR1', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    const slow = new SlowCatchup(account)
+    const again = harness({ dir: h.dir, adapter: slow })
+    // The lookup itself fails: the unknown row stays.
+    const list = again.repo.agentPosts.listByState.bind(again.repo.agentPosts)
+    let failed = false
+    again.repo.agentPosts.listByState = (state) => {
+      if (state === 'unknown' && !failed) {
+        failed = true
+        throw new Error('database is locked')
+      }
+      return list(state)
+    }
+    await again.engine.start()
+    await until(() => slow.draftCalls.length > 0)
+    for (let i = 0; i < 20; i++) await Bun.sleep(0)
+    expect(slow.draftCalls.map((c) => c.conversation)).toEqual([GDM])
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'queued', attempts: 0 })
+    expect(again.repo.drafts.get('d_LEGACY01')!.nextAttemptAt).not.toBeNull()
+    expect(again.logs).toContain('warn lookup of unclear posts failed')
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
+  test('15.5 Not ready: no placement, not even a due retry, until the start-up lookup of unclear posts is done', async () => {
+    h.repo.drafts.insert({
+      id: 'd_RETRY002', platform: 'slack', conversation: GDM, thread: null, replyTo: null, text: 'group draft', files: [],
+      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
+      clientMsgId: null, placedAt: null, attempts: 1, maybePlaced: false, nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout',
+      sentRef: null, decidedBy: null, createdAt: h.clock.t - 10,
+    })
+    h.repo.agentPosts.reserve({
+      id: 'p_UNCLEAR2', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    const lookup = Promise.withResolvers<void>()
+    let looking = false
+    const adapter = new (class extends FakeAdapter {
+      override async findOwnPost(c: string, t: string | undefined, id: string, since: number) {
+        looking = true
+        await lookup.promise
+        return super.findOwnPost(c, t, id, since)
+      }
+    })(account)
+    const again = harness({ dir: h.dir, adapter })
+    await again.engine.start()
+    await until(() => looking)
+    again.engine.runTimers()
+    for (let i = 0; i < 20; i++) await Bun.sleep(0)
+    expect(adapter.draftCalls).toHaveLength(0)
+    lookup.resolve()
+    await again.engine.idle()
+    expect(adapter.draftCalls.map((c) => c.conversation)).toEqual([GDM])
+    again.repo.close()
+  })
+
   test('7.4: a direct reply cut by a crash answers its message at restart', async () => {
     h.adapter.scriptPost({ kind: 'hold' })
     void send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })

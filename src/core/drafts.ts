@@ -102,6 +102,12 @@ export interface DraftIO {
    * unclear there): then nothing is placed.
    */
   checkDestination(d: DraftRow): Promise<boolean>
+  /**
+   * 15.5: the person's posts in `conversation` heard while the caller held its
+   * mutex (live self events wait for it, 6.1) go through 15.7 now, before a
+   * placement call, so a send made during a slow destination check is seen.
+   */
+  heardMeanwhile(conversation: string): void
   conversation(ref: string): Conversation | null
   /** The conversation's post mutex (6.1): every placement attempt runs under it. */
   withLock<T>(conversation: string, fn: () => Promise<T>): Promise<T>
@@ -186,6 +192,9 @@ export class DraftDesk {
       d = this.get(id)
       if (!d || !awaitingPlacement(d)) return d
     }
+    this.io.heardMeanwhile(d.conversation)
+    d = this.get(id)
+    if (!d || !awaitingPlacement(d)) return d
     // One live draft of ours per message box: this one waits until the person sends the other.
     const others = this.io.repo.drafts.pendingAt(d.conversation, d.thread).filter((o) => o.id !== id)
     if (others.some((o) => o.delivery === 'placed')) return this.blocked(d, 'another of our drafts is in that message box')

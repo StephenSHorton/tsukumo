@@ -188,6 +188,7 @@ class CoreEngineImpl implements CoreEngine {
       ready: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up' && this.recovered.has(workspace),
       caughtUp: (workspace) => !this.downSnapshots.has(workspace) && !this.catchingUp.has(workspace),
       checkDestination: (d) => this.checkDestination(d),
+      heardMeanwhile: (conversation) => this.heardMeanwhile(conversation),
       conversation: (ref) => this.conversationRow(ref),
       withLock: (conversation, fn) => this.withLock(conversation, fn),
       emit: (e) => this.emit(e),
@@ -526,8 +527,7 @@ class CoreEngineImpl implements CoreEngine {
   private async checkDestination(d: DraftRow): Promise<boolean> {
     const adapter = this.adapterFor(d.conversation)
     if (!adapter) return false
-    const unclear = this.repo.agentPosts.listByState('unknown').concat(this.repo.agentPosts.listByState('posting'))
-    if (unclear.some((p) => p.conversation === d.conversation)) return false
+    if (this.unclearIn(d.conversation)) return false
     const created = messageIdAt(adapter.platform, d.createdAt)
     const mark = this.repo.conversations.get(d.conversation)?.watermark ?? null
     const oldest = mark !== null && compareMessageIds(adapter.platform, mark, created) < 0 ? mark : created
@@ -546,6 +546,26 @@ class CoreEngineImpl implements CoreEngine {
       .sort((a, b) => a.at - b.at || compareMessageRefs(a.ref, b.ref))
     for (const m of posts) this.personPosted(m)
     return true
+  }
+
+  /**
+   * 15.5: self messages parked behind the caller's mutex that are not ours
+   * are the person's, heard while a placement attempt ran; they go through
+   * 15.7 now (and again, unchanged, once released). Skipped while a post of
+   * ours there is unclear, as in checkDestination.
+   */
+  private heardMeanwhile(conversation: string): void {
+    const parked = this.parked.get(conversation) ?? []
+    if (parked.length === 0 || this.unclearIn(conversation)) return
+    for (const { ev } of parked) {
+      if (ev.type !== 'message' || !ev.msg.fromSelf || ev.msg.conversationKind === 'self_dm') continue
+      if (this.repo.agentPosts.byRef(ev.msg.ref) === null) this.personPosted(ev.msg)
+    }
+  }
+
+  /** A post of ours in `conversation` whose outcome is not known yet (7.4). */
+  private unclearIn(conversation: string): boolean {
+    return this.repo.agentPosts.listByState('unknown').concat(this.repo.agentPosts.listByState('posting')).some((p) => p.conversation === conversation)
   }
 
   /** 15.7: the person posted. It resolves the draft waiting there (U11) and answers items in its scope. */
