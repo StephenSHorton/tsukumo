@@ -223,7 +223,8 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
 
   const searchedAt = io.now()
   const changed = await changedSince(io, adapter, starts)
-  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot))
+  const activeSince = activeAtStopFrom(platform, snapshot)
+  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot, activeSince))
   const run = new CatchupRun(io, adapter, starts)
   const ended = await run.reads(first)
   if (ended || changed === null) return
@@ -278,16 +279,21 @@ function newerThanStart(platform: Platform, conversation: string, starts: Readon
   return newest !== undefined && start !== undefined && compareMessageIds(platform, newest, start) > 0
 }
 
+/** Epoch ms from which a snapshot watermark counts as active when the router stopped: 10 min before the newest. */
+function activeAtStopFrom(platform: Platform, snapshot: ReadonlyMap<string, string>): number {
+  let newest = -Infinity
+  for (const id of snapshot.values()) newest = Math.max(newest, messageIdMs(platform, id))
+  return newest - ACTIVE_AT_STOP_MS
+}
+
 /** 7.5 step 3: read when search shows a newer message, something waits there, or it was active when the router stopped. */
 function pick(
   platform: Platform, conversation: string, starts: ReadonlyMap<string, string>, changed: ReadonlyMap<string, string>,
-  always: ReadonlySet<string>, snapshot: ReadonlyMap<string, string>,
+  always: ReadonlySet<string>, snapshot: ReadonlyMap<string, string>, activeSince: number,
 ): boolean {
   if (always.has(conversation) || newerThanStart(platform, conversation, starts, changed)) return true
   const mark = snapshot.get(conversation)
-  if (mark === undefined) return false
-  const newest = Math.max(...[...snapshot.values()].map((id) => messageIdMs(platform, id)))
-  return messageIdMs(platform, mark) >= newest - ACTIVE_AT_STOP_MS
+  return mark !== undefined && messageIdMs(platform, mark) >= activeSince
 }
 
 /** The reads of one catch-up run, in one or two batches (7.5 step 3), with progress and pending markers. */
