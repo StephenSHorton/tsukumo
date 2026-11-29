@@ -901,6 +901,35 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
+  test('15.5: our own echo parked during the check is not the person\'s send: the draft is placed', async () => {
+    legacy('d_LEGACY01')
+    h.repo.agentPosts.reserve({
+      id: 'p_OURS0002', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    h.repo.agentPosts.confirm('p_OURS0002', ref(DM, LATER), h.clock.t)
+    const read = Promise.withResolvers<void>()
+    let entered = false
+    const slow = new (class extends SlowCatchup {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        entered = true
+        await read.promise
+        yield* super.history(c, o)
+      }
+    })(account)
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    await until(() => entered)
+    slow.emit({ type: 'message', eventId: 'late-echo', msg: msg(DM, LATER, { ...fromSelf, isBot: true, text: 'posted by the assistant' }), via: 'live' })
+    for (let i = 0; i < 20; i++) await Bun.sleep(0)
+    read.resolve()
+    await until(() => slow.draftCalls.length > 0)
+    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'placed' })
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
   test('15.5: a post of ours found by the check is not the person\'s: the draft is placed', async () => {
     legacy('d_LEGACY01')
     const id = 'p_OURS0001'
@@ -987,6 +1016,43 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     await again.engine.idle()
     expect(adapter.draftCalls.map((c) => c.conversation)).toEqual([GDM])
     again.repo.close()
+  })
+
+  /** A due retry in the DM queued behind our held post there, with the person's send parked meanwhile. */
+  async function retryBehindHeldPost(unclear: boolean): Promise<void> {
+    h.repo.drafts.insert({
+      id: 'd_RETRY003', platform: 'slack', conversation: DM, thread: null, replyTo: null, text: 'Sounds good', files: [],
+      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
+      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: false,
+      nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout', sentRef: null, decidedBy: null, createdAt: h.clock.t - 10,
+    })
+    h.adapter.scriptPost({ kind: 'hold' })
+    const sending = send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
+    const held = await h.adapter.nextHeld()
+    h.engine.runTimers()
+    h.adapter.emit({ type: 'message', eventId: 'parked-send', msg: msg(DM, LATER, { ...fromSelf, text: 'call me instead' }), via: 'live' })
+    for (let i = 0; i < 20; i++) await Bun.sleep(0)
+    if (unclear) {
+      h.repo.agentPosts.reserve({
+        id: 'p_UNCLEAR3', conversation: DM, thread: null, replyTo: null, textHash: 'y', sessionId: ASSISTANT,
+        draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+      }, 0)
+      h.repo.agentPosts.markUnknown('p_UNCLEAR3')
+    }
+    held.release()
+    await sending
+    await h.engine.idle()
+  }
+
+  test('15.5: caught up, a send parked behind another holder of the mutex resolves a retry queued there before its call', async () => {
+    await retryBehindHeldPost(false)
+    expect(h.adapter.draftCalls).toHaveLength(0)
+    expect(h.repo.drafts.get('d_RETRY003')).toMatchObject({ state: 'replaced', sentRef: ref(DM, LATER) })
+  })
+
+  test('15.5: a parked self message is not taken as the person\'s while a post of ours there is unclear', async () => {
+    await retryBehindHeldPost(true)
+    expect(h.adapter.draftCalls).toHaveLength(1)
   })
 
   test('7.4: a direct reply cut by a crash answers its message at restart', async () => {
@@ -1606,6 +1672,8 @@ describe('catch-up (7.5)', () => {
     expect(adapter.historyOf.sort()).toEqual([CHAN, DM, GDM].sort())
     expect(adapter.searches).toHaveLength(1)
     expect(x.logs).toContain('warn catch-up search failed; reading every listed conversation')
+    // The fallback reads finished the run: no bound is owed.
+    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
   })
 
   test('7.5 step 3, canary: an answer that misses a stored message search must have indexed is not trusted', async () => {
@@ -1700,6 +1768,8 @@ describe('catch-up (7.5)', () => {
     adapter.scriptSearch(() => new Map([[DM, ts(3_000)], [GDM, ts(5_000)]]))
     await x.start()
     expect(x.repo.meta.get(`catchup.owed:${WS}`)).toBe(JSON.stringify([DM]))
+    // One no longer listed is dropped.
+    x.repo.meta.set(`catchup.owed:${WS}`, JSON.stringify([DM, `${WS}/C0999GONE`]))
     const dir = x.dir
     x.repo.close()
     const next = new Recording(account)
@@ -1756,6 +1826,85 @@ describe('catch-up (7.5)', () => {
     expect(adapter.calls.replies).toBe(1)
     expect(adapter.searches).toHaveLength(1)
     expect(Object.keys(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!)).sort()).toEqual([CHAN, DM].sort())
+  })
+
+  test('7.5 step 3: markers left with no search bound kept (an older build, overlapping runs) make the run search from the floor', async () => {
+    const { x, adapter } = searchSetup()
+    x.repo.meta.set(`catchup.pending:${WS}`, JSON.stringify({ [DM]: ts(1) }))
+    adapter.seedMessage(msg(DM, 3_000))
+    searchSees(adapter, [[DM, 3_000], [GDM, 5_000]])
+    await x.start()
+    expect(adapter.searches[0]).toBe(T0 - 24 * 3_600_000)
+    expect(x.repo.inbox.get(ref(DM, 3_000))?.state).toBe('queued')
+  })
+
+  test('7.5 step 3: the search bound never reaches before the lookback floor', async () => {
+    const { x, adapter } = searchSetup()
+    x.repo.settings.set('catchupHours', 1, T0 - 1)
+    adapter.scriptSearch(() => new Map())
+    await x.start()
+    expect(adapter.searches[0]).toBe(T0 - 3_600_000)
+  })
+
+  test('7.5 step 3: a kept bound older than the lookback floor is the floor', async () => {
+    const { x, adapter } = searchSetup()
+    x.repo.meta.set(`catchup.since:${WS}`, '0')
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(adapter.searches[0]).toBe(T0 - 24 * 3_600_000)
+  })
+
+  test('7.5 step 3: on a first run, with nothing stored, only what search names is read', async () => {
+    const adapter = new Recording(account)
+    const x = fresh(adapter)
+    adapter.seedMessage(msg(GDM, 5_000))
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(adapter.searches[0]).toBe(T0 - 24 * 3_600_000)
+    expect(adapter.historyOf).toEqual([GDM])
+  })
+
+  test('7.5 step 6: a live message that could not be stored is read on the next run, although later messages move the bound past it', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    const real = x.repo.messages.upsertWithWatermark
+    x.repo.messages.upsertWithWatermark = () => {
+      throw new Error('disk I/O error')
+    }
+    await x.live(msg(DM, 6_000))
+    x.repo.messages.upsertWithWatermark = real
+    await x.live(msg(GDM, 9_000))
+    expect(x.repo.messages.get(ref(DM, 6_000))).toBeNull()
+    const dir = x.dir
+    x.repo.close()
+    const next = new Recording(account)
+    const y = harness({ dir, adapter: next })
+    h = y
+    next.seedMessage(msg(DM, 6_000))
+    next.seedMessage(msg(GDM, 9_000))
+    searchSees(next, [[DM, 6_000], [GDM, 9_000]])
+    await y.start()
+    expect(next.searches[0]).toBe(at(9_000) - MARGIN)
+    expect(next.historyOf).toContain(DM)
+    expect(y.repo.inbox.get(ref(DM, 6_000))?.state).toBe('queued')
+    expect(y.repo.meta.get(`catchup.owed:${WS}`)).toBe('[]')
+  })
+
+  test('7.5 step 6: a fetched message that could not be stored leaves its read not done: marker kept, read owed', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.seedMessage(msg(DM, 3_000))
+    adapter.seedMessage(msg(DM, 3_001))
+    adapter.scriptSearch(() => new Map([[DM, ts(3_001)], [GDM, ts(5_000)]]))
+    const real = x.repo.messages.upsertWithWatermark.bind(x.repo.messages)
+    x.repo.messages.upsertWithWatermark = (row) => {
+      if (row.msg.ref === ref(DM, 3_000)) throw new Error('disk I/O error')
+      return real(row)
+    }
+    await x.start()
+    expect(x.repo.messages.get(ref(DM, 3_001))).not.toBeNull()
+    expect(x.repo.meta.get(`catchup.owed:${WS}`)).toBe(JSON.stringify([DM]))
+    expect(Object.keys(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!))).toEqual([DM])
   })
 
   test('R3: a crash between receipt and storage leaves the watermark behind; the restart catches the message', async () => {

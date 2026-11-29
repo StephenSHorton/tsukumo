@@ -13,7 +13,7 @@ import {
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
 import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, readAfter, runCatchup } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide } from './gate.ts'
@@ -371,7 +371,7 @@ class CoreEngineImpl implements CoreEngine {
       }
       case 'message':
         if (this.repo.seenEvents.has(ev.eventId) || this.repo.messages.get(ev.msg.ref)) return
-        return this.handleMessage(adapter, ev.msg, ev.via, ev.eventId, false)
+        return this.handleOwed(adapter, ev.msg, ev.via, ev.eventId, false)
       case 'edit':
         // Q12: an edit updates the stored text only.
         if (!this.repo.seenEvents.add(ev.eventId, this.now())) return
@@ -471,6 +471,16 @@ class CoreEngineImpl implements CoreEngine {
     const row = this.repo.conversations.get(msg.conversation)
     const name = row?.name ?? fallbackName(msg)
     return { ref: msg.conversation, platform: msg.platform, workspace: msg.workspace, kind: msg.conversationKind, name }
+  }
+
+  /** handleMessage for an event; a message it could not store is owed a catch-up read (7.5 step 6). */
+  private async handleOwed(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', dedupeKey: string, answered: boolean): Promise<void> {
+    try {
+      await this.handleMessage(adapter, msg, via, dedupeKey, answered)
+    } catch (err) {
+      if (this.repo.messages.get(msg.ref) === null) oweRead(this.repo, adapter.platform, msg)
+      throw err
+    }
   }
 
   private async handleMessage(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', dedupeKey: string, answered: boolean): Promise<void> {
@@ -1110,10 +1120,16 @@ class CoreEngineImpl implements CoreEngine {
       repo: this.repo, now: this.now, log: this.log,
       ingest: (a, m, answered) => {
         const ev: NormalizedEvent = { type: 'message', eventId: contentKey(m.ref), msg: m, via: 'catchup' }
+        let failed = false
         return this.enqueue(async () => {
           if (this.park(a, ev) || this.repo.seenEvents.has(ev.eventId) || this.repo.messages.get(m.ref)) return
-          await this.handleMessage(a, m, 'catchup', ev.eventId, answered)
-        })
+          try {
+            await this.handleMessage(a, m, 'catchup', ev.eventId, answered)
+          } catch (err) {
+            failed = this.repo.messages.get(m.ref) === null
+            throw err
+          }
+        }).then(() => !failed)
       },
       progress: (ws, done, total) => this.accountState.set(ws, { ...(this.accountState.get(ws) ?? { state: 'connecting' }), catchup: { done, total } }),
       failed: (ws, what) => void (what === null ? this.catchupFailures.delete(ws) : this.catchupFailures.set(ws, what)),

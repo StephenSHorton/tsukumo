@@ -114,8 +114,11 @@ export interface CatchupIO {
   repo: Repo
   now(): number
   log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: object): void
-  /** Runs one fetched message through the event pipeline, in queue order; `answered` stores it without waking. */
-  ingest(adapter: Adapter, msg: ChatMessage, answered: boolean): Promise<void>
+  /**
+   * Runs one fetched message through the event pipeline, in queue order;
+   * `answered` stores it without waking. False when it could not be stored.
+   */
+  ingest(adapter: Adapter, msg: ChatMessage, answered: boolean): Promise<boolean>
   progress(workspace: string, done: number, total: number): void
   /** What this run could not do, for /tsukumo status (7.5 step 10); null once a run starts. */
   failed(workspace: string, what: string | null): void
@@ -203,8 +206,11 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   // Before the first await: a draft check running beside catch-up may resolve these (7.5 step 3).
   const always = waitingConversations(io.repo, ws)
   io.failed(ws, null)
+  // Markers left with no bound kept (a run of an older build, overlapping runs): search from the floor.
+  const owedBefore = new Set(readOwed(io.repo, ws))
+  const leftover = Object.keys(readPending(io.repo, ws)).some((c) => !owedBefore.has(c))
   const from = seedPending(io.repo, platform, ws, snapshot)
-  const since = searchFrom(io.repo, platform, ws, snapshot, now - lookbackMs)
+  const since = searchFrom(io.repo, platform, ws, snapshot, now - lookbackMs, leftover)
   const listed = await untilDone(io, 'listConversations', () => adapter.listConversations())
   if (listed.outcome !== 'done') {
     if (listed.outcome === 'failed' || listed.outcome === 'auth') io.failed(ws, 'could not list conversations; the missed span is read on the next reconnect or restart')
@@ -256,10 +262,13 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
  * event, the earlier of the two, less SEARCH_MARGIN_MS. A run that did not
  * finish leaves its own bound in meta; the next one searches from the earlier
  * of the two, so a span it skipped on that search's word is searched again.
- * With nothing stored: the lookback floor. Kept in meta before the first
- * await, cleared only when a run finishes.
+ * With nothing stored, or markers (other than owed reads) left with no bound
+ * kept: the lookback floor. Kept in meta before the first await, cleared only
+ * when a run finishes.
  */
-function searchFrom(repo: Repo, platform: Platform, workspace: string, snapshot: ReadonlyMap<string, string>, floor: number): number {
+function searchFrom(
+  repo: Repo, platform: Platform, workspace: string, snapshot: ReadonlyMap<string, string>, floor: number, leftover: boolean,
+): number {
   let stop: number | null = null
   for (const id of snapshot.values()) stop = Math.max(stop ?? -Infinity, messageIdMs(platform, id))
   const last = repo.accounts.get(workspace)?.lastEventAt ?? null
@@ -267,6 +276,7 @@ function searchFrom(repo: Repo, platform: Platform, workspace: string, snapshot:
   let since = stop === null ? floor : Math.max(floor, stop - SEARCH_MARGIN_MS)
   const prev = repo.meta.get(sinceKey(workspace))
   if (prev !== null && prev !== '') since = Math.max(floor, Math.min(since, Number(prev)))
+  else if (leftover) since = floor
   repo.meta.set(sinceKey(workspace), String(since))
   return since
 }
@@ -291,6 +301,20 @@ function readOwed(repo: Repo, workspace: string): string[] {
 
 function writeOwed(repo: Repo, workspace: string, owed: readonly string[]): void {
   repo.meta.set(owedKey(workspace), JSON.stringify([...new Set(owed)].sort()))
+}
+
+/**
+ * A message heard but not stored (its handling threw, the router running on):
+ * later messages may move the watermark and the search bound past it, so its
+ * conversation gets a marker from just before it and is owed a read (7.5 step 6).
+ */
+export function oweRead(repo: Repo, platform: Platform, msg: ChatMessage): void {
+  const workspace = msg.workspace
+  const p = readPending(repo, workspace)
+  const mark = messageIdAt(platform, msg.at)
+  p[msg.conversation] = p[msg.conversation] === undefined ? mark : earlier(platform, p[msg.conversation]!, mark)
+  writePending(repo, workspace, p)
+  writeOwed(repo, workspace, [...readOwed(repo, workspace), msg.conversation])
 }
 
 /** Waits after the first search before the second (7.5 step 3, index lag). */
@@ -477,5 +501,8 @@ async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Prom
   }
   const answered = answeredInCatchup(fetched)
   fetched.sort((a, b) => a.at - b.at || compareMessageRefs(a.ref, b.ref))
-  for (const m of fetched) await io.ingest(adapter, m, answered.has(m.ref))
+  let unstored = 0
+  for (const m of fetched) if (!(await io.ingest(adapter, m, answered.has(m.ref)))) unstored++
+  // The read is not done: its marker stays and the conversation is owed a read (7.5 step 6).
+  if (unstored > 0) throw new Error(`${unstored} fetched ${unstored === 1 ? 'message' : 'messages'} could not be stored`)
 }
