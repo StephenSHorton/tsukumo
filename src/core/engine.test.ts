@@ -850,6 +850,46 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     again.repo.close()
   })
 
+  test('15.5: during a slow catch-up, a blocked draft whose check finds the person\'s older post tries once per backoff, and a transient error then never lets that post withdraw it', async () => {
+    h.repo.drafts.insert({
+      id: 'd_BLOCKED1', platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'old draft', files: [],
+      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'blocked_existing_draft', slackDraftId: null,
+      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: false,
+      nextAttemptAt: h.clock.t - 1, deliveryError: null, decidedBy: null, createdAt: h.clock.t - 10,
+    })
+    const slow = new SlowCatchup(account)
+    // The person sent P after the draft was made, and the box is full again (they are typing).
+    slow.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'my own words' }))
+    for (let i = 0; i < 20; i++) slow.scriptDraft({ ok: false, why: 'draft_exists' })
+    const again = harness({ dir: h.dir, adapter: slow })
+    await again.engine.start()
+    again.engine.runTimers()
+    await until(() => slow.draftCalls.length > 0)
+    for (let i = 0; i < 50; i++) await Bun.sleep(0)
+    // One attempt: the check's replay of P is that attempt's own retry, not another one queued behind it.
+    expect(slow.draftCalls).toHaveLength(1)
+    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', attempts: 2 })
+    // The next backoff attempt is rate limited: still blocked, as far as anyone knows.
+    slow.unscriptDrafts()
+    slow.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
+    slow.scriptDraft({ ok: false, why: 'draft_exists' })
+    again.clock.t += 15 * 60_000
+    again.engine.runTimers()
+    await until(() => slow.draftCalls.length > 1)
+    for (let i = 0; i < 50; i++) await Bun.sleep(0)
+    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', deliveryError: 'ratelimited' })
+    // And the replay of P on the attempt after that does not withdraw it: the person never answered it.
+    again.clock.t += 60 * 60_000
+    again.engine.runTimers()
+    await until(() => slow.draftCalls.length > 2)
+    for (let i = 0; i < 50; i++) await Bun.sleep(0)
+    expect(slow.draftCalls).toHaveLength(3)
+    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft' })
+    slow.release()
+    await again.engine.idle()
+    again.repo.close()
+  })
+
   test('15.5: a check that cannot read places nothing; the draft keeps its attempts and waits for the backoff', async () => {
     legacy('d_LEGACY01')
     let reads = 0
@@ -1240,6 +1280,18 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     expect(h.adapter.draftCalls).toHaveLength(6)
     expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
     expect(new Set(h.adapter.draftCalls.map((c) => c.clientMsgId)).size).toBe(1)
+  })
+
+  test('15.5 blocked, then a retry error: surely not placed stays blocked; an unclear one is queued and maybe placed', async () => {
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
+    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'timeout', unclear: true })
+    await first()
+    expect(draft()).toMatchObject({ delivery: 'blocked_existing_draft', maybePlaced: false })
+    await h.advance(5 * MIN)
+    expect(draft()).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', maybePlaced: false, deliveryError: 'ratelimited' })
+    await h.advance(15 * MIN)
+    expect(draft()).toMatchObject({ state: 'pending', delivery: 'queued', maybePlaced: true, deliveryError: 'timeout' })
   })
 
   test('15.5 refused: not_allowed_token_type → failed, a status warning, the tool says it was not placed, item unanswered', async () => {

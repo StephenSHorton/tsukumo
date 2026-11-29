@@ -117,10 +117,17 @@ export class DraftDesk {
     return this.get(id)!
   }
 
-  /** One placement attempt under the conversation's mutex (timers, person posts, start-up). */
+  /**
+   * One placement attempt under the conversation's mutex (timers, person
+   * posts, start-up), if still due once the mutex is held: an attempt that ran
+   * meanwhile set the next one, so a second start queued behind it waits.
+   */
   async place(id: string): Promise<DraftRow | null> {
     const d = this.get(id)
-    return d ? this.io.withLock(d.conversation, () => this.placeLocked(id)) : null
+    return d ? this.io.withLock(d.conversation, () => {
+      const now = this.get(id)
+      return now && now.nextAttemptAt !== null && now.nextAttemptAt > this.io.now() ? Promise.resolve(now) : this.placeLocked(id)
+    }) : null
   }
 
   /**
@@ -187,8 +194,12 @@ export class DraftDesk {
     }
     if (r.why === 'draft_exists') return this.blocked(now)
     if (r.why === 'refused') return this.fail(now, r.detail)
+    // A surely-not-placed error leaves a blocked draft blocked: the box was full when last seen, and the
+    // person's posts already heard were taken as retries, so a replay of one must not withdraw it (15.7).
+    const stillBlocked = now.delivery === 'blocked_existing_draft' && !r.unclear && !wasMaybe
     return this.update(now, {
-      delivery: 'queued', maybePlaced: wasMaybe || r.unclear, nextAttemptAt: this.io.now() + retryDelay(now.attempts), deliveryError: r.detail,
+      delivery: stillBlocked ? 'blocked_existing_draft' : 'queued', maybePlaced: wasMaybe || r.unclear,
+      nextAttemptAt: this.io.now() + retryDelay(now.attempts), deliveryError: r.detail,
     })
   }
 
@@ -198,8 +209,11 @@ export class DraftDesk {
    * it, since their post answers the item and a later placement would put a
    * stale draft in their message box. Only posts newer than the draft count,
    * so catch-up replaying older ones changes nothing. Except a draft blocked by
-   * one surely theirs: their send emptied the box, so it goes in now. Placed
-   * drafts are final and not looked at (U12).
+   * one surely theirs: their send emptied the box, so it goes in now. A post
+   * replayed by a running attempt's destination check asks for a retry that
+   * attempt is already making; place() skips it once that attempt has set
+   * the next one, so a post found again and again never loops. Placed drafts
+   * are final and not looked at (U12).
    */
   personPosted(msg: ChatMessage): void {
     const thread = inThread(msg) ? msg.thread! : null

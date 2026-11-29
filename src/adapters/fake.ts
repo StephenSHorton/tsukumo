@@ -93,6 +93,11 @@ export class FakeAdapter implements Adapter {
     this.draftScripts.push(s)
   }
 
+  /** Drops the scripted placeDraft() answers not used yet. */
+  unscriptDrafts(): void {
+    this.draftScripts.length = 0
+  }
+
   /** Resolves with the next held post once post() has recorded it. */
   nextHeld(): Promise<HeldPost> {
     const h = this.held.shift()
