@@ -86,8 +86,16 @@ describe('E1: DM → draft in the message box → placed, the person\'s from the
     expect(status.inbox.answered).toBe(1)
     expect(status.pendingDrafts).toBe(0)
 
-    // The person deleted it in Slack (no event reaches Tsukumo): a new draft there is attempted and placed.
-    const again = await sendAsMe(e, { origin: { kind: 'wake', wakeId: d.wake.wakeId }, replyTo: d.source, text: 'Better notes.' })
+    // A second answer to the same message is a duplicate (rule 2): it would land right after the person sends the first.
+    const dup = await sendAsMe(e, { origin: { kind: 'wake', wakeId: d.wake.wakeId }, replyTo: d.source, text: 'Better notes.' })
+    expect(dup).toMatchObject({ status: 'refused', why: 'duplicate' })
+
+    // The person deleted it in Slack (no event reaches Tsukumo): the next DM's draft there is attempted and placed.
+    const seen = e.wakes().length
+    const next = e.message(DM, { text: 'and the release date?' })
+    e.live(next)
+    const wake = await e.nextWake(seen)
+    const again = await sendAsMe(e, { origin: await e.startTurn(wake), replyTo: next.ref, text: 'Better notes.' })
     expect(again).toMatchObject({ status: 'queued_draft', why: expect.stringContaining('It is theirs now') })
     expect(e.slack.draftCalls).toHaveLength(2)
     await waitForDraft(e, again.draftId!, 'placed')

@@ -1069,7 +1069,7 @@ class CoreEngineImpl implements CoreEngine {
         },
         accountUp: this.accountState.get(conversation.workspace)?.state === 'up',
         isSelfDm: conversation.ref === adapter.account.selfDm,
-        hasAgentReply: replyTo !== null && this.repo.agentPosts.byReplyTo(replyTo).some((p) => p.state !== 'failed'),
+        hasAgentReply: replyTo !== null && this.hasAgentReply(replyTo),
         personRepliedAfter: replyTo !== null && this.personRepliedAfter(conversation, thread, replyTo),
         sourceDeleted: source?.deleted ?? false,
         wake: wake && {
@@ -1102,6 +1102,16 @@ class CoreEngineImpl implements CoreEngine {
       if (replyTo !== null) this.answered(replyTo)
       return result('posted', tier, 'posted', { ref: posted.refs[0]! })
     })
+  }
+
+  /**
+   * 15.6 rule 2: a reply of ours to `ref` exists: a post not failed, or a draft
+   * placed (the person's now, U12) or still waiting to be placed. A second
+   * draft would land in their message box after they send the first.
+   */
+  private hasAgentReply(ref: string): boolean {
+    return this.repo.agentPosts.byReplyTo(ref).some((p) => p.state !== 'failed')
+      || this.repo.drafts.byReplyTo(ref).some((d) => d.state === 'placed' || d.state === 'pending')
   }
 
   /** A reply went out for `ref`: the item is answered and our 👀 goes (15.6 effects). */

@@ -317,8 +317,8 @@ export interface Repo {
     get(id: string): DraftRow | null
     insert(row: Omit<DraftRow, 'updatedAt'>): void
     cas(id: string, fromState: DraftState, fromUpdatedAt: number, toState: DraftState, fields?: DraftFields): boolean
-    /** Every pending draft answering `replyTo`, oldest first (its source was deleted, 15.4). */
-    pendingByReplyTo(replyTo: string): DraftRow[]
+    /** Every draft answering `replyTo`, any state, oldest first (15.4 source deleted, 15.6 rule 2). */
+    byReplyTo(replyTo: string): DraftRow[]
     /** Oldest first; all states when omitted. */
     list(state?: DraftState): DraftRow[]
     /** Pending (not yet placed) drafts at exactly this destination, oldest first (15.7). thread null = top level. */

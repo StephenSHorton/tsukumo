@@ -55,7 +55,7 @@ export const TOOLS: readonly ToolSpec[] = [
     description:
       "Post as the person, through their speak-for-me gate: it is posted, put in the person's own Slack message box as a draft for them to send, or refused, and the result's `why` says which. " +
       "Once a draft is placed in Slack it is the person's: Tsukumo forgets it and can't change, withdraw or see it again. " +
-      "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. draft_not_placed means nothing reached Slack. " +
+      "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. A second answer to a message you already drafted for is refused as duplicate. draft_not_placed means nothing reached Slack. " +
       'Set needs_approval: true (with a reason) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they have not said before, or whenever unsure. ' +
       'Answer a wake with platform, conversation and reply_to from its ref.',
     inputSchema: schema(

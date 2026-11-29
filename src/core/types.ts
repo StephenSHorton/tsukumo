@@ -116,7 +116,7 @@ export interface GateInput {
   }
   accountUp: boolean
   isSelfDm: boolean
-  /** An agent_posts row in state posting|posted|unknown exists for replyTo (rule 2). */
+  /** For replyTo, an agent_posts row posting|posted|unknown, or a draft placed or pending (rule 2). */
   hasAgentReply: boolean
   /** The person posted in the source message's 15.7 scope after it (rule 3). */
   personRepliedAfter: boolean

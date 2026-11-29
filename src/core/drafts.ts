@@ -227,7 +227,8 @@ export class DraftDesk {
 
   /** A deleted source withdraws every draft answering it that is not in the message box yet (15.4). */
   sourceDeleted(ref: string): void {
-    for (const d of this.io.repo.drafts.pendingByReplyTo(ref)) {
+    for (const d of this.io.repo.drafts.byReplyTo(ref)) {
+      if (!awaitingPlacement(d)) continue
       const gone = this.end(d, 'withdrawn', { decidedBy: 'source_deleted' })
       if (gone) this.changed(gone)
     }

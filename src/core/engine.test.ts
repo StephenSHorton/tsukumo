@@ -621,8 +621,8 @@ describe('send_as_me through the gate (15.6)', () => {
     const hop = await send({ conversation: CHAN, thread: ref(CHAN, 1), replyTo: ref(CHAN, 1), turnOrigin: origin })
     expect(hop.status).toBe('queued_draft')
     expect(hop.why).toStartWith("needs approval: not the wake's conversation or thread; placed in the person's Slack message box")
-    // The same thread again: still not posted; a second draft there is attempted (Slack's one-draft rule decides, U12).
-    const bare = await send({ conversation: CHAN, replyTo: ref(CHAN, 1), turnOrigin: origin, text: 'other' })
+    // The same thread again, with no reply_to: still not posted; a second draft there is attempted (Slack's one-draft rule decides, U12).
+    const bare = await send({ conversation: CHAN, thread: ref(CHAN, 1), turnOrigin: origin, text: 'other' })
     expect(bare).toMatchObject({ status: 'queued_draft' })
     expect(h.adapter.draftCalls.map((c) => c.thread)).toEqual([ref(CHAN, 1), ref(CHAN, 1)])
     expect(h.adapter.posts.filter((p) => p.req.conversation === CHAN)).toHaveLength(0)
@@ -1237,6 +1237,25 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     // Also from a person-typed turn with needs_approval: no local one-per-destination rule.
     await h.live(msg(DM, 3))
     expect((await send({ replyTo: ref(DM, 3), turnOrigin: { kind: 'person' }, needsApproval: true, reason: 'a date' })).status).toBe('queued_draft')
+    expect(h.adapter.draftCalls).toHaveLength(3)
+  })
+
+  test('15.6 rule 2: a second send_as_me for a message a placed (or pending) draft answers is refused duplicate; never placed after the person sends the first', async () => {
+    await first()
+    const again = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: 'Sounds good!' })
+    expect(again).toMatchObject({ status: 'refused', why: 'duplicate' })
+    await personPost(LATER, 'Sounds good, see you then')
+    await h.advance(24 * 60 * MIN)
+    expect(h.adapter.draftCalls).toHaveLength(1)
+    // A blocked (pending) one counts too.
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    await h.live(msg(DM, LATER + 1))
+    expect((await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'other' } })).status).toBe('queued_draft')
+    expect((await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'other' } })).why).toBe('duplicate')
+    expect(h.adapter.draftCalls).toHaveLength(2)
+    // The person may ask for a second one: it is attempted like any draft.
+    const asked = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, needsApproval: true, reason: 'a second answer', text: 'One more thing' })
+    expect(asked.status).toBe('queued_draft')
     expect(h.adapter.draftCalls).toHaveLength(3)
   })
 
