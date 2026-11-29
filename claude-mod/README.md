@@ -86,7 +86,7 @@ No tool can send a draft, change a rule or setting, or pick the assistant. Those
 
 The card above the prompt shows Slack's state, where the assistant is, the number of drafts and waiting messages, and a spinner while a wake turn runs. It turns red on a warning (adapter down, a second machine listening with your app).
 
-The pane (`/tsukumo` or ☰) has: **Drafts** (read only, one row each: "Draft in #channel · waiting for you to send in Slack", or "blocked: you have a draft open there"; stale ones marked), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
+The pane (`/tsukumo` or ☰) has: **Drafts** (read only, one collapsed row each: "Draft in #channel · waiting for you to send in Slack", or "blocked: you have a draft open there"; stale ones marked; opening a row shows the text and why it was held, with no buttons), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
 
 On your phone, drafts are in Slack itself, in each conversation's message box. Slack does not notify you about them.
 
