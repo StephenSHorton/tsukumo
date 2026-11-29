@@ -113,6 +113,18 @@ describe('toRichText (6.2 Drafts)', () => {
     ])
   })
 
+  test('an unclosed style mark before many mentions parses fast (no runaway backtracking)', () => {
+    for (const text of ['~30 people: ' + '<@U0456OTHR> '.repeat(40), '*x ' + '<a> '.repeat(40), '_' + '<b|c> x '.repeat(40)]) {
+      const t = performance.now()
+      toRichText(text)
+      expect(performance.now() - t).toBeLessThan(50)
+    }
+    expect(section('a < b and *c <@U0456OTHR>*')).toEqual([
+      { type: 'text', text: 'a < b and ' }, { type: 'text', text: 'c ', style: { bold: true } },
+      { type: 'user', user_id: 'U0456OTHR', style: { bold: true } },
+    ])
+  })
+
   test('empty text still makes one valid block', () => {
     expect(toRichText('')).toEqual(plainBlocks(''))
   })

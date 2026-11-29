@@ -85,8 +85,12 @@ function proseParts(text: string): RichTextPart[] {
 
 // A style span's inside: Slack's <…> markup whole (a `_` or `*` in a link is
 // not a style mark), or any other character but the mark; it ends on markup or
-// a non-space.
-const span = (mark: string): string => `(?:<[^<>\\n]+>|[^${mark}\\n])*?(?:<[^<>\\n]+>|\\S)`
+// a non-space. A `<` is a plain character only where it opens no markup: the
+// alternatives never overlap, so an unclosed mark before many mentions cannot
+// backtrack exponentially.
+const ANGLE = '<[^<>\\n]+>'
+const LONE_LT = `<(?!${ANGLE.slice(1)})`
+const span = (mark: string): string => `(?:${ANGLE}|${LONE_LT}|[^${mark}<\\n])*?(?:${ANGLE}|${LONE_LT}|[^\\s<])`
 
 // One pass over the inline markup; the leftmost match wins. At one index,
 // <…> markup and bare URLs win over styles. A style span may hold markup and
