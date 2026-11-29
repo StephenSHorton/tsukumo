@@ -95,6 +95,14 @@ describe('conversations', () => {
     })
   })
 
+  test('6.2 Names: a namePending placeholder is stored when there is no row, and never replaces a stored name', () => {
+    repo.conversations.upsert({ ...dmConv, name: 'DM with U0789XYZ', namePending: true }, T0)
+    expect(repo.conversations.get(DM)?.name).toBe('DM with U0789XYZ')
+    repo.conversations.upsert({ ...dmConv, name: 'DM with Alice' }, T0 + 1)
+    repo.conversations.upsert({ ...dmConv, name: 'DM with U0789XYZ', namePending: true }, T0 + 2)
+    expect(repo.conversations.get(DM)).toMatchObject({ name: 'DM with Alice', updatedAt: T0 + 2 })
+  })
+
   test('snapshotWatermarks is per workspace (R23) and skips conversations with none', () => {
     store(m(DM, 3))
     repo.conversations.upsert(chanConv, T0)

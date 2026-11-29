@@ -474,7 +474,7 @@ class CoreEngineImpl implements CoreEngine {
 
   private async handleMessage(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', dedupeKey: string, answered: boolean): Promise<void> {
     const c = await this.classifyMessage(adapter, msg, via, dedupeKey)
-    const conversation = this.conversationFor(msg)
+    let conversation = this.conversationFor(msg)
     if (inThread(msg) && msg.thread !== undefined && (c.author === 'person' || c.author === 'agent' || this.repo.threads.get(msg.thread))) {
       this.repo.threads.note(msg.thread, msg.conversation, { personIn: c.author === 'person', agentIn: c.author === 'agent', lastReplyAt: msg.at })
     }
@@ -492,6 +492,8 @@ class CoreEngineImpl implements CoreEngine {
         }
       }
     }
+    // 6.2 Names: a DM that wakes is shown (pane, wake prompt), so its name is resolved now.
+    if (inboxRow !== undefined) conversation = await this.nameOnUse(adapter, conversation)
     // 7.5 step 6: the watermark and dedupe key move only with the stored row.
     const { inboxInserted } = this.repo.messages.upsertWithWatermark({
       msg, author: c.author, via, conversation, dedupeKey, ...(inboxRow && { inbox: inboxRow }),
@@ -658,8 +660,9 @@ class CoreEngineImpl implements CoreEngine {
   private async buildWake(wakeId: string, items: InboxRow[]): Promise<Extract<RouterToAssistant, { type: 'wake' }> | null> {
     const first = items[0]!
     const adapter = this.adapterFor(first.conversation)
-    const conversation = this.conversationRow(first.conversation)
-    if (!adapter || !conversation) return null
+    const row = this.conversationRow(first.conversation)
+    if (!adapter || !row) return null
+    const conversation = await this.nameOnUse(adapter, row)
     const context = await this.wakeContext(adapter, conversation, first)
     const promptItems: PromptItem[] = items.flatMap((row) => {
       const stored = this.repo.messages.get(row.ref)
@@ -802,6 +805,27 @@ class CoreEngineImpl implements CoreEngine {
     const p = parseRef(ref, 'conversation')
     if (!row || !p) return null
     return { ref, platform: p.platform, workspace: row.workspace, kind: row.kind, name: row.name }
+  }
+
+  /** 6.2 Names: names the adapter can give for these conversations now; names are cosmetic, so a failure gives none. */
+  private async names(adapter: Adapter, refs: readonly string[]): Promise<Map<string, string>> {
+    if (!adapter.conversationNames || refs.length === 0) return new Map()
+    try {
+      return await adapter.conversationNames(refs)
+    } catch (err) {
+      this.log('debug', 'conversation names failed', { err })
+      return new Map()
+    }
+  }
+
+  /** 6.2 Names: a DM's name, resolved where it is shown, and stored for the pane. */
+  private async nameOnUse(adapter: Adapter, conversation: Conversation): Promise<Conversation> {
+    if (conversation.kind !== 'dm') return conversation
+    const name = (await this.names(adapter, [conversation.ref])).get(conversation.ref)
+    if (name === undefined || name === conversation.name) return conversation
+    const named = { ...conversation, name }
+    this.repo.conversations.upsert(named, this.now())
+    return named
   }
 
   /** The stored conversation, else the adapter's list (stored on the way). */
@@ -1287,9 +1311,15 @@ class CoreEngineImpl implements CoreEngine {
       if (req.platform !== undefined && a.platform !== req.platform) continue
       if (req.workspace !== undefined && a.account.workspace !== req.workspace) continue
       try {
-        for (const c of await a.listConversations()) {
+        const list = await a.listConversations()
+        // 6.2 Names: the listing names no DM it would need a call for; this output shows them.
+        const names = await this.names(a, list.filter((c) => c.namePending && c.kind !== 'self_dm').map((c) => c.ref))
+        for (const listed of list) {
+          const name = names.get(listed.ref)
+          const c: Conversation = name === undefined ? listed : { ...listed, name, namePending: false }
           this.repo.conversations.upsert(c, this.now())
-          if (c.kind !== 'self_dm') out.push(c)
+          // A placeholder shows the stored name when there is one.
+          if (c.kind !== 'self_dm') out.push(c.namePending ? this.conversationRow(c.ref) ?? c : c)
         }
       } catch (err) {
         this.log('warn', 'listConversations failed', { err })

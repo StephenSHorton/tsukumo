@@ -1653,6 +1653,52 @@ describe('reads', () => {
     expect(r.fenced).not.toContain('hi </chat-message>')
   })
 
+  test('6.2 Names: list_conversations names a namePending DM on use; a stored name is kept when it cannot', async () => {
+    const asked: string[][] = []
+    let known = true
+    const adapter = new (class extends FakeAdapter {
+      override async listConversations() {
+        return (await super.listConversations()).map((c) => (c.ref === DM ? { ...c, name: `DM with ${ALICE}`, namePending: true } : c))
+      }
+      async conversationNames(refs: readonly string[]) {
+        asked.push([...refs])
+        return new Map(known ? refs.map((r) => [r, 'DM with Alice'] as const) : [])
+      }
+    })(account)
+    h.cleanup()
+    h = harness({ adapter })
+    await h.start()
+    await h.register(ASSISTANT)
+    asked.length = 0
+    const r = await h.data({ op: 'list_conversations', sessionId: ASSISTANT })
+    expect(asked).toEqual([[DM]])
+    expect(r.find((c) => c.ref === DM)?.name).toBe('DM with Alice')
+    expect(h.repo.conversations.get(DM)?.name).toBe('DM with Alice')
+    known = false
+    const again = await h.data({ op: 'list_conversations', sessionId: ASSISTANT, query: 'alice' })
+    expect(again.map((c) => c.ref)).toContain(DM)
+    expect(h.repo.conversations.get(DM)?.name).toBe('DM with Alice')
+  })
+
+  test('6.2 Names: a DM message that wakes has its conversation named before it is stored and shown', async () => {
+    const adapter = new (class extends FakeAdapter {
+      override async listConversations() {
+        return (await super.listConversations()).map((c) => (c.ref === DM ? { ...c, name: `DM with ${ALICE}`, namePending: true } : c))
+      }
+      async conversationNames(refs: readonly string[]) {
+        return new Map(refs.map((r) => [r, 'DM with Alice A.'] as const))
+      }
+    })(account)
+    h.cleanup()
+    h = harness({ adapter })
+    await h.start()
+    await h.register(ASSISTANT)
+    h.attach()
+    await h.live(msg(DM, 1))
+    expect(h.repo.conversations.get(DM)?.name).toBe('DM with Alice A.')
+    expect(h.wakes().at(-1)!.conversation.name).toBe('DM with Alice A.')
+  })
+
   test('list_conversations never lists the self-DM', async () => {
     const r = await h.data({ op: 'list_conversations', sessionId: ASSISTANT })
     expect(r.map((c) => c.ref).sort()).toEqual([CHAN, DM, `${WS}/G0456EFGH`].sort())

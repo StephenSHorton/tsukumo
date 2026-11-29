@@ -69,6 +69,8 @@ const METHOD_FAMILY: Record<string, Family> = {
   'conversations.open': 'tier3',
   'users.conversations': 'tier3',
   'users.info': 'tier3',
+  'users.list': 'tier2',
+  'search.messages': 'tier2',
   'reactions.add': 'tier3',
   'reactions.remove': 'tier2',
   // Undocumented (U11): its tier is unknown, so the stricter one.

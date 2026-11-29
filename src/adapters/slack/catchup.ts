@@ -3,6 +3,7 @@
 
 import type { RawChannel } from './directory.ts'
 import type { RawMessage } from './normalize.ts'
+import { Invalid } from '../adapter.ts'
 import { SlackApiError, type SlackWeb } from './web.ts'
 
 const PAGE = 200
@@ -79,6 +80,40 @@ export async function catchUpRaw(web: SlackWeb, token: string, channel: string, 
     out.push(...replies.filter((m) => m.ts !== root.ts && (cutoff === undefined || (m.ts ?? '') <= cutoff)))
   }
   return out.sort(byTs)
+}
+
+const SEARCH_PAGE = 100
+/** More pages than this since `since`: the answer would be incomplete, so it throws (7.5 step 3). */
+export const SEARCH_MAX_PAGES = 20
+const DAY_MS = 86_400_000
+
+interface SearchMatch { ts?: string; channel?: { id?: string } }
+interface SearchPage { messages?: { matches?: SearchMatch[]; paging?: { pages?: number } } }
+
+/**
+ * Channel id → newest ts, for every message search sees after `since` (epoch
+ * ms; 6.2 Catch-up). `after:` leaves out the day it names and reads it in the
+ * person's time zone, so the query names the UTC day two days before; matches
+ * come newest first and paging stops at the first one at or before `since`.
+ */
+export async function changedSinceRaw(web: SlackWeb, token: string, since: number): Promise<Map<string, string>> {
+  const day = new Date(since - 2 * DAY_MS).toISOString().slice(0, 10)
+  const sinceS = since / 1000
+  const out = new Map<string, string>()
+  for (let page = 1; page <= SEARCH_MAX_PAGES; page++) {
+    const res = (await web.retrying('search.messages', token, {
+      query: `after:${day}`, sort: 'timestamp', sort_dir: 'desc', count: SEARCH_PAGE, page,
+    })) as SearchPage
+    const matches = res.messages?.matches ?? []
+    for (const m of matches) {
+      if (!m.ts || !m.channel?.id) continue
+      if (Number(m.ts) <= sinceS) return out
+      const seen = out.get(m.channel.id)
+      if (seen === undefined || Number(m.ts) > Number(seen)) out.set(m.channel.id, m.ts)
+    }
+    if (matches.length < SEARCH_PAGE || page >= (res.messages?.paging?.pages ?? page)) return out
+  }
+  throw new Invalid(`search.messages: more than ${SEARCH_MAX_PAGES} pages since ${new Date(since).toISOString()}`)
 }
 
 /** Every conversation the person is in (6.2 Catch-up list). */

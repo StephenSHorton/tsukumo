@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "members": [
+    { "id": "U0456OTHR", "name": "other", "real_name": "Other Person", "profile": { "display_name": "Other", "real_name": "Other Person" } },
+    { "id": "U0457OTHR", "name": "second", "profile": { "display_name": "", "real_name": "Second Person" } }
+  ],
+  "response_metadata": { "next_cursor": "" }
+}

@@ -1,0 +1,55 @@
+{
+  "ok": true,
+  "query": "after:2023-11-12",
+  "messages": {
+    "total": 4,
+    "pagination": { "total_count": 4, "page": 1, "per_page": 100, "page_count": 1, "first": 1, "last": 4 },
+    "paging": { "count": 100, "total": 4, "page": 1, "pages": 1 },
+    "matches": [
+      {
+        "iid": "a1b2c3d4-0000-4000-8000-000000000001",
+        "team": "T0123ABCD",
+        "type": "message",
+        "channel": { "id": "D0111AAAA", "is_channel": false, "is_group": false, "is_im": true, "is_mpim": false, "is_private": true, "name": "U0456OTHR" },
+        "user": "U0456OTHR",
+        "username": "other",
+        "ts": "1700000500.000200",
+        "text": "are you around?",
+        "permalink": "https://example.invalid/archives/D0111AAAA/p1700000500000200"
+      },
+      {
+        "iid": "a1b2c3d4-0000-4000-8000-000000000002",
+        "team": "T0123ABCD",
+        "type": "message",
+        "channel": { "id": "C0456EFGH", "is_channel": true, "is_group": false, "is_im": false, "is_mpim": false, "is_private": false, "name": "general" },
+        "user": "U0456OTHR",
+        "username": "other",
+        "ts": "1700000400.000100",
+        "text": "standup in 5",
+        "permalink": "https://example.invalid/archives/C0456EFGH/p1700000400000100"
+      },
+      {
+        "iid": "a1b2c3d4-0000-4000-8000-000000000003",
+        "team": "T0123ABCD",
+        "type": "message",
+        "channel": { "id": "D0111AAAA", "is_channel": false, "is_group": false, "is_im": true, "is_mpim": false, "is_private": true, "name": "U0456OTHR" },
+        "user": "U0789XYZ",
+        "username": "self",
+        "ts": "1700000300.000100",
+        "text": "earlier",
+        "permalink": "https://example.invalid/archives/D0111AAAA/p1700000300000100"
+      },
+      {
+        "iid": "a1b2c3d4-0000-4000-8000-000000000004",
+        "team": "T0123ABCD",
+        "type": "message",
+        "channel": { "id": "G0222BBBB", "is_channel": false, "is_group": true, "is_im": false, "is_mpim": false, "is_private": true, "name": "secret" },
+        "user": "U0456OTHR",
+        "username": "other",
+        "ts": "1699999000.000100",
+        "text": "before the snapshot",
+        "permalink": "https://example.invalid/archives/G0222BBBB/p1699999000000100"
+      }
+    ]
+  }
+}

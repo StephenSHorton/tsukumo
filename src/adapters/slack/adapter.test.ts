@@ -413,8 +413,8 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(msg?.conversationKind).toBe('private')
   })
 
-  test('listConversations names and kinds; the self-DM is self_dm', async () => {
-    const { adapter } = await started((a) => a.on('users.conversations', { ok: true, channels: [
+  test('listConversations names and kinds with no per-conversation call; a DM is namePending until named on use', async () => {
+    const { adapter, api } = await started((a) => a.on('users.conversations', { ok: true, channels: [
       { id: CHANNEL, name: 'general', num_members: 12 },
       { id: PRIVATE, name: 'secret', is_private: true },
       { id: 'G0333DDDD', name: 'mpdm-alice--bob--carol-1', is_mpim: true, is_private: true },
@@ -422,11 +422,35 @@ describe('reads and catch-up (6.2, 7.5)', () => {
       { id: SELF_DM, is_im: true, user: SELF },
     ] }))
     const list = await adapter.listConversations()
-    expect(list.map((c) => [c.kind, c.name])).toEqual([
-      ['channel', '#general'], ['private', '#secret'], ['group_dm', 'alice, bob, carol'], ['dm', `DM with Name ${OTHER}`], ['self_dm', 'Your self-DM'],
+    expect(list.map((c) => [c.kind, c.name, c.namePending ?? false])).toEqual([
+      ['channel', '#general', false], ['private', '#secret', false], ['group_dm', 'alice, bob, carol', false],
+      ['dm', `DM with ${OTHER}`, true], ['self_dm', 'Your self-DM', false],
     ])
+    expect(api.count('users.info')).toBe(0)
     expect(list[0]?.memberCount).toBe(12)
+    expect(await adapter.conversationNames([conv(DM), conv(CHANNEL)])).toEqual(new Map([[conv(DM), `DM with Name ${OTHER}`], [conv(CHANNEL), '#general']]))
+    expect(api.count('users.info')).toBe(1)
+    // Cached now: the next listing names it without a call.
+    expect((await adapter.listConversations()).find((c) => c.kind === 'dm')).toMatchObject({ name: `DM with Name ${OTHER}` })
+    expect((await adapter.listConversations()).find((c) => c.kind === 'dm')?.namePending).toBeUndefined()
+    expect(api.count('users.info')).toBe(1)
     expect(adapter.toPlain(`<@${OTHER}> in <#${CHANNEL}>`)).toBe(`@Name ${OTHER} in #general`)
+  })
+
+  test('6.2 Names: many uncached DM people are named by one users.list sweep, not a users.info each', async () => {
+    const dms = Array.from({ length: 12 }, (_, i) => ({ id: `D0${String(i).padStart(3, '0')}DDDD`, is_im: true, user: `U0${String(i).padStart(3, '0')}PPPP` }))
+    const { adapter, api } = await started((a) => a
+      .on('users.conversations', { ok: true, channels: [...dms, { id: DM, is_im: true, user: OTHER }] })
+      .on('users.list', fixture('users-list')))
+    const list = await adapter.listConversations()
+    const names = await adapter.conversationNames(list.map((c) => c.ref))
+    expect(api.count('users.list')).toBe(1)
+    expect(names.get(conv(DM))).toBe('DM with Other')
+    // Not in users.list: users.info for up to 10 of them; the other two are left out (they keep their placeholder).
+    expect(api.count('users.info')).toBe(10)
+    expect(names.size).toBe(11)
+    await adapter.conversationNames(list.map((c) => c.ref))
+    expect(api.count('users.list')).toBe(1)
   })
 
   test('getMessage finds a thread reply by ts; a missing one is null', async () => {
@@ -435,5 +459,34 @@ describe('reads and catch-up (6.2, 7.5)', () => {
       : slackError('thread_not_found')))
     expect((await adapter.getMessage(msgRef(CHANNEL, '1700000100.000200')))?.thread).toBe(msgRef(CHANNEL, '1700000050.000100'))
     expect(await adapter.getMessage(msgRef(CHANNEL, '1700000999.000000'))).toBeNull()
+  })
+})
+
+describe('changedSince: search.messages for catch-up (7.5 step 3)', () => {
+  const SINCE = 1_700_000_350_000
+
+  test('channel → newest ts after `since`, stopping at the first older match; query names the UTC day two days before', async () => {
+    const { adapter, api } = await started((a) => a.on('search.messages', fixture('search-messages')))
+    const changed = await adapter.changedSince(SINCE)
+    expect(changed).toEqual(new Map([[conv(DM), '1700000500.000200'], [conv(CHANNEL), '1700000400.000100']]))
+    expect(api.callsTo('search.messages')[0]?.params).toMatchObject({ query: 'after:2023-11-12', sort: 'timestamp', sort_dir: 'desc', count: '100', page: '1' })
+    expect(api.count('search.messages')).toBe(1)
+  })
+
+  test('a full page is followed by the next; more than 20 pages throws (incomplete)', async () => {
+    const one = (fixture('search-messages').messages as { matches: Record<string, unknown>[] }).matches[1]!
+    const full = (page: number) => ({ ok: true, messages: { paging: { count: 100, page, pages: 50 }, matches: Array.from({ length: 100 }, () => ({ ...one, ts: '1700000400.000100' })) } })
+    const { adapter, api } = await started((a) => a.on('search.messages', (p) => (p.page === '2'
+      ? { ok: true, messages: { paging: { count: 100, page: 2, pages: 2 }, matches: [{ ...one, channel: { id: PRIVATE }, ts: '1700000360.000000' }] } }
+      : full(Number(p.page)))))
+    expect(await adapter.changedSince(SINCE)).toEqual(new Map([[conv(CHANNEL), '1700000400.000100'], [conv(PRIVATE), '1700000360.000000']]))
+    expect(api.count('search.messages')).toBe(2)
+    const { adapter: busy } = await started((a) => a.on('search.messages', (p) => full(Number(p.page))))
+    expect(await busy.changedSince(SINCE).catch((e: Error) => e.message)).toContain('more than 20 pages')
+  })
+
+  test('Slack refusing search throws, so catch-up falls back to every conversation', async () => {
+    const { adapter } = await started((a) => a.on('search.messages', fixture('search-messages-not-allowed')))
+    expect(await adapter.changedSince(SINCE).catch((e: unknown) => e)).toBeInstanceOf(Invalid)
   })
 })

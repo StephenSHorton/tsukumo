@@ -188,11 +188,13 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
   /** The next CAS token: the clock, but always past the old one so it can never match again. */
   const nextToken = (from: number): number => Math.max(now(), from + 1)
 
-  const conversationsUpsert = (conv: { ref: string; workspace: string; kind: ConversationKind; name: string }, at: number): void => {
+  /** A `namePending` placeholder never replaces a stored name (6.2 Names). */
+  const conversationsUpsert = (conv: { ref: string; workspace: string; kind: ConversationKind; name: string; namePending?: boolean }, at: number): void => {
     exec(
       `INSERT INTO conversations (ref, workspace, kind, name, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(ref) DO UPDATE SET kind = excluded.kind, name = excluded.name, updated_at = excluded.updated_at`,
-      conv.ref, conv.workspace, conv.kind, conv.name, at,
+       ON CONFLICT(ref) DO UPDATE SET kind = excluded.kind, name = CASE WHEN ? THEN conversations.name ELSE excluded.name END,
+       updated_at = excluded.updated_at`,
+      conv.ref, conv.workspace, conv.kind, conv.name, at, conv.namePending === true ? 1 : 0,
     )
   }
 

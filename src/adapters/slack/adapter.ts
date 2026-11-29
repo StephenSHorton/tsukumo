@@ -4,8 +4,8 @@ import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSe
 import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
 import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
-import { POST_METADATA_TYPE, catchUpRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
-import { Directory } from './directory.ts'
+import { POST_METADATA_TYPE, catchUpRaw, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
+import { Directory, type ConversationInfo } from './directory.ts'
 import { authorIdOf, kindFromEvent, messageEvent, messageRef, msToTs, planEvent, toChatMessage, toPlain, tsToMs } from './normalize.ts'
 import type { RawEvent, RawMessage } from './normalize.ts'
 import { realClock } from './rate.ts'
@@ -201,8 +201,27 @@ export class SlackAdapter implements Adapter {
     const out: Conversation[] = []
     for (const c of await conversationsRaw(this.web, this.o.userToken)) {
       if (!isValidId('slack', 'conversation', c.id)) continue
-      const info = await this.directory.remember(c)
-      out.push(this.conversationOf(s, c.id, info))
+      out.push(this.conversationOf(s, c.id, this.directory.remember(c)))
+    }
+    return out
+  }
+
+  /** 6.2 Names: names for these conversations, a DM's other person resolved now (cached). */
+  async conversationNames(refs: readonly string[]): Promise<Map<string, string>> {
+    const byChannel = new Map<string, string>()
+    for (const ref of refs) byChannel.set(this.channelOf(ref), ref)
+    const out = new Map<string, string>()
+    for (const [channel, name] of await this.directory.names([...byChannel.keys()])) out.set(byChannel.get(channel)!, name)
+    return out
+  }
+
+  /** 7.5 step 3: conversations with a message after `since`, by search.messages; throws when it cannot say for sure. */
+  async changedSince(since: number): Promise<Map<string, string>> {
+    const s = this.started()
+    const out = new Map<string, string>()
+    for (const [channel, ts] of await changedSinceRaw(this.web, this.o.userToken, since)) {
+      if (!isValidId('slack', 'conversation', channel)) continue
+      out.set(formatRef({ kind: 'conversation', platform: 'slack', workspaceId: s.teamId, conversationId: channel }), ts)
     }
     return out
   }
@@ -405,7 +424,7 @@ export class SlackAdapter implements Adapter {
     return m.ts
   }
 
-  private conversationOf(s: Started, channel: string, info: { kind: ConversationKind; name: string; memberCount?: number }): Conversation {
+  private conversationOf(s: Started, channel: string, info: ConversationInfo): Conversation {
     const conv: Conversation = {
       ref: formatRef({ kind: 'conversation', platform: 'slack', workspaceId: s.teamId, conversationId: channel }),
       platform: 'slack',
@@ -414,6 +433,7 @@ export class SlackAdapter implements Adapter {
       name: info.name,
     }
     if (info.memberCount !== undefined) conv.memberCount = info.memberCount
+    if (info.namePending) conv.namePending = true
     return conv
   }
 }

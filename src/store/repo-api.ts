@@ -225,7 +225,7 @@ export interface Repo {
   }
 
   conversations: {
-    /** Inserts or updates kind and name; never moves the watermark. */
+    /** Inserts or updates kind and name (a `namePending` name never replaces a stored one); never moves the watermark. */
     upsert(conv: Conversation, at: number): void
     get(ref: string): ConversationRow | null
     list(workspace?: string): ConversationRow[]
