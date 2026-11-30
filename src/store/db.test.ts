@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
+import { dirname, join } from 'node:path'
+import { BACKUP_RE, migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts'
 
 const NOW = 1_800_000_000_000
@@ -244,5 +244,58 @@ describe('prune (5.4 retention)', () => {
     db.query("INSERT INTO our_reactions (target, emoji, added_at) VALUES (?, 'eyes', 0)").run(msgRef(1))
     expect(prune(db, NOW).our_reactions).toBeUndefined()
     expect(count('our_reactions')).toBe(1)
+  })
+})
+
+describe('backup before a newer schema (5.4, 10.4)', () => {
+  const LABEL = 'abc1234'
+  const backups = (): string[] => {
+    try {
+      return readdirSync(join(dirname(path), 'backups'))
+    } catch {
+      return []
+    }
+  }
+
+  /** A file one schema behind, its newest row only in the WAL, the writer still open. */
+  function older(): { old: Database; file: string } {
+    const file = join(dir, 'home', 'old.db')
+    const old = new Database(file, { create: true, strict: true })
+    old.exec('PRAGMA journal_mode = WAL')
+    old.exec('PRAGMA wal_autocheckpoint = 0')
+    for (const m of MIGRATIONS.slice(0, -1)) old.exec(m.sql)
+    old.query("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION - 1))
+    old.query("INSERT INTO meta (key, value) VALUES ('in_wal', 'yes')").run()
+    return { old, file }
+  }
+
+  test('an older file is copied first, WAL rows included, private and at the old schema', () => {
+    const { old, file } = older()
+    openDb(file, { now: () => NOW, buildLabel: LABEL }).close()
+    old.close()
+    const names = backups()
+    expect(names).toEqual([`state-20270115T080000000Z-s${SCHEMA_VERSION - 1}-to-s${SCHEMA_VERSION}-${LABEL}.db`])
+    expect(BACKUP_RE.test(names[0]!)).toBe(true)
+    const copyPath = join(dirname(file), 'backups', names[0]!)
+    expect(statSync(copyPath).mode & 0o777).toBe(0o600)
+    expect(statSync(dirname(copyPath)).mode & 0o777).toBe(0o700)
+    const copy = new Database(copyPath, { readonly: true })
+    expect(schemaVersion(copy)).toBe(SCHEMA_VERSION - 1)
+    expect(copy.query("SELECT value FROM meta WHERE key = 'in_wal'").get()).toEqual({ value: 'yes' })
+    copy.close()
+  })
+
+  test('a new or current file makes no backup', () => {
+    db.close()
+    db = openDb(path)
+    expect(backups()).toEqual([])
+  })
+
+  test('no backup, no migration', () => {
+    const { old, file } = older()
+    writeFileSync(join(dirname(file), 'backups'), 'in the way')
+    expect(() => openDb(file)).toThrow()
+    expect(schemaVersion(old)).toBe(SCHEMA_VERSION - 1)
+    old.close()
   })
 })

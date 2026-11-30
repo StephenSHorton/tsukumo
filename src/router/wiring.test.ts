@@ -10,11 +10,10 @@ import { FakeAdapter } from '../adapters/fake.ts'
 import type { Account, ChatMessage, Conversation } from '../core/types.ts'
 import { request } from '../ipc/client.ts'
 import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
-import { envTokenStore } from '../secrets.ts'
-import { openRepo } from '../store/repo.ts'
+import { envTokenStore, type TokenStore } from '../secrets.ts'
 import { runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
-import { createRouterDeps, loadSlackAdapters } from './wiring.ts'
+import { createRouterDeps, loadSlackAdapters, watchForWorkspaces } from './wiring.ts'
 
 const WS = 'slack:T0123ABCD'
 const DM = `${WS}/D0456EFGH`
@@ -193,5 +192,51 @@ describe('loadSlackAdapters (9.1)', () => {
     const { log, lines } = memoryLog()
     expect(await loadSlackAdapters(envTokenStore(t.home), log)).toEqual([])
     expect(lines.some((l) => l.includes('no Slack workspace configured'))).toBe(true)
+  })
+})
+
+describe('watchForWorkspaces (4.3 No tokens yet)', () => {
+  const TEAM = 'T0123ABCD'
+  function store() {
+    const s = { teams: [] as string[], appToken: null as string | null, reads: 0 }
+    const tokens: TokenStore = {
+      backend: 'keychain',
+      slackTeams: async () => (s.reads++, s.teams),
+      get: async (k) => (k.kind === 'slack-app-token' ? s.appToken : 'made-up'),
+    }
+    return { s, tokens }
+  }
+
+  test('a router that read nothing restarts once a workspace has both tokens', async () => {
+    const { s, tokens } = store()
+    let more = 0
+    const stop = await watchForWorkspaces({ store: tokens, loaded: 0, log: memoryLog().log, onMore: () => void more++, everyMs: 10 })
+    await Bun.sleep(60)
+    s.teams = [TEAM]
+    await Bun.sleep(60)
+    expect(more).toBe(0)
+    s.appToken = 'made-up'
+    await waitFor(() => more === 1)
+    await Bun.sleep(60)
+    expect(more).toBe(1)
+    stop()
+  })
+
+  test('nothing is watched once every workspace loaded, and stop ends it', async () => {
+    const { s, tokens } = store()
+    s.teams = [TEAM]
+    s.appToken = 'made-up'
+    let more = 0
+    const opts = { store: tokens, log: memoryLog().log, onMore: () => void more++, everyMs: 10 }
+    await watchForWorkspaces({ ...opts, loaded: 1 })
+    const reads = s.reads
+    await Bun.sleep(60)
+    expect(s.reads).toBe(reads)
+    s.appToken = null
+    const stop = await watchForWorkspaces({ ...opts, loaded: 0 })
+    stop()
+    s.appToken = 'made-up'
+    await Bun.sleep(60)
+    expect(more).toBe(0)
   })
 })

@@ -574,6 +574,11 @@ describe('settings', () => {
     expect(repo.settings.get('catchupHours')).toBe(6)
     expect(repo.settings.all()).toEqual({ ...SETTING_DEFAULTS, catchupHours: 6, 'slack.workingReaction': 'never' })
   })
+
+  test('a setting of an older build (idleMinutes, U8) is left alone and not listed', () => {
+    repo.settings.set('idleMinutes' as never, 30 as never, T0)
+    expect(repo.settings.all()).toEqual(SETTING_DEFAULTS)
+  })
 })
 
 describe('sessions', () => {

@@ -96,6 +96,8 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'never' }).ok).toBe(true)
     expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: '30' }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: 'draftStaleHours' }).ok).toBe(false)
+    // U8: there is no idle exit to set.
+    expect(parseOpRequest({ ...base, key: 'idleMinutes', value: 30 }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'sometimes' }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: '__proto__', value: 1 }).ok).toBe(false)
   })
