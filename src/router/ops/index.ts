@@ -60,7 +60,6 @@ const settingValue: { [K in SettingKey]: z.ZodType<unknown> } = {
   'wake.onEdit': z.boolean(),
   'catchup.search': z.boolean(),
   appendedKeepsTier: z.boolean(),
-  idleMinutes: z.number().int().min(1).max(24 * 60),
 }
 
 function isSettingKey(k: string): k is SettingKey {

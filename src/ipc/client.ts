@@ -1,11 +1,14 @@
 // Router socket client (design v2, 4.3 and 4.4): paths under $TSUKUMO_HOME,
-// HTTP over the unix socket, start-on-demand with backoff. Used by call.ts and
-// attach.ts; never prints anything.
+// HTTP over the unix socket, asking for a router when none is up (launchd's
+// service, else a spawned one) with backoff. Used by call.ts and attach.ts; never
+// prints anything.
 
 import { spawn } from 'node:child_process'
 import { mkdirSync, openSync, closeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { ALLOW_DEV_HOME, checkLiveHome, type HomeGuard } from '../service/app.ts'
+import { SERVICE_LABEL, runLaunchctl, serviceInstalled, serviceTarget, type Launchctl } from '../service/launchd.ts'
 import type { RouterStatus } from './protocol.ts'
 
 /** macOS sun_path is 104 bytes including the terminating NUL. */
@@ -17,6 +20,8 @@ export interface RouterPaths {
   lock: string
   lockBreak: string
   log: string
+  /** What bun prints beside the log (4.6). */
+  err: string
 }
 
 export function tsukumoHome(env: Record<string, string | undefined> = process.env): string {
@@ -38,6 +43,7 @@ export function routerPaths(home: string): RouterPaths {
     lock: join(home, 'router.lock'),
     lockBreak: join(home, 'router.lock.break'),
     log: join(home, 'router.log'),
+    err: join(home, 'router.err.log'),
   }
 }
 
@@ -68,13 +74,13 @@ export async function probeStatus(sock: string, timeoutMs = 1_000): Promise<Rout
   }
 }
 
-/** Starts the router detached, stdio to router.log (mode 600). */
-export type RouterSpawner = (paths: RouterPaths) => void
+/** Asks for a router. Throws DevCopyRefused when this copy may not start one (10.4). */
+export type RouterSpawner = (paths: RouterPaths) => void | Promise<void>
 
 const ROUTER_MAIN = join(import.meta.dir, '..', 'router', 'main.ts')
 
 /** The only variables the router gets from its starter. */
-const ROUTER_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TSUKUMO_TOKEN_STORE'] as const
+const ROUTER_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TSUKUMO_TOKEN_STORE', ALLOW_DEV_HOME] as const
 
 export function routerEnv(home: string, env: Record<string, string | undefined> = process.env): Record<string, string> {
   const out: Record<string, string> = { TSUKUMO_HOME: home }
@@ -85,9 +91,10 @@ export function routerEnv(home: string, env: Record<string, string | undefined> 
   return out
 }
 
-export const spawnRouter: RouterSpawner = (paths) => {
+/** Starts a router detached from this copy; it keeps its own log. */
+function spawnDetached(paths: RouterPaths): void {
   ensureHome(paths.home)
-  const log = openSync(paths.log, 'a', 0o600)
+  const log = openSync(paths.err, 'a', 0o600)
   try {
     // Bun loads a .env from the cwd by default; the router must not inherit one
     // from the starter's folder, nor the starter's environment (9.1).
@@ -103,6 +110,33 @@ export const spawnRouter: RouterSpawner = (paths) => {
   }
 }
 
+export interface StartEffects {
+  launchctl: Launchctl
+  spawn: (paths: RouterPaths) => void
+  uid: number
+  guard?: Omit<HomeGuard, 'home'>
+}
+
+/**
+ * 4.3: with the service installed, launchd is the only starter (a spawned router
+ * would race it); otherwise a router is spawned from this copy, unless this copy
+ * may not run one on this home (10.4).
+ */
+export async function startRouter(paths: RouterPaths, fx: StartEffects): Promise<void> {
+  if (serviceInstalled(paths.home)) {
+    const r = await fx.launchctl(['kickstart', serviceTarget(fx.uid)])
+    if (r.code !== 0) {
+      throw new RouterUnavailable(`the service ${SERVICE_LABEL} did not start (launchctl: ${r.output || `exit ${r.code}`}); run \`bun run deploy\` again, or \`bun run deploy --uninstall\` to go back to starting on demand`)
+    }
+    return
+  }
+  checkLiveHome({ home: paths.home, ...fx.guard })
+  fx.spawn(paths)
+}
+
+const realStart: RouterSpawner = (paths) =>
+  startRouter(paths, { launchctl: runLaunchctl, spawn: spawnDetached, uid: process.getuid?.() ?? 0 })
+
 export interface Backoff { initialMs: number; maxMs: number }
 
 /** 4.3: 100 ms doubling to 2 s while starting the router. */
@@ -117,7 +151,7 @@ export function nextDelay(current: number, b: Backoff): number {
 export class RouterUnavailable extends Error {}
 
 /**
- * Makes sure a router answers on the socket: if none does, spawns one and
+ * Makes sure a router answers on the socket: if none does, asks for one and
  * retries with backoff until `deadline` (epoch ms). Racing starters each spawn;
  * the router's own single-instance lock lets exactly one survive (R6).
  */
@@ -126,7 +160,14 @@ export async function ensureRouter(paths: RouterPaths, opts: {
 } = {}): Promise<RouterStatus> {
   const first = await probeStatus(paths.sock)
   if (first) return first
-  ;(opts.spawner ?? spawnRouter)(paths)
+  // A refused kickstart (the service is being redeployed) is worth waiting out; a refused copy is not.
+  let hint = 'router did not start in time'
+  try {
+    await (opts.spawner ?? realStart)(paths)
+  } catch (err) {
+    if (!(err instanceof RouterUnavailable)) throw err
+    hint = err.message
+  }
   const deadline = opts.deadline ?? Date.now() + START_TIMEOUT_MS
   const backoff = opts.backoff ?? START_BACKOFF
   let delay = backoff.initialMs
@@ -137,5 +178,5 @@ export async function ensureRouter(paths: RouterPaths, opts: {
     if (status) return status
     delay = nextDelay(delay, backoff)
   }
-  throw new RouterUnavailable('router did not start in time')
+  throw new RouterUnavailable(hint)
 }

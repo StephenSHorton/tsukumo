@@ -1,11 +1,12 @@
 // One-shot op (design v2, 4.1 and the 4.4 CLI contract): one OpRequest JSON
-// line on stdin, one OpResult JSON line on stdout, exit 0 always. Starts the
-// router if needed, all inside a 25 s bound. Prints nothing else.
+// line on stdin, one OpResult JSON line on stdout, exit 0 always. Asks for a
+// router if none is up, all inside a 25 s bound. Prints nothing else.
 
 import {
   ensureRouter, nextDelay, request, routerPaths, RouterUnavailable, SocketPathTooLong, START_BACKOFF, tsukumoHome,
   type Backoff, type RouterPaths, type RouterSpawner,
 } from '../ipc/client.ts'
+import { DevCopyRefused } from '../service/app.ts'
 import { IPC_LIMITS, type OpResult } from '../ipc/protocol.ts'
 
 export interface CallOptions {
@@ -59,7 +60,8 @@ export async function runCall(input: string, opts: CallOptions): Promise<OpResul
     return await Promise.race([send(body, opts, abort.signal, Date.now() + timeoutMs), timedOut])
   } catch (err) {
     if (err instanceof Timeout) return { ok: false, error: 'timeout' }
-    if (err instanceof RouterUnavailable) return { ok: false, error: 'router_unavailable' }
+    if (err instanceof RouterUnavailable) return { ok: false, error: 'router_unavailable', detail: err.message }
+    if (err instanceof DevCopyRefused) return { ok: false, error: 'dev_checkout', detail: err.message }
     return { ok: false, error: 'connection_failed' }
   } finally {
     clearTimeout(timer)

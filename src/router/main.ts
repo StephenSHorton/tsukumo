@@ -1,19 +1,21 @@
-// Router entry (design v2, 4.1 and 4.3): single instance, socket server, idle
-// exit while no assistant is attached, hourly prune. Started detached by
-// ipc/client.ts with stdio going to $TSUKUMO_HOME/router.log.
+// Router entry (design v2, 4.1 and 4.3): single instance, socket server, hourly
+// prune. Always on (U8): it never exits for being idle. Started by launchd with
+// --service (4.6), or detached by ipc/client.ts when no service is installed.
 
 import pkg from '../../package.json'
-import { ensureHome, request, routerPaths, tsukumoHome } from '../ipc/client.ts'
+import { ensureHome, request, routerPaths, tsukumoHome, type RouterPaths } from '../ipc/client.ts'
 import { checkEnvFileMode, openTokenStore } from '../secrets.ts'
-import { stderrLogger, type Logger } from './log.ts'
+import { checkLiveHome, deployedSha, type HomeGuard } from '../service/app.ts'
+import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } from './log.ts'
 import { startRouterServer } from './server.ts'
-import { acquireLock, pidExists } from './singleton.ts'
-import { createRouterDeps, loadSlackAdapters, type RouterDeps } from './wiring.ts'
+import { acquireLock, pidExists, type AcquireResult } from './singleton.ts'
+import { killQuiet, takeOver, type StatusProbe } from './takeover.ts'
+import { createRouterDeps, loadSlackAdapters, watchForWorkspaces, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
 
 const PRUNE_EVERY_MS = 60 * 60_000
-const IDLE_CHECK_MS = 60_000
+const LOCK_CHECK_MS = 30_000
 /** Generous: a busy router judged dead would get a second router beside it. */
 const LIVENESS_TIMEOUT_MS = 5_000
 
@@ -22,9 +24,11 @@ export interface RunRouterOptions {
   deps: (ctx: { log: Logger }) => RouterDeps
   log?: Logger
   now?: () => number
-  /** Overrides idleMinutes (tests). */
-  idleMs?: number
-  idleCheckMs?: number
+  /** Started by launchd: displaces an on-demand router instead of leaving (4.6). */
+  service?: boolean
+  /** What the live-home guard sees (10.4); injected in tests. */
+  guard?: Omit<HomeGuard, 'home'>
+  lockCheckMs?: number
   heartbeatMs?: number
   silenceMs?: number
 }
@@ -35,32 +39,48 @@ export interface RunningRouter {
   stop(): Promise<void>
 }
 
-/** The pid GET /status reports whatever its status code, or null when nothing answers. */
-async function socketPid(sock: string): Promise<number | null> {
+/** What GET /status reports whatever its status code, or null when nothing answers. */
+export async function probeRouter(sock: string): Promise<StatusProbe | null> {
   try {
     const res = await request(sock, 'GET', '/status', undefined, AbortSignal.timeout(LIVENESS_TIMEOUT_MS))
-    const body = (await res.json()) as { pid?: unknown }
-    return typeof body.pid === 'number' ? body.pid : null
+    const body = (await res.json()) as { pid?: unknown; service?: unknown }
+    return typeof body.pid === 'number' ? { pid: body.pid, service: body.service === true } : null
   } catch {
     return null
   }
 }
 
-/** Starts the router, or returns null when another live router holds the lock. */
+async function takeLock(paths: RouterPaths, service: boolean, log: Logger, now: () => number): Promise<AcquireResult> {
+  const probe = () => probeRouter(paths.sock)
+  if (!service) return acquireLock({ paths, pid: process.pid, now, probePid: async () => (await probe())?.pid ?? null, pidExists })
+  const held = await takeOver({
+    paths, pid: process.pid, now, log, probe, pidExists, kill: killQuiet,
+    askStop: async () => void (await request(paths.sock, 'POST', '/stop', undefined, AbortSignal.timeout(LIVENESS_TIMEOUT_MS))),
+  })
+  return held ?? { acquired: false, holder: null }
+}
+
+/**
+ * Starts the router, or returns null when another live router holds the lock
+ * (a service waits for it instead). Throws DevCopyRefused before touching the home.
+ */
 export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter | null> {
   const log = opts.log ?? stderrLogger
   const now = opts.now ?? Date.now
+  // First of all: a refused copy touches nothing of the live home, not even the lock (10.4).
+  checkLiveHome({ home: opts.home, ...opts.guard })
   ensureHome(opts.home)
   checkEnvFileMode(opts.home)
   const paths = routerPaths(opts.home)
 
-  const lock = await acquireLock({ paths, pid: process.pid, now, probePid: () => socketPid(paths.sock), pidExists })
+  const lock = await takeLock(paths, opts.service ?? false, log, now)
   if (!lock.acquired) {
     log('info', 'another router is running', { pid: lock.holder?.pid })
     return null
   }
 
   const startedAt = now()
+  const sha = deployedSha(opts.home, opts.guard?.root)
   let deps: RouterDeps
   try {
     deps = opts.deps({ log })
@@ -69,17 +89,16 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
     throw err
   }
 
-  let lastActivity = now()
-  let idleTimer: ReturnType<typeof setInterval> | undefined
   let pruneTimer: ReturnType<typeof setInterval> | undefined
+  let lockTimer: ReturnType<typeof setInterval> | undefined
   let resolveDone!: () => void
   const done = new Promise<void>((r) => (resolveDone = r))
   let stopping: Promise<void> | null = null
 
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
-      clearInterval(idleTimer)
       clearInterval(pruneTimer)
+      clearInterval(lockTimer)
       try {
         // The engine (adapters, catch-up) stops while the socket still answers
         // /status with our pid: a starter meanwhile sees a live router, not a
@@ -110,10 +129,11 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
     log,
     now,
     version: ROUTER_VERSION,
+    sha,
+    service: opts.service ?? false,
     startedAt,
     heartbeatMs: opts.heartbeatMs,
     silenceMs: opts.silenceMs,
-    onActivity: () => (lastActivity = now()),
     onStop: () => void stop(),
   })
 
@@ -126,16 +146,6 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   if (stopping) return { done, stop }
   server.setReady()
 
-  // 4.3: stays up while the assistant is attached; otherwise exits after idleMinutes with no ops.
-  idleTimer = setInterval(() => {
-    const idleMs = opts.idleMs ?? deps.idleMinutes() * 60_000
-    if (server.assistantAttached()) lastActivity = now()
-    else if (now() - lastActivity >= idleMs) {
-      log('info', 'idle, exiting')
-      void stop()
-    }
-  }, opts.idleCheckMs ?? IDLE_CHECK_MS)
-
   const prune = (): void => {
     try {
       deps.prune?.()
@@ -146,25 +156,71 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   prune()
   pruneTimer = setInterval(prune, PRUNE_EVERY_MS)
 
-  log('info', 'router started', { pid: process.pid, version: ROUTER_VERSION })
+  // 4.3: without the lock nobody reaches this router, and it would share the Slack app with the next one.
+  lockTimer = setInterval(() => {
+    if (lock.held()) return
+    log('error', 'router.lock is no longer ours; stopping')
+    void stop()
+  }, opts.lockCheckMs ?? LOCK_CHECK_MS)
+
+  log('info', 'router started', { pid: process.pid, version: ROUTER_VERSION, ...(sha ? { sha } : {}), service: opts.service ?? false })
   return { done, stop }
+}
+
+/** The log of a router process: its own rotated file (4.6), and the terminal when there is one. */
+function processLogger(paths: RouterPaths): Logger {
+  const file = rotatingFile(paths.log)
+  return createLogger((line) => {
+    file(line)
+    if (process.stderr.isTTY) process.stderr.write(line)
+  })
 }
 
 async function main(): Promise<void> {
   const home = tsukumoHome()
+  const service = process.argv.includes('--service')
   let router: RunningRouter | null
+  let log: Logger = stderrLogger
   try {
+    checkLiveHome({ home })
+    ensureHome(home)
+    const paths = routerPaths(home)
+    emptyIfOver(paths.err)
+    log = processLogger(paths)
+    // Bun would print an uncaught error unredacted; this one exits just as it would.
+    const fatal = (err: unknown): never => {
+      log('error', 'uncaught error, exiting', err instanceof Error ? err : { err })
+      process.exit(1)
+    }
+    process.on('uncaughtException', fatal)
+    process.on('unhandledRejection', fatal)
     const tokens = openTokenStore({ home, storeEnv: process.env.TSUKUMO_TOKEN_STORE })
+    let loaded = 0
     router = await runRouter({
       home,
-      deps: ({ log }) =>
-        createRouterDeps({ home, version: ROUTER_VERSION, log, loadAdapters: () => loadSlackAdapters(tokens, log) }),
+      log,
+      service,
+      deps: () => createRouterDeps({
+        home, version: ROUTER_VERSION, log,
+        loadAdapters: async () => {
+          const adapters = await loadSlackAdapters(tokens, log)
+          loaded = adapters.length
+          return adapters
+        },
+      }),
     })
+    if (router && service) {
+      const running = router
+      const stopWatch = await watchForWorkspaces({ store: tokens, loaded, log, onMore: () => void running.stop() })
+      void running.done.then(stopWatch)
+    }
   } catch (err) {
-    stderrLogger('error', 'router failed to start', err instanceof Error ? err : { err })
+    log('error', 'router failed to start', err instanceof Error ? err : { err })
+    // launchd's and the spawner's stderr file; the message is redacted like any log line.
+    if (log !== stderrLogger) stderrLogger('error', 'router failed to start', err instanceof Error ? err : { err })
     process.exit(1)
   }
-  // Racing starters (R6): the one holding the lock serves; the others leave.
+  // Racing starters (R6): the one holding the lock serves; the others leave. A service always has it.
   if (!router) process.exit(0)
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.on(sig, () => void router.stop())
   await router.done

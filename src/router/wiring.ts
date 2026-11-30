@@ -8,6 +8,7 @@ import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
 import { createEngine } from '../core/engine.ts'
 import type { TokenStore } from '../secrets.ts'
+import { deployedSha } from '../service/app.ts'
 import { openRepo } from '../store/repo.ts'
 import type { Repo } from '../store/repo-api.ts'
 import type { Logger } from './log.ts'
@@ -17,8 +18,6 @@ export interface RouterDeps {
   engine: Engine
   /** Backed by sessions.secret_hash (9.3). */
   secrets: SessionSecrets
-  /** The idleMinutes setting (4.3), read at each idle check. */
-  idleMinutes(): number
   /** Store retention, run at start and hourly (5.4). */
   prune?(): void
   /** Releases the store once the engine has stopped. */
@@ -53,6 +52,53 @@ export async function loadSlackAdapters(store: TokenStore, log: Logger): Promise
   }
   if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
   return adapters
+}
+
+/** How many workspaces' two tokens can be read now. */
+async function loadableWorkspaces(store: TokenStore): Promise<number> {
+  let loadable = 0
+  for (const teamId of await store.slackTeams()) {
+    const user = await store.get({ kind: 'slack-user-token', teamId })
+    const app = await store.get({ kind: 'slack-app-token', teamId })
+    if (user && app) loadable++
+  }
+  return loadable
+}
+
+const TOKEN_CHECK_MS = 60_000
+
+/**
+ * 4.3 "No tokens yet": an always-on router that read no tokens (Keychain locked
+ * at login, setup not run) would stay deaf for ever. While it runs without a
+ * workspace it could have, the store is read again; `onMore` once more load.
+ * Nothing is watched when every workspace loaded. Returns the way to stop.
+ */
+export async function watchForWorkspaces(opts: {
+  store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number
+}): Promise<() => void> {
+  if (opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded) return () => {}
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const stop = (): void => {
+    stopped = true
+    clearTimeout(timer)
+  }
+  const check = async (): Promise<void> => {
+    let loadable = 0
+    try {
+      loadable = await loadableWorkspaces(opts.store)
+    } catch (err) {
+      opts.log('warn', 'could not read the token store', { err })
+    }
+    if (stopped) return
+    if (loadable <= opts.loaded) return schedule()
+    opts.log('info', 'more workspaces have tokens now; restarting', { loaded: opts.loaded, loadable })
+    stop()
+    opts.onMore()
+  }
+  const schedule = (): void => void (timer = setTimeout(() => void check(), opts.everyMs ?? TOKEN_CHECK_MS))
+  schedule()
+  return stop
 }
 
 /**
@@ -104,12 +150,11 @@ export interface WiringOptions {
 
 export function createRouterDeps(opts: WiringOptions): RouterDeps {
   const now = opts.now ?? Date.now
-  const repo = openRepo(join(opts.home, 'state.db'), { now })
+  const repo = openRepo(join(opts.home, 'state.db'), { now, buildLabel: deployedSha(opts.home)?.slice(0, 7) ?? 'dev' })
   return {
     engine: engineAfterLoad(async () =>
       createEngine({ repo, adapters: await opts.loadAdapters(), version: opts.version, now, log: opts.log })),
     secrets: repoSessionSecrets(repo, now),
-    idleMinutes: () => repo.settings.get('idleMinutes'),
     prune: () => void repo.prune(now()),
     close: () => repo.close(),
   }

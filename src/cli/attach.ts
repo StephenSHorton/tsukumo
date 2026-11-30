@@ -2,12 +2,14 @@
 // contract): `attach.ts --session <id> --cwd <dir>` relays the router's
 // RouterToAssistant events as ndjson on stdout and nothing else.
 // Exit 0: parent gone or stdout closed. 3: another session is the assistant.
-// 4: detached by take-over or release. It never gives up otherwise.
+// 4: detached by take-over or release. 5: no router is up and this copy may not
+// start one (10.4; why on stderr). It never gives up otherwise.
 
 import { parseArgs } from 'node:util'
 import {
   ensureRouter, nextDelay, request, routerPaths, tsukumoHome, type Backoff, type RouterPaths, type RouterSpawner,
 } from '../ipc/client.ts'
+import { DevCopyRefused } from '../service/app.ts'
 import { ATTACH_EXIT, IPC_LIMITS, type AttachRequest, type RouterToAssistant } from '../ipc/protocol.ts'
 
 /** 4.3: reconnect backoff, 100 ms doubling to 16 s, forever. */
@@ -23,6 +25,8 @@ export interface AttachOptions {
   /** Writes one line; false when stdout is closed. */
   out: (line: string) => boolean
   parentAlive: () => boolean
+  /** Told why it gives up (exit 5). */
+  why?: (text: string) => void
   spawner?: RouterSpawner
   backoff?: Backoff
   heartbeatMs?: number
@@ -93,7 +97,11 @@ export async function runAttach(opts: AttachOptions): Promise<number> {
         const end = await readStream(res, opts, abort)
         if ('exit' in end) return end.exit
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DevCopyRefused) {
+        opts.why?.(err.message)
+        return ATTACH_EXIT.devCopy
+      }
       // router not reachable yet: back off and retry
     } finally {
       clearInterval(pinger)
@@ -127,6 +135,7 @@ async function main(): Promise<void> {
       return stdoutOpen
     },
     parentAlive: () => process.ppid !== 1 && stdoutOpen,
+    why: (text) => process.stderr.write(text + '\n'),
   })
   process.exit(code)
 }

@@ -161,15 +161,10 @@ describe('router wiring (WP5 last step)', () => {
     expect(slack.started).toBe(false)
   })
 
-  test('idleMinutes is the stored setting; status is refused until the engine has started', async () => {
+  test('status is refused until the engine has started', async () => {
     t = tempHome()
     const deps = createRouterDeps({ home: t.home, version: '2.0.0-test', log: memoryLog().log, loadAdapters: async () => [] })
     try {
-      expect(deps.idleMinutes()).toBe(30)
-      const other = openRepo(join(t.home, 'state.db'))
-      other.settings.set('idleMinutes', 5, Date.now())
-      other.close()
-      expect(deps.idleMinutes()).toBe(5)
       expect(await deps.engine.op({ op: 'status', sessionId: SID })).toMatchObject({ ok: false, error: 'starting' })
     } finally {
       deps.close?.()

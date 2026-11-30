@@ -17,17 +17,16 @@ afterEach(async () => {
   t?.cleanup()
 })
 
-interface Harness { engine: FakeEngine; lines: string[]; stops: number[]; activity: number[] }
+interface Harness { engine: FakeEngine; lines: string[]; stops: number[] }
 
 function start(over: Partial<RouterServerOptions> = {}, ready = true): Harness {
   t = tempHome()
-  const h: Harness = { engine: fakeEngine(), lines: [], stops: [], activity: [] }
+  const h: Harness = { engine: fakeEngine(), lines: [], stops: [] }
   const { log, lines } = memoryLog()
   h.lines = lines
   server = startRouterServer({
     sock: t.paths.sock, engine: h.engine, secrets: memorySessionSecrets(), log, now: Date.now,
     version: '2.0.0-test', startedAt: 123,
-    onActivity: () => void h.activity.push(Date.now()),
     onStop: () => void h.stops.push(Date.now()),
     ...over,
   })
@@ -111,12 +110,11 @@ describe('endpoints (4.4)', () => {
     expect(h.engine.ops).toHaveLength(0)
   })
 
-  test('valid ops reach the engine and count as activity', async () => {
+  test('valid ops reach the engine', async () => {
     const h = start()
     h.engine.respond = () => ({ ok: true, data: [] })
     expect(await op({ op: 'list_sessions', sessionId: SID })).toEqual({ ok: true, data: [] })
     expect(h.engine.ops.map((o) => o.op)).toEqual(['list_sessions'])
-    expect(h.activity.length).toBeGreaterThan(0)
   })
 
   test('an engine throw becomes {ok:false,error:"internal"} and the log is redacted', async () => {
@@ -196,7 +194,7 @@ describe('person-op secret (9.3, A7, G4)', () => {
       { op: 'inbox_action', ref, action: 'dismiss' },
       { op: 'dismiss_draft', id: 'd_FAILED01' },
       { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
-      { op: 'set_setting', key: 'idleMinutes', value: 5 },
+      { op: 'set_setting', key: 'draftStaleHours', value: 5 },
     ]
     for (const r of reqs) expect(await op({ ...r, sessionId: SID })).toMatchObject({ ok: false, error: 'person_only' })
     expect(h.engine.ops).toHaveLength(0)

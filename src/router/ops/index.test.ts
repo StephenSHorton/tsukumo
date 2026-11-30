@@ -92,10 +92,10 @@ describe('op validation (4.4)', () => {
 
   test('set_setting: known keys with a value of the right type only', () => {
     const base = { op: 'set_setting', sessionId: SID }
-    expect(parseOpRequest({ ...base, key: 'idleMinutes', value: 30 }).ok).toBe(true)
+    expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: 30 }).ok).toBe(true)
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'never' }).ok).toBe(true)
-    expect(parseOpRequest({ ...base, key: 'idleMinutes', value: '30' }).ok).toBe(false)
-    expect(parseOpRequest({ ...base, key: 'idleMinutes' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: '30' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'draftStaleHours' }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'sometimes' }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: '__proto__', value: 1 }).ok).toBe(false)
   })

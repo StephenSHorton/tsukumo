@@ -60,6 +60,10 @@ export type PolicyScope =
 
 export interface RouterStatus {
   version: string; pid: number; startedAt: number
+  /** The deployed commit (10.4); absent for a development copy and on pushed status events. */
+  sha?: string
+  /** Started by launchd (4.6); absent on pushed status events. */
+  service?: boolean
   accounts: Array<Account & {
     state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
   }>
@@ -213,6 +217,8 @@ export const ATTACH_EXIT = {
   assistantAttached: 3,
   /** Detached by take-over or release: do not respawn. */
   detached: 4,
+  /** No router is up and this copy may not start one on the live home (10.4); why is on stderr. */
+  devCopy: 5,
 } as const
 
 export const IPC_LIMITS = {

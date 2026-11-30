@@ -63,7 +63,7 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `/tsukumo policy <sender\|conversation\|kind\|default> <target> <auto\|draft\|notify\|ignore\|clear>` | Set or clear a rule |
 | `/tsukumo drafts` | Drafts not in your Slack message box yet, and why |
 | `/tsukumo drafts dismiss <id>` | Take a draft Slack refused off the list |
-| `/tsukumo set <key> <value>` | `catchupHours`, `draftStaleHours`, `slack.workingReaction`, `notifyToSelfDm`, `idleMinutes`, `sdkPostsAsPerson` (headless `claude -p` turns may post as you; off by default, their posts become drafts) |
+| `/tsukumo set <key> <value>` | `catchupHours`, `draftStaleHours`, `slack.workingReaction`, `notifyToSelfDm`, `sdkPostsAsPerson` (headless `claude -p` turns may post as you; off by default, their posts become drafts) |
 | `/tsukumo setup` | Print the setup steps (tokens are never pasted into a chat) |
 
 ## Tools (`mcp__tsukumo__…`)

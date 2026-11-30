@@ -14,7 +14,7 @@ import {
   type SettingKey, type Settings, type Tier, type WakeReason,
 } from '../core/types.ts'
 import type { DraftDelivery, DraftState, InboxState, PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
-import { openDb, prune } from './db.ts'
+import { openDb, prune, type OpenDbOptions } from './db.ts'
 import type {
   AccountRow, AgentPostRow, AgentPostState, ConversationRow, DraftDecider, DraftFields, DraftRow, InboxFields,
   InboxRow, NewAgentPost, PolicyRow, Repo, ReserveResult, SessionRow, StoredMessage, ThreadRow, WakeFields,
@@ -24,14 +24,14 @@ import type {
 type SqlValue = string | number | null
 type Raw = Record<string, SqlValue>
 
-export interface RepoOptions {
+export interface RepoOptions extends OpenDbOptions {
   /** The repo clock: stamps updated_at, seen_events and conversations. */
   now?: () => number
 }
 
 /** Opens the database at `path` (or `:memory:`), migrates it and returns the Repo. */
 export function openRepo(path: string, opts: RepoOptions = {}): Repo {
-  return createRepo(openDb(path), opts)
+  return createRepo(openDb(path, opts), opts)
 }
 
 const INBOX_STATES: readonly InboxState[] = [

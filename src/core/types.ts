@@ -170,8 +170,6 @@ export interface Settings {
   'catchup.search': boolean
   /** Q14: a post answering an `appended` item keeps that item's tier whatever the origin. */
   appendedKeepsTier: boolean
-  /** 4.3: router idle exit with no assistant attached. */
-  idleMinutes: number
 }
 
 export type SettingKey = keyof Settings
@@ -187,5 +185,4 @@ export const SETTING_DEFAULTS: Readonly<Settings> = {
   'wake.onEdit': false,
   'catchup.search': false,
   appendedKeepsTier: true,
-  idleMinutes: 30,
 }

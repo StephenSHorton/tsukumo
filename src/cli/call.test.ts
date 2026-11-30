@@ -28,7 +28,7 @@ afterEach(async () => {
 async function startInProcess(): Promise<void> {
   router = await runRouter({
     home: t.home, log: memoryLog().log,
-    deps: () => ({ engine: fakeEngine(), secrets: memorySessionSecrets(), idleMinutes: () => 30 }),
+    deps: () => ({ engine: fakeEngine(), secrets: memorySessionSecrets() }),
   })
 }
 
@@ -51,7 +51,7 @@ describe('runCall', () => {
     const engine = fakeEngine()
     let connected!: () => void
     engine.start = () => new Promise<void>((resolve) => (connected = resolve))
-    const starting = runRouter({ home: t.home, log: memoryLog().log, deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }) })
+    const starting = runRouter({ home: t.home, log: memoryLog().log, deps: () => ({ engine, secrets: memorySessionSecrets() }) })
     for (let i = 0; i < 100 && !(await probeStatus(t.paths.sock)); i++) await Bun.sleep(10)
     setTimeout(() => connected(), 300)
     const r = await runCall(JSON.stringify({ op: 'list_sessions', sessionId: 'sess-0001' }), { paths: t.paths })

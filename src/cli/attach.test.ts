@@ -28,7 +28,7 @@ async function startRouter(over: { heartbeatMs?: number; silenceMs?: number } = 
   engine = fakeEngine()
   router = await runRouter({
     home: t.home, log: memoryLog().log, ...over,
-    deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }),
+    deps: () => ({ engine, secrets: memorySessionSecrets() }),
   })
 }
 

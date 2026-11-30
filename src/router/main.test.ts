@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
 import { EnvFileModeError } from '../secrets.ts'
+import { DevCopyRefused } from '../service/app.ts'
 import { runRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
 
@@ -27,7 +28,7 @@ async function run(over: Partial<RunRouterOptions> = {}, prunes: number[] = []):
     home: t.home,
     log: memoryLog().log,
     deps: () => ({
-      engine: fakeEngine(), secrets: memorySessionSecrets(), idleMinutes: () => 30,
+      engine: fakeEngine(), secrets: memorySessionSecrets(),
       prune: () => void prunes.push(Date.now()),
     }),
     ...over,
@@ -58,7 +59,7 @@ describe('router lifecycle (4.3)', () => {
     engine.start = () => new Promise<void>((r) => (finish = r))
     const first = runRouter({
       home: t.home, log: memoryLog().log,
-      deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }),
+      deps: () => ({ engine, secrets: memorySessionSecrets() }),
     })
     await waitFor(() => finish !== undefined)
     expect((await socketStatus())?.pid).toBe(process.pid)
@@ -88,7 +89,7 @@ describe('router lifecycle (4.3)', () => {
     const engine = fakeEngine()
     engine.stop = () => new Promise<void>((r) => (finishStop = r))
     let clock = Date.now()
-    const r = await run({ now: () => clock, deps: () => ({ engine, secrets: memorySessionSecrets(), idleMinutes: () => 30 }) })
+    const r = await run({ now: () => clock, deps: () => ({ engine, secrets: memorySessionSecrets() }) })
     const stopping = r!.stop()
     await waitFor(() => finishStop !== undefined)
     clock += 60_000 // well past the lock's start grace
@@ -109,26 +110,76 @@ describe('router lifecycle (4.3)', () => {
     await r!.done
   })
 
-  test('idle exit with no assistant and no ops', async () => {
+  test('never exits for being idle: no assistant, no ops, every timer run a year later (U8)', async () => {
     t = tempHome()
-    const r = await run({ idleMs: 100, idleCheckMs: 20 })
-    await r!.done
-    expect(existsSync(t.paths.lock)).toBe(false)
-  })
-
-  test('stays up while the assistant is attached, then idles out after it leaves', async () => {
-    t = tempHome()
-    const r = await run({ idleMs: 100, idleCheckMs: 20 })
+    const timers: Array<() => void> = []
+    const realSetInterval = globalThis.setInterval
+    let clock = Date.now()
+    let r: RunningRouter | null
+    globalThis.setInterval = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      timers.push(fn)
+      return realSetInterval(fn, ms, ...(rest as []))
+    }) as typeof setInterval
+    try {
+      r = await run({ now: () => clock })
+    } finally {
+      globalThis.setInterval = realSetInterval
+    }
+    expect(timers.length).toBeGreaterThan(0)
     let stopped = false
     void r!.done.then(() => (stopped = true))
-    const abort = new AbortController()
-    const res = await request(t.paths.sock, 'POST', '/attach',
-      { sessionId: 'sess-0001', role: 'assistant', cwd: '/home/x', pid: 1, modVersion: 't' }, abort.signal)
-    expect(res.status).toBe(200)
-    await Bun.sleep(300)
+    clock += 365 * 24 * 3_600_000
+    for (const fire of timers) fire()
+    await Bun.sleep(100)
     expect(stopped).toBe(false)
-    abort.abort()
-    await waitFor(() => stopped, 2_000)
+    expect((await probeStatus(t.paths.sock))?.pid).toBe(process.pid)
+  })
+
+  test('a lost lock stops it: nobody could reach it (4.3)', async () => {
+    t = tempHome()
+    const { log, lines } = memoryLog()
+    const r = await run({ lockCheckMs: 20, log })
+    await Bun.sleep(80)
+    expect((await probeStatus(t.paths.sock))?.pid).toBe(process.pid)
+    writeFileSync(t.paths.lock, JSON.stringify({ pid: 1, startedAt: 0 }))
+    await r!.done
+    expect(lines.some((l) => l.includes('no longer ours'))).toBe(true)
+    expect(existsSync(t.paths.lock)).toBe(true)
+  })
+
+  test('status names the build: the service, and no sha for a development copy; also while starting', async () => {
+    t = tempHome()
+    const r = await run({ service: true })
+    const s = await probeStatus(t.paths.sock)
+    expect(s?.service).toBe(true)
+    expect(s?.sha).toBeUndefined()
+    await r!.stop()
+    const sha = 'a'.repeat(40)
+    const root = join(t.home, 'app', sha)
+    mkdirSync(root, { recursive: true })
+    const engine = fakeEngine()
+    engine.op = async () => ({ ok: false, error: 'starting' })
+    await run({ guard: { root }, deps: () => ({ engine, secrets: memorySessionSecrets() }) })
+    expect(await socketStatus()).toMatchObject({ error: 'starting', pid: process.pid, sha, service: false })
+  })
+
+  test('a development copy on the live home is refused before anything is touched (10.4)', async () => {
+    t = tempHome()
+    const live = join(t.home, 'live')
+    const root = join(t.home, 'checkout')
+    mkdirSync(root)
+    let opened = 0
+    const start = (guard: RunRouterOptions['guard'], home = live) => runRouter({
+      home, log: memoryLog().log, guard: { root, live: [live], ...guard },
+      deps: () => (opened++, { engine: fakeEngine(), secrets: memorySessionSecrets() }),
+    })
+    await expect(start({ env: {} })).rejects.toThrow(DevCopyRefused)
+    expect(existsSync(live)).toBe(false)
+    expect(opened).toBe(0)
+    for (const r of [await start({ env: {} }, join(t.home, 'other')), await start({ env: { TSUKUMO_ALLOW_DEV_HOME: '1' } })]) {
+      expect(r).not.toBeNull()
+      await r!.stop()
+    }
   })
 
   test('refuses to start with a group-readable .env (9.1)', async () => {

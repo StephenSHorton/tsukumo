@@ -84,6 +84,8 @@ export type PolicyRule = { scope: PolicyScope; tier: Tier; setAt: number; setVia
 
 export interface RouterStatus {
   version: string; pid: number; startedAt: number
+  sha?: string
+  service?: boolean
   accounts: Array<Account & {
     state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
   }>

@@ -23,7 +23,7 @@ export interface SingletonOptions {
 }
 
 export type AcquireResult =
-  | { acquired: true; release: () => void }
+  | { acquired: true; release: () => void; held: () => boolean }
   | { acquired: false; holder: LockHolder | null }
 
 const DEFAULT_GRACE_MS = 10_000
@@ -135,6 +135,7 @@ export async function acquireLock(opts: SingletonOptions): Promise<AcquireResult
       unlinkQuiet(opts.paths.sock)
       return {
         acquired: true,
+        held: () => readText(opts.paths.lock) === mine,
         release: () => {
           if (readText(opts.paths.lock) === mine) unlinkQuiet(opts.paths.lock)
         },

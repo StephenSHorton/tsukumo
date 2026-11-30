@@ -2,8 +2,8 @@
 // The router is the only process that opens it.
 
 import { Database } from 'bun:sqlite'
-import { chmodSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts'
 
 const HOUR = 3_600_000
@@ -25,8 +25,47 @@ export const RETENTION = {
 const FINAL_INBOX_STATES = ['answered', 'skipped', 'notified', 'drafted', 'withdrawn', 'ignored'] as const
 const NON_FINAL_INBOX_STATES = ['queued', 'delivered', 'appended', 'started', 'deferred', 'unanswered'] as const
 
-/** Opens (creating if needed) the database at `path`, or `:memory:`, and migrates it. */
-export function openDb(path: string): Database {
+export interface OpenDbOptions {
+  now?: () => number
+  /** Names the build in a backup's file name (5.4). */
+  buildLabel?: string
+}
+
+/** A pre-migration backup's file name (5.4): sortable by time, with the schemas it lies between. */
+export const BACKUP_RE = /^state-(\d{8}T\d{6}\d{3}Z)-s(\d+)-to-s(\d+)-[0-9a-z]+\.db$/
+
+/** `20261130T101500123Z`. */
+export function fileTime(at: number): string {
+  return new Date(at).toISOString().replace(/[-:.]/g, '')
+}
+
+/**
+ * Copies the database, WAL included, next to it in `backups/` before a newer
+ * schema is applied (5.4). Throws when the copy is not a sound database.
+ */
+function backUp(db: Database, path: string, from: number, opts: OpenDbOptions): void {
+  const dir = join(dirname(path), 'backups')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const target = join(dir, `state-${fileTime((opts.now ?? Date.now)())}-s${from}-to-s${SCHEMA_VERSION}-${opts.buildLabel ?? 'dev'}.db`)
+  const tmp = `${target}.tmp`
+  rmSync(tmp, { force: true })
+  db.query('VACUUM INTO ?').run(tmp)
+  chmodSync(tmp, 0o600)
+  const copy = new Database(tmp, { readonly: true })
+  try {
+    const check = copy.query<{ quick_check: string }, []>('PRAGMA quick_check').get()
+    if (check?.quick_check !== 'ok' || schemaVersion(copy) !== from) throw new Error('the backup of state.db is not sound; not migrating')
+  } finally {
+    copy.close()
+  }
+  renameSync(tmp, target)
+}
+
+/**
+ * Opens (creating if needed) the database at `path`, or `:memory:`, and migrates
+ * it; an existing file of an older schema is backed up first (5.4).
+ */
+export function openDb(path: string, opts: OpenDbOptions = {}): Database {
   const isFile = path !== ':memory:'
   if (isFile) mkdirSync(dirname(path), { recursive: true })
   const db = new Database(path, { create: true, strict: true })
@@ -34,7 +73,14 @@ export function openDb(path: string): Database {
   if (isFile) chmodSync(path, 0o600)
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA busy_timeout = 5000')
-  migrate(db)
+  try {
+    const from = schemaVersion(db)
+    if (isFile && from > 0 && from < SCHEMA_VERSION) backUp(db, path, from, opts)
+    migrate(db)
+  } catch (err) {
+    db.close()
+    throw err
+  }
   return db
 }
 

@@ -18,13 +18,15 @@ export interface RouterServerOptions {
   log: Logger
   now: () => number
   version: string
+  /** The deployed commit, or null in a development copy (10.4). */
+  sha?: string | null
+  /** Started by launchd (4.6). */
+  service?: boolean
   startedAt: number
   /** Router → assistant ping interval (4.3). */
   heartbeatMs?: number
   /** Silence from attach.ts after which the assistant is detached (4.3). */
   silenceMs?: number
-  /** Any op or attach: resets the idle-exit clock. */
-  onActivity: () => void
   /** POST /stop. */
   onStop: () => void
 }
@@ -75,6 +77,8 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   let ready = false
   let stopping = false
 
+  const build = { version: opts.version, service: opts.service ?? false, ...(opts.sha ? { sha: opts.sha } : {}) }
+
   async function status(): Promise<OpResult<'status'>> {
     let r: OpResult<'status'>
     try {
@@ -84,7 +88,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
       return { ok: false, error: 'internal' }
     }
     // Liveness checks compare this pid with the lock's, so the router answers it, not the engine.
-    return r.ok ? { ok: true, data: { ...r.data, pid: process.pid, startedAt: opts.startedAt, version: opts.version } } : r
+    return r.ok ? { ok: true, data: { ...r.data, pid: process.pid, startedAt: opts.startedAt, ...build } } : r
   }
 
   const handlers: OpHandlers = {
@@ -113,7 +117,6 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   }
 
   async function handleOp(req: Request): Promise<Response> {
-    opts.onActivity()
     if (stopping) return json({ ok: false, error: 'stopping' })
     if (!ready) return json({ ok: false, error: 'starting' })
     let body: unknown
@@ -138,7 +141,6 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   }
 
   async function handleAttach(req: Request): Promise<Response> {
-    opts.onActivity()
     let parsed
     try {
       parsed = attachSchema.safeParse(JSON.parse(await req.text()))
@@ -243,7 +245,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
         const path = new URL(req.url).pathname
         if (req.method === 'GET' && path === '/status') {
           const r = await status()
-          return r.ok ? json(r.data) : json({ error: r.error, pid: process.pid }, 503)
+          return r.ok ? json(r.data) : json({ error: r.error, pid: process.pid, ...build }, 503)
         }
         if (req.method === 'POST' && path === '/op') return handleOp(req)
         if (req.method === 'POST' && path === '/attach') return handleAttach(req)
