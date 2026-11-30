@@ -233,26 +233,29 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   writeOwed(io.repo, ws, owed)
   for (const c of owed) always.add(c)
 
+  // What the plan trusts: the store may hold rows and watermarks of conversations the person is not in (6.1 Members only).
+  const listedRefs = new Set(conversations.map((c) => c.ref))
+  const mine = new Map([...snapshot].filter(([c]) => listedRefs.has(c)))
   const searchedAt = io.now()
-  const changed = starts.size === 0 ? null : await changedSince(io, adapter, since, snapshot)
-  const activeSince = activeAtStopFrom(platform, snapshot)
-  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, snapshot, activeSince))
+  const changed = starts.size === 0 ? null : await changedSince(io, adapter, since, mine)
+  const activeSince = activeAtStopFrom(platform, mine)
+  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, mine, activeSince))
   const run = new CatchupRun(io, adapter, starts)
   const ended = await run.reads(first)
   if (ended) return
-  if (changed === null) return finished(io.repo, ws)
+  if (changed === null) return finished(io, run, ws, 'full listing', now)
   // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
   // Only from shortly before the first search: older messages were indexed by then, and it named them.
   await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
   if (io.stopped()) return
-  const again = await changedSince(io, adapter, Math.max(since, searchedAt - SEARCH_MARGIN_MS), snapshot)
+  const again = await changedSince(io, adapter, Math.max(since, searchedAt - SEARCH_MARGIN_MS), mine)
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
   const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
   if (await run.reads(late)) return
   // Neither search names the rest: nothing changed there since its start.
   const owedNow = new Set(readOwed(io.repo, ws))
   for (const r of unread) if (!late.includes(r) && !owedNow.has(r.conversation)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
-  finished(io.repo, ws)
+  finished(io, run, ws, again === null ? 'search, then full listing' : 'search', now)
 }
 
 /**
@@ -284,9 +287,11 @@ function searchFrom(
 
 const sinceKey = (workspace: string): string => `catchup.since:${workspace}`
 
-/** A run that finished: its search bound is no longer owed (7.5 step 6a). */
-function finished(repo: Repo, workspace: string): void {
-  repo.meta.set(sinceKey(workspace), '')
+/** A run that finished: its search bound is no longer owed (7.5 step 6a), and one log line says what it did (step 10). */
+function finished(io: CatchupIO, run: CatchupRun, workspace: string, by: string, startedAt: number): void {
+  io.repo.meta.set(sinceKey(workspace), '')
+  const took = Math.round((io.now() - startedAt) / 1000)
+  io.log('info', `catch-up finished: ${run.conversationsRead()} conversations read (${by}), took ${took} s`, { workspace })
 }
 
 /**
@@ -366,7 +371,7 @@ export function messageIdMs(platform: Platform, id: string): number {
  * answer misses a message it must have (7.5 step 3, canary).
  */
 async function changedSince(
-  io: CatchupIO, adapter: Adapter, since: number, snapshot: ReadonlyMap<string, string>,
+  io: CatchupIO, adapter: Adapter, since: number, mine: ReadonlyMap<string, string>,
 ): Promise<Map<string, string> | null> {
   if (!adapter.changedSince) return null
   const platform = adapter.platform
@@ -380,7 +385,7 @@ async function changedSince(
   } catch (err) {
     return fallback('failed', { err })
   }
-  const canary = canaryOf(io.repo, adapter.account.workspace, snapshot, since, io.now() - SEARCH_SETTLE_MS)
+  const canary = canaryOf(io.repo, mine, since, io.now() - SEARCH_SETTLE_MS)
   if (canary !== null) {
     const seen = changed.get(canary.conversation)
     if (seen === undefined || compareMessageIds(platform, seen, canary.id) < 0) return fallback('missed a stored message', { conversation: canary.conversation })
@@ -389,23 +394,20 @@ async function changedSince(
 }
 
 /**
- * The newest stored message after `since`, old enough to be indexed, that
- * search returns (has text, not a bot post: Slack search leaves out bot and
- * attachment-only posts) and that was stored before this run (at or before its
- * conversation's snapshot watermark). A search answer that does not name it is
- * short, not empty news, so it is not trusted (an `after:` query misread, a
- * scope cut).
+ * The newest stored message after `since`, old enough to be indexed, in a
+ * conversation the person is in now, that was stored before this run (`mine`:
+ * the snapshot watermarks of those conversations). Bot posts count: search
+ * returns them. Text-less ones do not (not verified), and a conversation the
+ * person is not in is never returned by search. An answer that does not name
+ * the canary is short, not empty news, so it is not trusted (an `after:`
+ * query misread, a scope cut).
  */
-function canaryOf(
-  repo: Repo, workspace: string, snapshot: ReadonlyMap<string, string>, since: number, indexedBy: number,
-): { conversation: string; id: string } | null {
+function canaryOf(repo: Repo, mine: ReadonlyMap<string, string>, since: number, indexedBy: number): { conversation: string; id: string } | null {
   if (indexedBy < since) return null
-  for (const m of repo.messages.searchable(workspace, since + 1, indexedBy, 50)) {
+  for (const m of repo.messages.searchable([...mine.keys()], since + 1, indexedBy)) {
     const parts = parseRef(m.ref, 'message')
     if (parts === null) continue
-    const { platform, messageId: id } = parts
-    const watermark = snapshot.get(m.conversation)
-    if (watermark !== undefined && compareMessageIds(platform, id, watermark) <= 0) return { conversation: m.conversation, id }
+    if (compareMessageIds(parts.platform, parts.messageId, mine.get(m.conversation)!) <= 0) return { conversation: m.conversation, id: parts.messageId }
   }
   return null
 }
@@ -436,6 +438,7 @@ function pick(
 /** The reads of one catch-up run, in one or two batches (7.5 step 3), with progress and pending markers. */
 class CatchupRun {
   readonly historyRead = new Set<string>()
+  private readonly readIn = new Set<string>()
   private readonly failedIn = new Set<string>()
   /** Conversation → owes() when its first read here began. */
   private readonly owedAtStart = new Map<string, number>()
@@ -443,6 +446,11 @@ class CatchupRun {
   private total = 0
 
   constructor(private readonly io: CatchupIO, private readonly adapter: Adapter, private readonly starts: ReadonlyMap<string, string>) {}
+
+  /** Conversations with a history or thread read done here. */
+  conversationsRead(): number {
+    return this.readIn.size
+  }
 
   /** True when the run must end (stopped, or the token was refused). */
   async reads(plan: readonly CatchupRead[]): Promise<boolean> {
@@ -463,6 +471,7 @@ class CatchupRun {
         return true
       }
       if (read.kind === 'history') this.historyRead.add(read.conversation)
+      if (r.outcome === 'done') this.readIn.add(read.conversation)
       if (r.outcome === 'failed') {
         this.failedIn.add(read.conversation)
         if (read.kind === 'history') writeOwed(io.repo, ws, [...readOwed(io.repo, ws), read.conversation])

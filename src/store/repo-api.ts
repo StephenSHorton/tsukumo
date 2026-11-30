@@ -239,8 +239,8 @@ export interface Repo {
      */
     upsertWithWatermark(input: StoreMessageInput): { inboxInserted: boolean }
     get(ref: string): StoredMessage | null
-    /** Newest first: stored, undeleted messages with text, not from bots, in `workspace`, with `at` in [from, to] (search canary, 7.5 step 3). */
-    searchable(workspace: string, from: number, to: number, limit: number): Array<{ ref: string; conversation: string }>
+    /** Newest first: stored, undeleted messages with text, in these conversations, with `at` in [from, to] (search canary, 7.5 step 3). */
+    searchable(conversations: readonly string[], from: number, to: number): Array<{ ref: string; conversation: string }>
     /** Newest first, at most `limit`, older than `before` (a message ref) when given. thread null = top level only; undefined = all. */
     list(conversation: string, opts: { thread?: string | null; limit: number; before?: string }): StoredMessage[]
     /** Q12: an edit updates the stored text only. */

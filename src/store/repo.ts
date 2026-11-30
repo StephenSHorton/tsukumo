@@ -281,11 +281,11 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         const r = one('SELECT * FROM messages WHERE ref = ?', ref)
         return r && toMessage(r)
       },
-      searchable: (workspace, from, to, limit) =>
+      searchable: (conversations, from, to) =>
         all(
-          `SELECT ref, conversation FROM messages WHERE conversation LIKE ? AND author_kind != 'bot' AND deleted = 0
-             AND trim(text) != '' AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`,
-          `${workspace}/%`, from, to, limit,
+          `SELECT ref, conversation FROM messages WHERE conversation IN (SELECT value FROM json_each(?)) AND deleted = 0
+             AND trim(text, char(9, 10, 13, 32)) != '' AND at >= ? AND at <= ? ORDER BY at DESC, ref DESC`,
+          JSON.stringify(conversations), from, to,
         ).map((r) => ({ ref: str(r.ref!), conversation: str(r.conversation!) })),
       list: (conversation, { thread, limit, before }) => {
         const where = ['conversation = ?']

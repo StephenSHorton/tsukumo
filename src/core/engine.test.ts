@@ -7,6 +7,7 @@ import { CATCHUP_READ_LIMIT, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
 } from './engine.testkit.ts'
+import type { ChatMessage } from './types.ts'
 
 let h: Harness
 
@@ -1813,14 +1814,134 @@ describe('catch-up (7.5)', () => {
     expect(x.logs).toContain('warn catch-up search missed a stored message; reading every listed conversation')
   })
 
-  test('7.5 step 3, canary: a newer bot post search never returns does not make the answer untrusted', async () => {
+  /** Stores message n of `c`, as an earlier run would have. */
+  function stored(x: Harness, c: string, n: number, over: Partial<ChatMessage> = {}, author: 'bot' | 'other' = 'other'): void {
+    x.repo.messages.upsertWithWatermark({
+      msg: { ...msg(CHAN, n), conversation: c, ref: ref(c, n), ...over }, author, via: 'live',
+      conversation: { ...conv(CHAN), ref: c }, dedupeKey: `${c}:${n}`,
+    })
+  }
+  const trusted = (x: Harness): boolean => !x.logs.some((l) => l.includes('missed a stored message'))
+  const OPEN = `${WS}/C0777OPEN`
+
+  test('7.5 step 3, canary: a bot post with text is one; search must name it', async () => {
     const { x, adapter } = searchSetup()
-    // CHAN's newest stored message is a bot alert (no text): Slack search leaves those out.
-    x.repo.messages.upsertWithWatermark({ msg: { ...msg(CHAN, 5_500), text: '' }, author: 'bot', via: 'live', conversation: conv(CHAN), dedupeKey: 'c5500' })
+    stored(x, CHAN, 5_500, {}, 'bot')
     adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
     await x.start()
-    expect(x.logs.some((l) => l.includes('missed a stored message'))).toBe(false)
+    expect(trusted(x)).toBe(false)
+    expect(adapter.historyOf.sort()).toEqual([CHAN, DM, GDM].sort())
+  })
+
+  test('7.5 step 3, canary: a newer post without text is not one', async () => {
+    const { x, adapter } = searchSetup()
+    stored(x, CHAN, 5_500, { text: ' \n' }, 'bot')
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(trusted(x)).toBe(true)
     expect(adapter.historyOf).not.toContain(DM)
+  })
+
+  test('7.5 step 3, canary: rows of a conversation the person is not in are never one, however many and new; the next member message is', async () => {
+    const { x, adapter } = searchSetup()
+    for (let n = 5_100; n < 5_200; n++) stored(x, OPEN, n)
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(trusted(x)).toBe(true)
+
+    const again = searchSetup()
+    for (let n = 5_100; n < 5_200; n++) stored(again.x, OPEN, n)
+    again.adapter.scriptSearch(() => new Map([[CHAN, ts(6_000)]]))
+    await again.x.start()
+    expect(trusted(again.x)).toBe(false)
+  })
+
+  test('6.1 members only: old rows, watermarks, threads, owed reads and waiting items of an unjoined conversation plan no read', async () => {
+    const { x, adapter } = searchSetup()
+    // Its watermark is far newer than any member conversation's: GDM still counts as active at the stop.
+    stored(x, OPEN, 8_000)
+    x.repo.threads.note(ref(OPEN, 8_000), OPEN, { personIn: true, lastReplyAt: T0 - 1 })
+    x.repo.meta.set(`catchup.owed:${WS}`, JSON.stringify([OPEN]))
+    x.repo.meta.set(`catchup.pending:${WS}`, JSON.stringify({ [OPEN]: ts(1) }))
+    x.repo.inbox.insert({
+      ref: ref(OPEN, 8_000), conversation: OPEN, thread: null, reason: 'mention', tier: 'draft', state: 'queued', wakeId: null,
+      deferUntil: null, note: null, overdueNotified: false, createdAt: T0 - 1,
+    })
+    // Search names the unjoined one, as a search of public channels could.
+    adapter.scriptSearch(() => new Map([[OPEN, ts(9_000)], [DM, ts(1)], [GDM, ts(5_000)]]))
+    await x.start()
+    expect(adapter.historyOf).toEqual([GDM])
+    expect(adapter.calls.replies).toBe(0)
+    expect(x.repo.meta.get(`catchup.owed:${WS}`)).toBe('[]')
+    expect(x.repo.meta.get(`catchup.pending:${WS}`)).toBe('{}')
+  })
+
+  test('6.1 members only: a public channel left after the listing is not read', async () => {
+    const { x, adapter } = searchSetup()
+    const list = adapter.listConversations.bind(adapter)
+    adapter.listConversations = async () => {
+      const all = await list()
+      adapter.notIn.add(CHAN)
+      return all
+    }
+    adapter.seedMessage(msg(CHAN, 6_000))
+    adapter.scriptSearch(() => new Map([[CHAN, ts(6_000)], [GDM, ts(5_000)]]))
+    await x.start()
+    expect(adapter.historyOf).toEqual([GDM])
+    expect(x.repo.messages.get(ref(CHAN, 6_000))).toBeNull()
+  })
+
+  test('6.2 members only: an `owed` event makes the next catch-up read that conversation from there, if it is listed', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    adapter.historyOf.length = 0
+    adapter.emit({ type: 'owed', conversation: CHAN, at: at(2_000) })
+    adapter.emit({ type: 'owed', conversation: OPEN, at: at(2_000) })
+    await x.engine.idle()
+    expect(x.repo.conversations.get(OPEN)).toBeNull()
+    adapter.seedMessage(msg(CHAN, 2_000))
+    // A later message moved the watermark past it.
+    stored(x, CHAN, 9_000)
+    adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+    await x.engine.idle()
+    expect(adapter.historyOf).toContain(CHAN)
+    expect(adapter.historyOf).not.toContain(OPEN)
+    expect(x.repo.messages.get(ref(CHAN, 2_000))).not.toBeNull()
+    expect(x.repo.meta.get(`catchup.owed:${WS}`)).toBe('[]')
+  })
+
+  test('7.5 step 6: a read owed while that conversation is being read keeps its marker and stays owed', async () => {
+    const adapter = new (class extends Recording {
+      override async *history(c: string, o: { oldest?: string; limit: number }) {
+        yield* super.history(c, o)
+        if (c === GDM) this.emit({ type: 'owed', conversation: GDM, at: at(6_000) })
+        await x.engine.op({ op: 'ping', sessionId: ASSISTANT })
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    stored(x, GDM, 5_000, { conversationKind: 'group_dm' })
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    expect(JSON.parse(x.repo.meta.get(`catchup.owed:${WS}`)!)).toEqual([GDM])
+    expect(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!)[GDM]).toBe(ts(5_000))
+  })
+
+  test('7.5 step 10: one info line when catch-up finishes: conversations read, how, and how long', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map([[CHAN, ts(6_000)], [GDM, ts(5_000)]]))
+    await x.start()
+    const lines = () => x.logs.filter((l) => l.startsWith('info catch-up finished'))
+    expect(lines()).toEqual(['info catch-up finished: 2 conversations read (search), took 300 s'])
+    adapter.scriptSearch(() => new RateLimited(1))
+    adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+    await x.engine.idle()
+    expect(lines()[1]).toBe('info catch-up finished: 3 conversations read (full listing), took 0 s')
+    adapter.scriptSearch((_since, n) => (n === 4 ? new Map([[GDM, ts(5_000)]]) : new RateLimited(1)))
+    adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+    await x.engine.idle()
+    expect(lines()[2]).toBe('info catch-up finished: 3 conversations read (search, then full listing), took 300 s')
   })
 
   test('7.5 step 3: stopped before the second search, every skipped conversation keeps its marker for the next run', async () => {
