@@ -407,6 +407,7 @@ describe('reads and catch-up (6.2, 7.5)', () => {
 
   test('reads resolve a C id with conversations.info (a private channel can have a C id)', async () => {
     const { adapter } = await started((a) => a
+      .on('users.conversations', { ok: true, channels: [] })
       .on('conversations.info', { ok: true, channel: { id: CHANNEL, name: 'hidden', is_private: true } })
       .on('conversations.history', { ok: true, messages: [{ ts: '1700000300.000000', user: OTHER, text: 'x' }] }))
     const [msg] = await collect(adapter.history(conv(CHANNEL), { limit: 10 }))

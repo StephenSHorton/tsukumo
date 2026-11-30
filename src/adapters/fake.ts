@@ -111,6 +111,11 @@ export class FakeAdapter implements Adapter {
     this.ctx.emit(ev)
   }
 
+  /** Conversations the person is not in (6.1 Members only). */
+  readonly notIn = new Set<string>()
+  /** When set, isMember() throws it: membership cannot be told. */
+  membershipError: Error | null = null
+
   // --- Adapter ---
 
   async start(ctx: AdapterContext): Promise<void> {
@@ -161,9 +166,14 @@ export class FakeAdapter implements Adapter {
     return changed
   }
 
+  async isMember(conversation: string): Promise<boolean> {
+    if (this.membershipError) throw this.membershipError
+    return !this.notIn.has(conversation)
+  }
+
   async listConversations(): Promise<Conversation[]> {
     this.calls.listConversations++
-    return [...this.conversations]
+    return this.conversations.filter((c) => !this.notIn.has(c.ref))
   }
 
   async *history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {

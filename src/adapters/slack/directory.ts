@@ -4,6 +4,7 @@
 // gives a placeholder (namePending) until conversationNames asks.
 
 import type { ConversationKind } from '../../core/types.ts'
+import { NotInConversation } from '../adapter.ts'
 import { kindFromInfo } from './normalize.ts'
 import type { Clock } from './rate.ts'
 import type { SlackWeb } from './web.ts'
@@ -24,6 +25,7 @@ export interface RawChannel {
   is_private?: boolean
   user?: string
   num_members?: number
+  is_member?: boolean
 }
 
 export interface ConversationInfo {
@@ -84,6 +86,18 @@ export class Directory {
     if (hit) return hit
     const res = await this.web.retrying('conversations.info', this.token, { channel: id })
     return this.remember(res.channel as RawChannel)
+  }
+
+  /** conversations.info now, whatever is cached; null when Slack shows the person no such conversation. */
+  async lookUp(id: string): Promise<RawChannel | null> {
+    try {
+      const c = (await this.web.retrying('conversations.info', this.token, { channel: id })).channel as RawChannel
+      this.remember(c)
+      return c
+    } catch (err) {
+      if (err instanceof NotInConversation) return null
+      throw err
+    }
   }
 
   /** Caches a channel object from users.conversations or conversations.info. No call: a DM not cached is namePending. */

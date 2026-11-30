@@ -250,7 +250,8 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
   if (await run.reads(late)) return
   // Neither search names the rest: nothing changed there since its start.
-  for (const r of unread) if (!late.includes(r)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
+  const owedNow = new Set(readOwed(io.repo, ws))
+  for (const r of unread) if (!late.includes(r) && !owedNow.has(r.conversation)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
   finished(io.repo, ws)
 }
 
@@ -308,13 +309,30 @@ function writeOwed(repo: Repo, workspace: string, owed: readonly string[]): void
  * later messages may move the watermark and the search bound past it, so its
  * conversation gets a marker from just before it and is owed a read (7.5 step 6).
  */
-export function oweRead(repo: Repo, platform: Platform, msg: ChatMessage): void {
+export function oweRead(repo: Repo, platform: Platform, msg: Pick<ChatMessage, 'workspace' | 'conversation' | 'at'>): void {
   const workspace = msg.workspace
+  countOwe(repo, msg.conversation)
   const p = readPending(repo, workspace)
   const mark = messageIdAt(platform, msg.at)
   p[msg.conversation] = p[msg.conversation] === undefined ? mark : earlier(platform, p[msg.conversation]!, mark)
   writePending(repo, workspace, p)
   writeOwed(repo, workspace, [...readOwed(repo, workspace), msg.conversation])
+}
+
+/**
+ * How often a read of each conversation was owed by this process: a read
+ * already running when one more is owed may have missed that message, so it
+ * must not clear the marker.
+ */
+const oweCounts = new WeakMap<Repo, Map<string, number>>()
+
+function owes(repo: Repo, conversation: string): number {
+  return oweCounts.get(repo)?.get(conversation) ?? 0
+}
+
+function countOwe(repo: Repo, conversation: string): void {
+  const counts = oweCounts.get(repo) ?? new Map<string, number>()
+  oweCounts.set(repo, counts.set(conversation, owes(repo, conversation) + 1))
 }
 
 /** Waits after the first search before the second (7.5 step 3, index lag). */
@@ -419,6 +437,8 @@ function pick(
 class CatchupRun {
   readonly historyRead = new Set<string>()
   private readonly failedIn = new Set<string>()
+  /** Conversation → owes() when its first read here began. */
+  private readonly owedAtStart = new Map<string, number>()
   private done = 0
   private total = 0
 
@@ -434,6 +454,7 @@ class CatchupRun {
     this.total += plan.length
     io.progress(ws, this.done, this.total)
     for (const read of plan) {
+      if (!this.owedAtStart.has(read.conversation)) this.owedAtStart.set(read.conversation, owes(io.repo, read.conversation))
       const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
       if (r.outcome === 'stopped') return true
       if (r.outcome === 'auth') {
@@ -451,7 +472,8 @@ class CatchupRun {
       left.set(read.conversation, remaining)
       const start = this.starts.get(read.conversation)
       // Only a conversation whose history was read here: a tracked thread's replies alone leave its span unread.
-      if (remaining === 0 && withHistory.has(read.conversation) && start !== undefined && !this.failedIn.has(read.conversation)) {
+      const owedMeanwhile = owes(io.repo, read.conversation) !== this.owedAtStart.get(read.conversation)
+      if (remaining === 0 && withHistory.has(read.conversation) && start !== undefined && !this.failedIn.has(read.conversation) && !owedMeanwhile) {
         clearPending(io.repo, adapter.platform, ws, read.conversation, start)
         const owed = readOwed(io.repo, ws)
         if (owed.includes(read.conversation)) writeOwed(io.repo, ws, owed.filter((c) => c !== read.conversation))
@@ -495,6 +517,9 @@ function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<ChatMess
 
 async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<void> {
   const limit = CATCHUP_READ_LIMIT
+  // Left since the listing: a public channel's history would still answer (6.1 Members only).
+  const isPublic = io.repo.conversations.get(read.conversation)?.kind === 'channel'
+  if (isPublic && adapter.isMember && !(await adapter.isMember(read.conversation))) throw new NotInConversation('not a member')
   const fetched = read.kind === 'history'
     ? await readAll(io, (oldest) => adapter.history(read.conversation, { oldest, limit }), read.oldest)
     : await readAll(io, (oldest) => adapter.replies(read.thread, { oldest, limit }), read.oldest)

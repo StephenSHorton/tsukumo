@@ -6,6 +6,8 @@ import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
 import { POST_METADATA_TYPE, catchUpRaw, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
 import { Directory, type ConversationInfo } from './directory.ts'
+import { Lanes } from './lanes.ts'
+import { Membership } from './membership.ts'
 import { authorIdOf, kindFromEvent, messageEvent, messageRef, msToTs, planEvent, toChatMessage, toPlain, tsToMs } from './normalize.ts'
 import type { RawEvent, RawMessage } from './normalize.ts'
 import { realClock } from './rate.ts'
@@ -49,6 +51,8 @@ export class SlackAdapter implements Adapter {
   readonly maxPostChars = SLACK_MAX_POST_CHARS
   private readonly web: SlackWeb
   private readonly directory: Directory
+  private readonly membership: Membership
+  private readonly lanes: Lanes<Record<string, unknown>>
   private readonly clock: Clock
   private s: Started | null = null
   /** Events are handled one at a time, in arrival order, off the socket's read path. */
@@ -62,6 +66,14 @@ export class SlackAdapter implements Adapter {
     this.clock = o.clock ?? realClock
     this.web = new SlackWeb({ fetch: o.fetch ?? ((url, init) => fetch(url, init)), clock: this.clock })
     this.directory = new Directory(this.web, o.userToken, this.clock)
+    this.membership = new Membership(this.directory, this.clock)
+    this.lanes = new Lanes({
+      membership: this.membership,
+      scheduler: o.scheduler ?? realScheduler,
+      handle: (payload, member) => this.handleSafely(payload, member),
+      undecided: (channel, first, err) => this.undecided(channel, first, err),
+      overflow: (channel, first) => this.lost(first, `too many messages wait for a membership answer in ${channel}`),
+    })
   }
 
   get account(): Account {
@@ -98,6 +110,12 @@ export class SlackAdapter implements Adapter {
       log: (level, msg, data) => ctx.log(level, msg, data),
     })
     this.s = { ctx, account, teamId, selfUserId, selfDmChannel, socket }
+    try {
+      await this.listConversations()
+    } catch (err) {
+      // Not fatal: each public channel is asked on its first message instead.
+      ctx.log('warn', 'could not list conversations at start; membership is asked per channel', { error: String(err) })
+    }
     await socket.start()
   }
 
@@ -105,7 +123,7 @@ export class SlackAdapter implements Adapter {
     if (!this.s) return
     this.s.socket.stop()
     this.s.ctx.emit({ type: 'connection', state: 'down', detail: 'stopped' })
-    await this.queue
+    await Promise.all([this.queue, this.lanes.close()])
   }
 
   async post(req: PostRequest): Promise<{ ref: string }> {
@@ -198,12 +216,23 @@ export class SlackAdapter implements Adapter {
 
   async listConversations(): Promise<Conversation[]> {
     const s = this.started()
+    const askedAt = this.clock.now()
     const out: Conversation[] = []
+    const channels: string[] = []
     for (const c of await conversationsRaw(this.web, this.o.userToken)) {
       if (!isValidId('slack', 'conversation', c.id)) continue
+      channels.push(c.id)
       out.push(this.conversationOf(s, c.id, this.directory.remember(c)))
     }
+    this.membership.listed(channels, askedAt)
+    this.lanes.wake(channels)
     return out
+  }
+
+  /** 6.2 Members only: a fresh answer from memory, else conversations.info now. */
+  async isMember(conversation: string): Promise<boolean> {
+    const channel = this.channelOf(conversation)
+    return channel.startsWith('D') || this.membership.isMember(channel) || this.membership.ask(channel)
   }
 
   /** 6.2 Names: names for these conversations, a DM's other person resolved now (cached). */
@@ -293,18 +322,65 @@ export class SlackAdapter implements Adapter {
   }
 
   private enqueue(payload: Record<string, unknown>): void {
-    const s = this.started()
-    this.queue = this.queue
-      .then(() => this.handle(s, payload))
-      .catch((err: unknown) => {
-        // The event is lost (already acked); later ones would move the watermark past it, so ask for catch-up.
-        s.ctx.log('error', 'slack event handling failed', { error: String(err) })
-        const at = Number(payload.event_time ?? 0)
-        s.ctx.emit({ type: 'gap', workspace: s.account.workspace, since: at > 0 ? at * 1000 : this.clock.now(), why: 'reconnect' })
-      })
+    const event = (payload.event ?? {}) as RawEvent
+    this.noteOwnMembership(event)
+    const gated = this.gatedChannel(event)
+    if (gated !== null) this.lanes.add(gated, payload, this.queue)
+    else this.queue = this.queue.then(() => this.handleSafely(payload, null))
   }
 
-  private async handle(s: Started, payload: Record<string, unknown>): Promise<void> {
+  /**
+   * The public channel whose membership must be looked up before this event is
+   * handled (6.2 Members only), or null. Decided as it arrives, so a channel's
+   * events stay in order: one that has a lane keeps it until the lane is empty.
+   */
+  private gatedChannel(event: RawEvent): string | null {
+    const plan = planEvent(event)
+    if (plan.type === 'ignore' || kindFromEvent(plan.channel, event.channel_type, this.directory.selfDm) !== 'channel') return null
+    if (this.lanes.has(plan.channel)) return plan.channel
+    return plan.type === 'delete' || this.membership.isMember(plan.channel) ? null : plan.channel
+  }
+
+  /** The person's own join or leave line: only a reason to ask again, never the answer. */
+  private noteOwnMembership(event: RawEvent): void {
+    if (event.subtype !== 'channel_join' && event.subtype !== 'channel_leave') return
+    if (event.channel === undefined || event.user !== this.started().selfUserId) return
+    this.membership.forget(event.channel)
+    this.lanes.wake([event.channel])
+  }
+
+  private async handleSafely(payload: Record<string, unknown>, member: boolean | null): Promise<void> {
+    try {
+      await this.handle(this.started(), payload, member)
+    } catch (err) {
+      this.lost(payload, String(err))
+    }
+  }
+
+  /** The event is lost (already acked); later ones would move the watermark past it, so ask for catch-up. */
+  private lost(payload: Record<string, unknown>, error: string): void {
+    const s = this.started()
+    s.ctx.log('error', 'slack event handling failed', { error })
+    s.ctx.emit({ type: 'gap', workspace: s.account.workspace, since: this.eventTime(payload), why: 'reconnect' })
+  }
+
+  /** 6.2 Members only: a lookup failed, so messages wait in memory; the core keeps a read owed in case the router stops first. */
+  private undecided(channel: string, first: Record<string, unknown>, err: unknown): void {
+    const s = this.started()
+    s.ctx.log('warn', 'could not tell whether the person is in a channel; its messages wait', { channel, error: String(err) })
+    if (!isValidId('slack', 'conversation', channel)) return
+    s.ctx.emit({ type: 'owed', conversation: `slack:${s.teamId}/${channel}`, at: this.eventTime(first) })
+  }
+
+  private eventTime(payload: Record<string, unknown>): number {
+    const ts = ((payload.event ?? {}) as RawEvent).ts
+    if (ts !== undefined) return tsToMs(ts)
+    const at = Number(payload.event_time ?? 0)
+    return at > 0 ? at * 1000 : this.clock.now()
+  }
+
+  /** `member`: what a lane learned about a public channel; null when nothing was asked. */
+  private async handle(s: Started, payload: Record<string, unknown>, member: boolean | null): Promise<void> {
     if (payload.type === 'app_rate_limited') {
       // Slack's per-app event cap: events from that minute on were dropped (6.2 Reconnect).
       const minute = Number(payload.minute_rate_limited ?? 0)
@@ -323,10 +399,15 @@ export class SlackAdapter implements Adapter {
       }
       case 'message':
       case 'edit': {
+        const kind = await this.kindOf(plan.channel, plan.raw.channel_type)
+        if (kind === 'channel' && !(member ?? (this.membership.isMember(plan.channel) || (await this.membership.ask(plan.channel))))) {
+          s.ctx.log('debug', 'slack event ignored: not a member of the channel')
+          return
+        }
         const ev = messageEvent(plan, {
           teamId: s.teamId,
           selfUserId: s.selfUserId,
-          kind: await this.kindOf(plan.channel, plan.raw.channel_type),
+          kind,
           authorName: await this.authorName(plan.raw),
         })
         if (ev) s.ctx.emit(ev)

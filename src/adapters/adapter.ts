@@ -101,6 +101,12 @@ export interface Adapter {
 
   /** Every conversation the person is in, with no per-conversation call: a name that needs one is `namePending` (6.2 Names). */
   listConversations(): Promise<Conversation[]>
+  /**
+   * Whether the person is in this conversation now (6.1 Members only); DMs,
+   * group DMs and private channels always are. Throws when it cannot tell.
+   * Absent: every conversation the adapter serves counts as joined.
+   */
+  isMember?(conversation: string): Promise<boolean>
   /** Slack: display names for conversations listed `namePending` (a DM's other person), resolved on use and cached. */
   conversationNames?(refs: readonly string[]): Promise<Map<string, string>>
   /**

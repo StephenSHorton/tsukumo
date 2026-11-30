@@ -61,6 +61,8 @@ const POST_TRIES = 3
 /** findOwnPost checks after an Unknown failure, this far apart (7.4). */
 const LOOKUP_CHECKS = 2
 const LOOKUP_GAP_MS = 5_000
+/** Items whose conversation's membership could not be told wait this long before their next wake (6.1 Members only). */
+const MEMBERSHIP_RETRY_MS = 60_000
 const CONTEXT_MAX = 10
 const CONTEXT_FETCH = 50
 /** Messages read per 15.7 scope check. */
@@ -154,6 +156,8 @@ class CoreEngineImpl implements CoreEngine {
   private readonly detached = new Map<string, DetachGrace>()
   /** After `ack_wake dropped`: no wake until `assistant_ready` (7.3). */
   private waitingReady = false
+  /** Conversation → when its items may wake again, after membership could not be told. */
+  private readonly membershipRetry = new Map<string, number>()
   /** Items stranded by a session gone past the grace; toasted on the next attach. */
   private stranded = 0
   private beyondLookback = 0
@@ -369,6 +373,10 @@ class CoreEngineImpl implements CoreEngine {
         this.track(this.caughtUpThen(ev.workspace, this.catchUp(adapter, snapshot)))
         return
       }
+      case 'owed':
+        // 6.2 Members only: not known to be joined yet, so nothing is stored; a listing decides at the next catch-up.
+        oweRead(this.repo, adapter.platform, { workspace: adapter.account.workspace, conversation: ev.conversation, at: ev.at })
+        return
       case 'message':
         if (this.repo.seenEvents.has(ev.eventId) || this.repo.messages.get(ev.msg.ref)) return
         return this.handleOwed(adapter, ev.msg, ev.via, ev.eventId, false)
@@ -654,7 +662,7 @@ class CoreEngineImpl implements CoreEngine {
   /** An item can go out only while its workspace's adapter is up and its message and conversation are stored. */
   private deliverable(row: InboxRow): boolean {
     return this.adapterFor(row.conversation) !== undefined && this.conversationRow(row.conversation) !== null
-      && this.repo.messages.get(row.ref) !== null
+      && this.repo.messages.get(row.ref) !== null && !this.membershipRetry.has(row.conversation)
   }
 
   /**
@@ -664,6 +672,19 @@ class CoreEngineImpl implements CoreEngine {
    * (so one broken item cannot block every wake behind it).
    */
   private async deliverWake(a: Attached, wakeId: string, items: InboxRow[]): Promise<void> {
+    // An item can be older than its conversation's membership: left since, or stored before members only (6.1).
+    const { conversation } = items[0]!
+    const membership = await this.membership(conversation)
+    if (membership === 'not_member') {
+      this.log('info', 'items of a conversation the person is not in are skipped', { conversation, items: items.length })
+      for (const i of items) this.track(this.clearWorking(i.ref))
+      return this.undoWake(wakeId, 'skipped')
+    }
+    if (membership === 'unknown') {
+      this.membershipRetry.set(conversation, this.now() + MEMBERSHIP_RETRY_MS)
+      this.undoWake(wakeId, 'queued')
+      return this.scheduleTimers()
+    }
     let event: Extract<RouterToAssistant, { type: 'wake' }> | null
     try {
       event = await this.buildWake(wakeId, items)
@@ -682,7 +703,7 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
-  private undoWake(wakeId: string, itemsTo: 'queued' | 'unanswered'): void {
+  private undoWake(wakeId: string, itemsTo: 'queued' | 'unanswered' | 'skipped'): void {
     this.inbox.moveWake(wakeId, 'sent', 'expired', {}, ['delivered'], itemsTo)
     this.pump()
   }
@@ -804,6 +825,7 @@ class CoreEngineImpl implements CoreEngine {
   runTimers(): void {
     this.retryFailedStarts()
     this.desk.retryDue(this.now())
+    for (const [conversation, at] of this.membershipRetry) if (at <= this.now()) this.membershipRetry.delete(conversation)
     const r = runDueTimers(this.repo, this.inbox, this.now(), this.detached)
     this.stranded += r.stranded.length
     for (const ref of r.due) this.emit({ type: 'remind', ref, why: 'defer_due' })
@@ -817,7 +839,7 @@ class CoreEngineImpl implements CoreEngine {
     this.cancelTimer = null
     if (this.stopped) return
     const retries = [...this.failedStarts.values()].flatMap((f) => (f.retryAt === null ? [] : [f.retryAt]))
-    const due = [nextDueAt(this.repo, this.detached), this.desk.nextRetryAt(), ...retries].filter((t): t is number => t !== null)
+    const due = [nextDueAt(this.repo, this.detached), this.desk.nextRetryAt(), ...retries, ...this.membershipRetry.values()].filter((t): t is number => t !== null)
     if (due.length === 0) return
     const at = Math.min(...due)
     this.cancelTimer = this.schedule(() => this.runTimers(), Math.max(0, at - this.now()))
@@ -828,6 +850,32 @@ class CoreEngineImpl implements CoreEngine {
   private adapterFor(ref: string): Adapter | undefined {
     const ws = workspaceOf(ref)
     return ws === null ? undefined : this.adapters.get(ws)
+  }
+
+  /**
+   * 6.1 Members only: whether the person is in a conversation now. A DM, group
+   * DM or private channel always counts; a public one is the adapter's answer.
+   */
+  private async membership(ref: string): Promise<'member' | 'not_member' | 'unknown'> {
+    const row = this.conversationRow(ref)
+    if (row && row.kind !== 'channel') return 'member'
+    const adapter = this.adapterFor(ref)
+    if (!adapter) return 'unknown'
+    if (!adapter.isMember) return 'member'
+    try {
+      return (await adapter.isMember(ref)) ? 'member' : 'not_member'
+    } catch (err) {
+      this.log('warn', 'membership check failed', { conversation: ref, err })
+      return 'unknown'
+    }
+  }
+
+  /** What a tool hears when a conversation may not be read, or null when it may (6.1 Members only). */
+  private async unreadable(conversation: string): Promise<OpResult<never> | null> {
+    const membership = await this.membership(conversation)
+    if (membership === 'not_member') return fail('not_a_member', 'the person is not in this conversation, so Tsukumo does not read it')
+    if (membership === 'unknown') return fail('membership_unknown', 'could not tell whether the person is in this conversation; try again')
+    return null
   }
 
   private conversationRow(ref: string): Conversation | null {
@@ -1378,6 +1426,10 @@ class CoreEngineImpl implements CoreEngine {
   private async getMessages(req: OpRequestOf<'get_messages'>): Promise<OpResult<'get_messages'>> {
     const limit = req.limit ?? 20
     const thread = req.thread ?? null
+    // Else a thread ref could name a conversation that was not checked.
+    if (thread !== null && conversationOf(thread) !== req.conversation) return fail('invalid_request', 'thread is in another conversation')
+    const refused = await this.unreadable(req.conversation)
+    if (refused) return refused
     const conversation = this.conversationRow(req.conversation)
     const byRef = new Map<string, ChatMessage>()
     if (conversation) {
@@ -1402,8 +1454,10 @@ class CoreEngineImpl implements CoreEngine {
   }
 
   private async getMessage(req: OpRequestOf<'get_message'>): Promise<OpResult<'get_message'>> {
-    const stored = this.repo.messages.get(req.ref)
     const conv = conversationOf(req.ref)
+    const refused = conv !== null ? await this.unreadable(conv) : null
+    if (refused) return refused
+    const stored = this.repo.messages.get(req.ref)
     const conversation = conv !== null ? this.conversationRow(conv) : null
     let message: ChatMessage | null = stored && conversation ? chatMessageOf(stored, conversation) : null
     if (!message) {
@@ -1471,6 +1525,8 @@ function eventWorkspace(ev: NormalizedEvent): string | null {
       return workspaceOf(ev.ref)
     case 'gap':
       return ev.workspace
+    case 'owed':
+      return workspaceOf(ev.conversation)
     case 'connection':
       return null
   }

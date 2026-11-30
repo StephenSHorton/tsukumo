@@ -77,6 +77,8 @@ export type NormalizedEvent =
   | { type: 'connection'; state: ConnectionState; detail?: string; numConnections?: number }
   /** Run catch-up for `workspace` (a ref) from `since` (epoch ms), 7.5. */
   | { type: 'gap'; workspace: string; since: number; why: 'reconnect' | 'rate_limited' }
+  /** Messages there from `at` (epoch ms) on wait in the adapter for a membership answer (6.2): the core keeps a read of it owed. */
+  | { type: 'owed'; conversation: string; at: number }
 
 /** The output of `classify(ev, ctx)` in src/core/classify.ts (5.2 rules 1-10). */
 export interface Classified {

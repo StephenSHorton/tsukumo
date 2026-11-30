@@ -54,7 +54,7 @@ export class TokenBucket {
   }
 }
 
-type Family = 'tier2' | 'tier3' | 'post' | 'none'
+type Family = 'tier2' | 'tier3' | 'info' | 'post' | 'none'
 
 /** The family per method we call (6.2 names tier 2, tier 3 and posts). Unknown methods count as tier 2, the stricter. */
 const METHOD_FAMILY: Record<string, Family> = {
@@ -65,7 +65,8 @@ const METHOD_FAMILY: Record<string, Family> = {
   'chat.delete': 'tier3',
   'conversations.history': 'tier3',
   'conversations.replies': 'tier3',
-  'conversations.info': 'tier3',
+  // Its own bucket: live membership checks must not wait behind catch-up's history reads.
+  'conversations.info': 'info',
   'conversations.open': 'tier3',
   'users.conversations': 'tier3',
   'users.info': 'tier3',
@@ -85,13 +86,14 @@ const MINUTE = 60_000
 
 /** The per-workspace bucket set. `post` buckets are per conversation (1/s). */
 export class RateLimiter {
-  private readonly shared: Record<'tier2' | 'tier3', TokenBucket>
+  private readonly shared: Record<'tier2' | 'tier3' | 'info', TokenBucket>
   private readonly posts = new Map<string, TokenBucket>()
 
   constructor(private readonly clock: Clock) {
     this.shared = {
       tier2: new TokenBucket(20, MINUTE, clock),
       tier3: new TokenBucket(50, MINUTE, clock),
+      info: new TokenBucket(50, MINUTE, clock),
     }
   }
 

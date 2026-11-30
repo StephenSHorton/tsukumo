@@ -152,7 +152,8 @@ export class FakeSlackApi {
     return this.on('auth.test', { ok: true, team_id: TEAM, team: 'Fixture Team', user_id: SELF, user: 'self' })
       .on('conversations.open', { ok: true, channel: { id: SELF_DM } })
       .on('apps.connections.open', { ok: true, url: 'wss://fixture.invalid/link' })
-      .on('conversations.info', (p) => ({ ok: true, channel: { id: p.channel, name: `name-${p.channel?.toLowerCase()}`, is_private: p.channel?.startsWith('G') } }))
+      .on('conversations.info', (p) => ({ ok: true, channel: { id: p.channel, name: `name-${p.channel?.toLowerCase()}`, is_private: p.channel?.startsWith('G'), is_member: true } }))
+      .on('users.conversations', { ok: true, channels: [{ id: CHANNEL, name: 'general' }] })
       .on('users.info', (p) => ({ ok: true, user: { name: p.user?.toLowerCase(), profile: { display_name: `Name ${p.user}` } } }))
   }
 }

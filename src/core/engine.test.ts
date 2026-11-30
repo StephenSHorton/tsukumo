@@ -2175,6 +2175,72 @@ describe('catch-up (7.5)', () => {
   })
 })
 
+describe('members only (6.1)', () => {
+  test('get_messages and get_message refuse a public channel the person is not in, stored rows included', async () => {
+    await h.live(msg(CHAN, 1))
+    h.adapter.seedMessage(msg(CHAN, 2))
+    h.adapter.notIn.add(CHAN)
+    const calls = { ...h.adapter.calls }
+    for (const r of [
+      await h.op({ op: 'get_messages', sessionId: ASSISTANT, conversation: CHAN }),
+      await h.op({ op: 'get_message', sessionId: ASSISTANT, ref: ref(CHAN, 1) }),
+      await h.op({ op: 'get_message', sessionId: ASSISTANT, ref: ref(CHAN, 2) }),
+    ]) expect(r).toMatchObject({ ok: false, error: 'not_a_member' })
+    expect(h.adapter.calls).toEqual(calls)
+  })
+
+  test('get_messages refuses a thread of another conversation', async () => {
+    h.adapter.notIn.add(CHAN)
+    h.adapter.seedMessage(msg(CHAN, 2))
+    expect(await h.op({ op: 'get_messages', sessionId: ASSISTANT, conversation: DM, thread: ref(CHAN, 2) })).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(h.adapter.calls.replies).toBe(0)
+  })
+
+  test('membership that cannot be told refuses the read; a DM is never asked about', async () => {
+    await h.live(msg(CHAN, 1))
+    await h.live(msg(DM, 2))
+    h.adapter.membershipError = new Unknown('offline')
+    expect(await h.op({ op: 'get_messages', sessionId: ASSISTANT, conversation: CHAN })).toMatchObject({ ok: false, error: 'membership_unknown' })
+    expect(await h.op({ op: 'get_messages', sessionId: ASSISTANT, conversation: DM })).toMatchObject({ ok: true })
+  })
+
+  test('list_conversations shows only what the adapter lists, not stored rows', async () => {
+    await h.live(msg(CHAN, 1))
+    h.adapter.notIn.add(CHAN)
+    const list = await h.data({ op: 'list_conversations', sessionId: ASSISTANT })
+    expect(list.map((c) => c.ref).sort()).toEqual([DM, GDM].sort())
+  })
+
+  test('an item of a conversation the person is not in (left since, or stored by an older build) is skipped, not woken, and the next wake goes out', async () => {
+    await h.live(msg(CHAN, 1, { mentions: [SELF], text: `<@${SELF}>` }))
+    await h.live(msg(DM, 2))
+    h.adapter.notIn.add(CHAN)
+    const reads = { ...h.adapter.calls }
+    h.attach()
+    await h.engine.idle()
+    expect(h.wakes().map((w) => w.conversation.ref)).toEqual([DM])
+    expect(h.repo.inbox.get(ref(CHAN, 1))!.state).toBe('skipped')
+    expect(h.adapter.calls.history - reads.history).toBe(1)
+  })
+
+  test('an item whose membership cannot be told waits a minute, other wakes go out meanwhile, then it wakes', async () => {
+    await h.live(msg(CHAN, 1, { mentions: [SELF], text: `<@${SELF}>` }))
+    await h.live(msg(DM, 2))
+    h.adapter.membershipError = new Unknown('offline')
+    h.attach()
+    await h.engine.idle()
+    expect(h.wakes().map((w) => w.conversation.ref)).toEqual([DM])
+    expect(h.repo.inbox.get(ref(CHAN, 1))!.state).toBe('queued')
+    await h.start_()
+    await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: h.wakes()[0]!.wakeId, state: 'completed' })
+    h.adapter.membershipError = null
+    expect(h.wakes()).toHaveLength(1)
+    expect(h.timer!.at).toBeLessThanOrEqual(h.clock.t + 60_000)
+    await h.advance(60_000)
+    expect(h.wakes().map((w) => w.conversation.ref)).toEqual([DM, CHAN])
+  })
+})
+
 describe('reads', () => {
   test('R24: on a fresh install the wake prompt carries context fetched from history', async () => {
     for (const n of [1, 2]) h.adapter.seedMessage(msg(DM, n, { text: `earlier ${n}` }))
