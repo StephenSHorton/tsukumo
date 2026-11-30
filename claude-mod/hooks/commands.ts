@@ -101,6 +101,7 @@ export const SETUP_TEXT = [
   'Tsukumo connects to Slack through a Slack app of your own (one per person and per listening machine).',
   'In a terminal, from the Tsukumo checkout, run:  bun run setup',
   'It walks you through creating the app from slack/manifest.json and stores the tokens in the Keychain.',
+  'Then  bun run deploy  installs the router as a login service (macOS), so it is always on.',
   'Never paste a token into a chat.',
 ].join('\n')
 
@@ -112,7 +113,7 @@ export function statusText(s: RouterStatus, sessionId: string): string {
   const inbox = Object.entries(s.inbox).filter(([, n]) => n > 0).map(([state, n]) => `${state} ${n}`)
   const assistant = !s.assistant ? 'none running' : s.assistant.sessionId === sessionId ? 'this session' : `another session (${s.assistant.sessionId})`
   return [
-    `Tsukumo router ${s.version}, pid ${s.pid}${s.paused ? ', paused' : ''}`,
+    `Tsukumo router ${s.version} (${s.sha ? s.sha.slice(0, 7) : 'development copy'}${s.service ? ', service' : ', on demand'}), pid ${s.pid}${s.paused ? ', paused' : ''}`,
     'Accounts:',
     ...accounts,
     `Assistant: ${assistant}`,

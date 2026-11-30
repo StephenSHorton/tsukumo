@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { draftsText, parseCommand, USAGE } from '../hooks/commands'
+import { draftsText, parseCommand, USAGE, statusText } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
@@ -334,6 +334,35 @@ describe('the assistant link', () => {
     expect(w.spawns.length).toBe(2)
   })
 
+  test('attach exit 5 (a development copy may not start the live router) shows why and is respawned (10.4)', async ($, on) => {
+    const w = world(on, { attach: { chunks: [], code: 5 } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await w.clock.advance(1_000)
+    expect(w.spawns.length).toBe(2)
+  })
+
+  test('with a deployed copy, tools and attach run from it', async ($, on) => {
+    const asked: string[] = []
+    on('fs.exists', (_, e) => {
+      asked.push(e.path)
+      return { value: true }
+    })
+    const w = world(on)
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(w.spawns[0]?.cwd).toBe(`${HOME}/.tsukumo/app/current`)
+    expect(asked[0]).toBe(`${HOME}/.tsukumo/app/current/package.json`)
+  })
+
+  test('tsukumoDir wins over the deployed copy', { options: { tsukumoDir: '~/elsewhere' } }, async ($, on) => {
+    on('fs.exists', () => ({ value: true }))
+    const w = world(on)
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(w.spawns[0]?.cwd).toBe(`${HOME}/elsewhere`)
+  })
+
   test('{drop} acks dropped; turn.complete or a headless prompt sends no assistant_ready, the next typed prompt does (A11)', async ($, on) => {
     const w = world(on, {
       attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
@@ -628,7 +657,8 @@ describe('/tsukumo', () => {
     world(on)
     await start($)
     const ran = await commandAs($, 'status', 'sdk')
-    expect(ran.text).toContain('Tsukumo router 2.0.0')
+    expect(ran.text).toContain('Tsukumo router 2.0.0 (development copy, on demand)')
+    expect(statusText({ ...STATUS, sha: 'a1b2c3d'.padEnd(40, '0'), service: true }, SESSION)).toContain('(a1b2c3d, service)')
   })
 
   test('a typed policy change carries the secret on stdin, never in argv', async ($, on) => {

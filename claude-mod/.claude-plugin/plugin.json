@@ -9,9 +9,9 @@
   "userConfig": {
     "tsukumoDir": {
       "type": "string",
-      "title": "Tsukumo checkout",
-      "description": "Folder holding Tsukumo's package.json (~ is allowed).",
-      "default": "~/projects/tsukumo"
+      "title": "Tsukumo copy",
+      "description": "Folder the tools run from, holding Tsukumo's package.json (~ is allowed). Empty means the deployed copy, ~/.tsukumo/app/current, or ~/projects/tsukumo when nothing is deployed.",
+      "default": ""
     },
     "bunPath": {
       "type": "string",

@@ -79,10 +79,22 @@ function expandHome(path: string, home: string): string {
   return path === '~' || path.startsWith('~/') ? `${home}${path.slice(1)}` : path
 }
 
+/** The copy call.ts and attach.ts run from: the option, else the deployed one (10.4), else a checkout. */
+async function copyDir($: EngineInterface, home: string): Promise<string> {
+  if (options.tsukumoDir) return expandHome(String(options.tsukumoDir), home)
+  const deployed = expandHome('~/.tsukumo/app/current', home)
+  try {
+    if (await $.fs.exists(`${deployed}/package.json`)) return deployed
+  } catch (err) {
+    debug($, `could not look for ${deployed}: ${errText(err)}`)
+  }
+  return expandHome('~/projects/tsukumo', home)
+}
+
 async function paths($: EngineInterface): Promise<{ dir: string; bun: string; assistantDir: string }> {
   const home = (await $.env.get('HOME')) ?? ''
   return {
-    dir: expandHome(String(options.tsukumoDir || '~/projects/tsukumo'), home),
+    dir: await copyDir($, home),
     bun: expandHome(String(options.bunPath || '~/.bun/bin/bun'), home),
     assistantDir: expandHome(String(options.assistantDir || '~/.tsukumo/assistant'), home),
   }

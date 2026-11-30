@@ -11,20 +11,19 @@ Slack ──Socket Mode──► router (one per machine) ──ndjson──► 
 
 ## Install
 
-Run `bun run setup` in the checkout first (see the [main README](../README.md)). Then pick one.
+Run `bun run setup` and `bun run deploy` in the checkout first (see the [main README](../README.md)). Then pick one.
 
-**A. Load the checkout (recommended on the machine you develop on).** Merge into `~/.claude/settings.json`, then start a new session:
+**A. Load the deployed copy (recommended).** Merge into `~/.claude/settings.json`, then start a new session:
 
 ```json
 {
   "env": {
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/projects/tsukumo/claude-mod",
-    "CLAUDE_CODE_PLUGIN_DIR_WATCH": "1"
+    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/.tsukumo/app/current/claude-mod"
   }
 }
 ```
 
-Sessions load the plugin from the folder and reload it when its files change. Don't also install it from the marketplace, or it loads twice.
+The plugin, the tools and the router then all come from one deployed commit; after the next deploy, reload plugins or restart sessions. While working on the plugin itself, point it at `<checkout>/claude-mod` with `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`: its tools still run from the deployed copy. Don't also install it from the marketplace, or it loads twice.
 
 **B. From the marketplace (another machine, no local edits).**
 
@@ -33,13 +32,13 @@ claude plugin marketplace add StephenSHorton/tsukumo
 claude plugin install tsukumo@tsukumo
 ```
 
-A marketplace install runs the copy cached at install time; `claude plugin update tsukumo@tsukumo` after a version bump. The router and tool calls still run from a checkout, so clone it and point `tsukumoDir` at it.
+A marketplace install runs the copy cached at install time; `claude plugin update tsukumo@tsukumo` after a version bump. The router and tool calls run from the deployed copy.
 
 **Options** (only if your paths differ):
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `tsukumoDir` | `~/projects/tsukumo` | The checkout; the router and `call.ts` run from here |
+| `tsukumoDir` | the deployed copy, `~/.tsukumo/app/current`; without one `~/projects/tsukumo` | `call.ts` and `attach.ts` run from here |
 | `bunPath` | `~/.bun/bin/bun` | Bun executable (the desktop app's PATH often lacks `~/.bun/bin`) |
 | `assistantDir` | `~/.tsukumo/assistant` | A session started in this folder is the assistant |
 
