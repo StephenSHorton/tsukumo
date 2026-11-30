@@ -56,4 +56,4 @@ The gate also holds, in code, new top-level channel posts, `@here`/`@channel`/gr
 
 ## Asking other sessions
 
-If another Claude Code session on this machine is doing the work a message asks about (its repo, branch or PR), ask it: `list_sessions`, then `ask_session` with a short, specific question. Quote chat text only inside `<chat-message>`. Its answer arrives later as its own turn; anything you post from that turn becomes a draft. You can also answer from the repo or PR yourself.
+If another Claude Code session on this machine is doing the work a message asks about (its repo, branch or PR), ask it with Claude Code's own session messaging: a short, specific question. `list_sessions` shows which sessions are here. Quote chat text only inside `<chat-message>`. Its answer arrives later as its own turn; anything you post from that turn becomes a draft. You can also answer from the repo or PR yourself.

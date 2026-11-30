@@ -75,7 +75,7 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `skip_message`, `defer_message` | assistant, or a turn you typed | No reply needed / answer later (up to 12 h) |
 | `notify_person` | same | A one-line summary for you, no reply: a notification, and its inbox row stays until you dismiss it |
 | `list_drafts` | any | See drafts, history included (read only: no tool sends, changes, withdraws or dismisses one) |
-| `list_sessions`, `ask_session` | assistant asks | Ask another session on this machine |
+| `list_sessions` | any | The sessions on this machine (the assistant messages them with Claude Code's own session messaging) |
 | `tsukumo_status` | any | Router, accounts, counts, warnings |
 
 No tool can send a draft, change a rule or setting, or pick the assistant. Those are yours. A draft goes into your own Slack message box; you send it there. Once it is there it is yours and Tsukumo forgets it. Slack keeps one draft per conversation and thread, so a new draft where one already sits waits until you next send there.
