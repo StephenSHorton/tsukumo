@@ -31,8 +31,11 @@ let said: string[]
 let installs: number
 const procs: Bun.Subprocess[] = []
 
+/** The person's own git config and hooks do not reach the fixture repo. */
+const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+
 function sh(...argv: string[]): string {
-  const r = Bun.spawnSync(argv, { cwd: repo, stdout: 'pipe', stderr: 'pipe' })
+  const r = Bun.spawnSync(argv, { cwd: repo, env: GIT_ENV, stdout: 'pipe', stderr: 'pipe' })
   if (r.exitCode !== 0) throw new Error(`${argv.join(' ')}: ${r.stderr.toString()}`)
   return r.stdout.toString().trim()
 }
@@ -112,7 +115,7 @@ const fx = (): DeployEffects => ({
       symlinkSync(join(ROOT, 'node_modules'), join(cwd, 'node_modules'))
       return { code: 0, output: '' }
     }
-    const p = Bun.spawn(argv, { cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+    const p = Bun.spawn(argv, { cwd, env: GIT_ENV, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
     const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
     const code = await p.exited
     return { code, output: code === 0 ? out : out + err }
@@ -150,13 +153,22 @@ function addMigration(): void {
 /** The next commit opens (and migrates) the database, then dies. */
 const breakAfterOpen = (): void => edit('src/router/wiring.ts', '  return {\n    engine: engineAfterLoad', "  throw new Error('broken build')\n  return {\n    engine: engineAfterLoad")
 
-/** Every file under a folder with its size and time, to show nothing changed. */
+/** Every file under a folder with its size and time, to show nothing changed; a link is its target, never followed. */
 function snapshot(path: string): string[] {
-  return readdirSync(path, { recursive: true }).map(String).sort().map((f) => {
-    const s = lstatSync(join(path, f))
-    return `${f} ${s.size} ${s.mtimeMs}`
+  return readdirSync(path).sort().flatMap((f) => {
+    const file = join(path, f)
+    const s = lstatSync(file)
+    if (s.isSymbolicLink()) return [`${file} -> ${readlinkSync(file)}`]
+    return [`${file} ${s.size} ${s.mtimeMs}`, ...(s.isDirectory() ? snapshot(file) : [])]
   })
 }
+
+test('snapshot does not follow links out of the folder', () => {
+  const loop = join(dir.home, 'loop')
+  mkdirSync(loop)
+  symlinkSync(loop, join(loop, 'self'))
+  expect(snapshot(loop)).toEqual([`${join(loop, 'self')} -> ${loop}`])
+})
 
 beforeEach(() => {
   t = tempHome()
