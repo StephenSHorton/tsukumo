@@ -74,6 +74,17 @@ export async function probeStatus(sock: string, timeoutMs = 1_000): Promise<Rout
   }
 }
 
+/** The pid of the router that answers, ready or still starting; null when none does. */
+export async function routerPid(sock: string, timeoutMs = 1_000): Promise<number | null> {
+  try {
+    const res = await request(sock, 'GET', '/status', undefined, AbortSignal.timeout(timeoutMs))
+    const { pid } = (await res.json()) as { pid?: unknown }
+    return typeof pid === 'number' ? pid : null
+  } catch {
+    return null
+  }
+}
+
 /** Asks for a router. Throws DevCopyRefused when this copy may not start one (10.4). */
 export type RouterSpawner = (paths: RouterPaths) => void | Promise<void>
 

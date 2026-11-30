@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
-import { EnvFileModeError } from '../secrets.ts'
+import { EnvFileModeError, type TokenStore } from '../secrets.ts'
 import { DevCopyRefused } from '../service/app.ts'
-import { runRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
+import { runRouter, runSlackRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
 
 let t: TempHome
@@ -225,4 +225,56 @@ describe('router lifecycle (4.3)', () => {
   test('a home whose socket path exceeds the unix limit fails with a clear error', () => {
     expect(() => routerPaths('/tmp/' + 'x'.repeat(100))).toThrow(SocketPathTooLong)
   })
+})
+
+describe('the router process (4.6)', () => {
+  test('only a service waits for tokens it could not read, and restarts for them', async () => {
+    const teams: string[] = []
+    const tokens: TokenStore = {
+      backend: 'env', slackTeams: async () => teams.slice(), has: async () => true, get: async () => 'made-up',
+    }
+    for (const service of [false, true]) {
+      t = tempHome()
+      teams.length = 0
+      const r = await runSlackRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 10 })
+      running.push(r!)
+      teams.push('T0123ABCD')
+      expect(await Promise.race([r!.done.then(() => 'restarted'), Bun.sleep(service ? 5_000 : 150).then(() => 'stayed')])).toBe(service ? 'restarted' : 'stayed')
+      await r!.stop()
+      if (!service) t.cleanup()
+    }
+  })
+
+  const SECRET = 'xox' + 'p-1111-2222-abcdef'
+
+  /** main.ts on a temp home with no tokens, and `early` run in it first. */
+  async function main(early: string): Promise<{ code: number; log: string; err: string }> {
+    const preload = join(t.home, 'early.ts')
+    writeFileSync(preload, early)
+    const p = Bun.spawn([process.execPath, '--no-env-file', '--preload', preload, join(import.meta.dir, 'main.ts')], {
+      cwd: t.home, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe', timeout: 15_000,
+      env: { PATH: process.env.PATH ?? '', HOME: join(t.home, 'user'), TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env', SECRET },
+    })
+    const err = await new Response(p.stderr).text()
+    return { code: await p.exited, log: readFileSync(t.paths.log, 'utf8'), err }
+  }
+
+  for (const [what, code] of [['exception', 'throw'], ['rejection', 'void Promise.reject']] as const) {
+    test(`an uncaught ${what} is logged without its token, and ends the process`, async () => {
+      t = tempHome()
+      const fail = code === 'throw' ? "throw new Error('bad ' + process.env.SECRET)" : "void Promise.reject(new Error('bad ' + process.env.SECRET))"
+      const r = await main(`setTimeout(() => { ${fail} }, 700)`)
+      expect(r.code).toBe(1)
+      expect(r.log).toContain('uncaught error, exiting')
+      expect(r.log).toContain('bad [redacted]')
+      expect(r.log + r.err).not.toContain(SECRET)
+    }, 20_000)
+  }
+
+  test('launchd\'s error file, which nothing rotates, is emptied at start when it is large', async () => {
+    t = tempHome()
+    writeFileSync(t.paths.err, 'x'.repeat(1024 * 1024 + 1))
+    await main('setTimeout(() => process.exit(0), 700)')
+    expect(statSync(t.paths.err).size).toBe(0)
+  }, 20_000)
 })

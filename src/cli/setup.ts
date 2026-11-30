@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
+import { request, routerPaths, routerPid } from '../ipc/client.ts'
 import { ASSISTANT_FILES, fillTemplate } from '../service/assistant-files.ts'
 
 /** Slack caps an app's display name at 35 characters; "'s AI" takes 5. */
@@ -41,6 +42,8 @@ export interface SetupDeps {
   tsukumoHome: string
   checkout: string
   store: TokenStoreKind
+  /** Ends the running router, if one answers, so the next one reads the new tokens; false when none ran. */
+  stopRouter: () => Promise<boolean>
 }
 
 // ---------- manifest ----------
@@ -242,6 +245,13 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
     io.say(`Saved both tokens in ${writeEnvTokens(tsukumoHome, identity.teamId, tokens)} (mode 600).`)
   }
 
+  try {
+    // A router that has its other workspaces does not look for new ones.
+    if (await deps.stopRouter()) io.say('The running router was stopped so it picks this workspace up: the service starts again by itself, an on-demand router with the next call or an open assistant session.')
+  } catch {
+    io.say('A router is running and did not stop, so it does not have this workspace yet. Restart it: bun run deploy (as a service), or close your Claude Code sessions and end the router process.')
+  }
+
   const { written, kept } = installAssistant(tsukumoHome, checkout, name)
   for (const path of written) io.say(`Wrote ${path}`)
   for (const path of kept) io.say(`Kept your ${path}`)
@@ -251,7 +261,7 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
   io.say(
     [
       '',
-      `Install the router as a login service (macOS): bun run deploy (elsewhere it starts on demand; load the plugin from ${join(checkout, 'claude-mod')} below)`,
+      `Install the router as a login service (macOS): bun run deploy. Until it has succeeded no router runs on ${tsukumoHome} if that is your default home: a development copy refuses it (TSUKUMO_ALLOW_DEV_HOME=1 overrides, for systems without launchd; then load the plugin from ${join(checkout, 'claude-mod')} below).`,
       '',
       'Then load the Claude Code plugin: merge this into ~/.claude/settings.json (setup does not edit it):',
       JSON.stringify(pluginEnv, null, 2),
@@ -264,6 +274,19 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
     ].join('\n'),
   )
   return identity
+}
+
+/** Asks the router on this home to stop and waits until its socket is quiet. Throws when it does not. */
+export async function stopRouter(home: string, timeoutMs = 10_000): Promise<boolean> {
+  const { sock } = routerPaths(home)
+  const pid = await routerPid(sock)
+  if (pid === null) return false
+  await request(sock, 'POST', '/stop', undefined, AbortSignal.timeout(timeoutMs))
+  for (const until = Date.now() + timeoutMs; Date.now() < until;) {
+    if ((await routerPid(sock)) !== pid) return true
+    await Bun.sleep(50)
+  }
+  throw new Error('the router did not stop')
 }
 
 // ---------- terminal wiring ----------
@@ -318,6 +341,7 @@ if (import.meta.main) {
       tsukumoHome,
       checkout: resolve(import.meta.dir, '../..'),
       store: defaultStoreKind(process.env, process.platform, Bun.which('security') !== null),
+      stopRouter: () => stopRouter(tsukumoHome),
     })
     process.exit(0)
   } catch (error) {

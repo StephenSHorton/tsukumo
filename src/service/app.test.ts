@@ -69,3 +69,15 @@ describe('live-home guard (10.4)', () => {
     expect(realPath(join(dir, 'none', 'x'))).toBe(join(realPath(dir), 'none', 'x'))
   })
 })
+
+test('the account\'s own home counts as live whatever $HOME says', () => {
+  // The shell's ~name reads the user database; HOME plays no part in it. Compared, never opened.
+  const who = Bun.spawnSync(['/bin/sh', '-c', 'eval echo "~$(id -un)"'], { env: { PATH: '/usr/bin:/bin' } }).stdout.toString().trim()
+  const r = Bun.spawnSync(
+    [process.execPath, '--no-env-file', '-e', `const { liveHomes } = await import(${JSON.stringify(join(import.meta.dir, 'app.ts'))}); console.log(JSON.stringify(liveHomes()))`],
+    { env: { PATH: '/usr/bin:/bin', HOME: dir } },
+  )
+  const homes = JSON.parse(r.stdout.toString()) as string[]
+  expect(homes).toContain(join(dir, '.tsukumo'))
+  expect(homes.includes(join(who, '.tsukumo'))).toBe(true)
+})

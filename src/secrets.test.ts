@@ -3,7 +3,7 @@ import { chmodSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   checkEnvFileMode, EnvFileModeError, envName, envTokenStore, keychainAccount, keychainTokenStore, openTokenStore,
-  parseEnv, redact, type SecurityRunner,
+  parseEnv, redact, securityRunner, type SecurityRunner,
 } from './secrets.ts'
 import { tempHome, type TempHome } from './router/testkit.ts'
 
@@ -48,6 +48,8 @@ describe('.env store', () => {
     expect(await store.get({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe(FAKE_USER)
     expect(await store.get({ kind: 'slack-app-token', teamId: 'T0123ABCD' })).toBe(FAKE_APP)
     expect(await store.get({ kind: 'discord-token' })).toBeNull()
+    expect(await store.has({ kind: 'slack-app-token', teamId: 'T0123ABCD' })).toBe(true)
+    expect(await store.has({ kind: 'discord-token' })).toBe(false)
     expect(await store.slackTeams()).toEqual(['T0123ABCD'])
   })
 
@@ -85,6 +87,22 @@ describe('Keychain store', () => {
     const store = keychainTokenStore(r.run)
     expect(await store.get({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe(FAKE_USER)
     expect(r.calls[0]).toEqual(['find-generic-password', '-s', 'tsukumo', '-a', 'slack-user-token:T0123ABCD', '-w'])
+  })
+
+  test('whether one is stored is asked without its secret', async () => {
+    const r = runner({ 'find-generic-password': { code: 0, stdout: '' } })
+    expect(await keychainTokenStore(r.run).has({ kind: 'slack-user-token', teamId: 'T0123ABCD' })).toBe(true)
+    expect(r.calls).toEqual([['find-generic-password', '-s', 'tsukumo', '-a', 'slack-user-token:T0123ABCD']])
+    expect(await keychainTokenStore(runner({}).run).has({ kind: 'discord-token' })).toBe(false)
+  })
+
+  test('a read nobody answers ends by itself, as a failure', async () => {
+    const started = Date.now()
+    const r = await securityRunner('/bin/sh', 200)(['-c', 'echo half; exec sleep 20'])
+    expect(r.code).not.toBe(0)
+    expect(r.stdout).toBe('')
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(await securityRunner('/bin/sh', 5_000)(['-c', 'echo whole'])).toEqual({ code: 0, stdout: 'whole\n' })
   })
 
   test('a missing item is null', async () => {

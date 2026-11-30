@@ -38,45 +38,55 @@ export function repoSessionSecrets(repo: Repo, now: () => number): SessionSecret
   }
 }
 
+/** A workspace's two tokens. After a refused first read the second is not tried: it would ask the person again. */
+async function readTokens(store: TokenStore, teamId: string): Promise<{ userToken: string; appToken: string } | null> {
+  const userToken = await store.get({ kind: 'slack-user-token', teamId })
+  if (!userToken) return null
+  const appToken = await store.get({ kind: 'slack-app-token', teamId })
+  return appToken ? { userToken, appToken } : null
+}
+
 /** One Slack adapter per stored workspace; a workspace missing a token is logged and skipped. */
 export async function loadSlackAdapters(store: TokenStore, log: Logger): Promise<Adapter[]> {
   const adapters: Adapter[] = []
   for (const teamId of await store.slackTeams()) {
-    const userToken = await store.get({ kind: 'slack-user-token', teamId })
-    const appToken = await store.get({ kind: 'slack-app-token', teamId })
-    if (!userToken || !appToken) {
+    const tokens = await readTokens(store, teamId)
+    if (!tokens) {
       log('warn', 'Slack workspace is missing a token; run bun run setup again', { teamId, store: store.backend })
       continue
     }
-    adapters.push(new SlackAdapter({ appToken, userToken }))
+    adapters.push(new SlackAdapter(tokens))
   }
   if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
   return adapters
 }
 
-/** How many workspaces' two tokens can be read now. */
-async function loadableWorkspaces(store: TokenStore): Promise<number> {
-  let loadable = 0
+/** Workspaces whose two tokens are stored; asks nobody for access. */
+async function storedWorkspaces(store: TokenStore): Promise<string[]> {
+  const teams: string[] = []
   for (const teamId of await store.slackTeams()) {
-    const user = await store.get({ kind: 'slack-user-token', teamId })
-    const app = await store.get({ kind: 'slack-app-token', teamId })
-    if (user && app) loadable++
+    if (await store.has({ kind: 'slack-user-token', teamId }) && await store.has({ kind: 'slack-app-token', teamId })) teams.push(teamId)
   }
-  return loadable
+  return teams
 }
 
 const TOKEN_CHECK_MS = 60_000
+const TOKEN_CHECK_MAX_MS = 60 * 60_000
 
 /**
  * 4.3 "No tokens yet": an always-on router that read no tokens (Keychain locked
  * at login, setup not run) would stay deaf for ever. While it runs without a
  * workspace it could have, the store is read again; `onMore` once more load.
- * Nothing is watched when every workspace loaded. Returns the way to stop.
+ * Nothing is watched when every workspace loaded. A read can put a dialog on the
+ * screen, so tokens are read only when enough are stored, and ever more rarely
+ * while that fails. Returns the way to stop.
  */
 export async function watchForWorkspaces(opts: {
-  store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number
+  store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number; maxMs?: number
 }): Promise<() => void> {
   if (opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded) return () => {}
+  const everyMs = opts.everyMs ?? TOKEN_CHECK_MS
+  let delay = everyMs
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const stop = (): void => {
@@ -86,7 +96,12 @@ export async function watchForWorkspaces(opts: {
   const check = async (): Promise<void> => {
     let loadable = 0
     try {
-      loadable = await loadableWorkspaces(opts.store)
+      const stored = await storedWorkspaces(opts.store)
+      if (stored.length <= opts.loaded) delay = everyMs
+      else {
+        for (const teamId of stored) if (!stopped && (await readTokens(opts.store, teamId))) loadable++
+        delay = Math.min(delay * 2, opts.maxMs ?? TOKEN_CHECK_MAX_MS)
+      }
     } catch (err) {
       opts.log('warn', 'could not read the token store', { err })
     }
@@ -96,7 +111,7 @@ export async function watchForWorkspaces(opts: {
     stop()
     opts.onMore()
   }
-  const schedule = (): void => void (timer = setTimeout(() => void check(), opts.everyMs ?? TOKEN_CHECK_MS))
+  const schedule = (): void => void (timer = setTimeout(() => void check(), delay))
   schedule()
   return stop
 }

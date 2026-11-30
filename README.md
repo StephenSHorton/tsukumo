@@ -60,7 +60,7 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    ```sh
    bun run setup
    ```
-   It asks your name, prints a Slack app manifest to paste, walks you through the two tokens, checks them with Slack, stores them in your macOS Keychain (or `~/.tsukumo/.env`, mode 600), and creates `~/.tsukumo/assistant`. Run it again for each extra Slack workspace.
+   It asks your name, prints a Slack app manifest to paste, walks you through the two tokens, checks them with Slack, stores them in your macOS Keychain (or `~/.tsukumo/.env`, mode 600), and creates `~/.tsukumo/assistant`. Run it again for each extra Slack workspace; a running router is restarted so it connects to it.
 3. **Deploy.** Install the router as a login service (macOS):
    ```sh
    bun run deploy

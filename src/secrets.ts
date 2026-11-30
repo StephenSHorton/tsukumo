@@ -15,6 +15,8 @@ export type TokenKey =
 export interface TokenStore {
   readonly backend: 'keychain' | 'env'
   get(key: TokenKey): Promise<string | null>
+  /** Whether the token is stored, without reading it: never asks the person for access. */
+  has(key: TokenKey): Promise<boolean>
   /** Team ids that have a Slack user token stored. */
   slackTeams(): Promise<string[]>
 }
@@ -93,6 +95,9 @@ export function envTokenStore(home: string): TokenStore {
     async get(key) {
       return read().get(envName(key)) || null
     },
+    async has(key) {
+      return Boolean(read().get(envName(key)))
+    },
     async slackTeams() {
       const teams: string[] = []
       for (const name of read().keys()) {
@@ -112,6 +117,9 @@ export function keychainTokenStore(run: SecurityRunner): TokenStore {
       if (r.code !== 0) return null
       return r.stdout.replace(/\n$/, '') || null
     },
+    async has(key) {
+      return (await run(['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', keychainAccount(key)])).code === 0
+    },
     async slackTeams() {
       // dump-keychain without -d lists attributes only, never secret data.
       const r = await run(['dump-keychain'])
@@ -127,11 +135,20 @@ export function keychainTokenStore(run: SecurityRunner): TokenStore {
   }
 }
 
-export const runSecurity: SecurityRunner = async (args) => {
-  const proc = Bun.spawn(['/usr/bin/security', ...args], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' })
-  const stdout = await new Response(proc.stdout).text()
-  return { code: await proc.exited, stdout }
+/** A Keychain access dialog nobody answers must not keep the router from starting; below deploy's 90 s. */
+const SECURITY_TIMEOUT_MS = 60_000
+
+export function securityRunner(bin: string, timeoutMs: number): SecurityRunner {
+  return async (args) => {
+    const proc = Bun.spawn([bin, ...args], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', timeout: timeoutMs, killSignal: 'SIGKILL' })
+    const stdout = await new Response(proc.stdout).text()
+    const code = await proc.exited
+    // Killed half way, its output is no token.
+    return proc.signalCode ? { code: code || 1, stdout: '' } : { code, stdout }
+  }
 }
+
+export const runSecurity: SecurityRunner = securityRunner('/usr/bin/security', SECURITY_TIMEOUT_MS)
 
 /** TSUKUMO_TOKEN_STORE: `keychain` on macOS, else `env` (10.3). */
 export function openTokenStore(opts: {

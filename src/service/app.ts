@@ -2,7 +2,7 @@
 // where deploy puts things, which commit a copy is, and whether a copy may run
 // a router on a home at all. Pure over its inputs except for realpath.
 
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 
@@ -54,9 +54,25 @@ export function deployedSha(home: string, root: string = COPY_ROOT): string | nu
   return SHA.test(sha) && dirname(real) === realPath(appPaths(home).app) ? sha : null
 }
 
+/** The account's home folder by the user database, or null. Bun's `userInfo()` and `homedir()` both follow `$HOME`. */
+function accountHome(): string | null {
+  try {
+    if (process.platform === 'darwin') {
+      const r = Bun.spawnSync(['/usr/bin/id', '-P'], { env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5_000 })
+      return r.stdout.toString().trim().split(':')[8] || null
+    }
+    const uid = String(process.getuid?.())
+    const line = readFileSync('/etc/passwd', 'utf8').split('\n').find((l) => l.split(':')[2] === uid)
+    return line?.split(':')[5] || null
+  } catch {
+    return null
+  }
+}
+
 /** The default home by `$HOME` and by the account, so a changed HOME does not get round the guard. */
 export function liveHomes(): string[] {
-  return [...new Set([homedir(), userInfo().homedir])].map((h) => join(h, '.tsukumo'))
+  const homes = [homedir(), userInfo().homedir, accountHome()]
+  return [...new Set(homes.filter((h) => h !== null))].map((h) => join(h, '.tsukumo'))
 }
 
 export interface HomeGuard {

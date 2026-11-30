@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { runRouter } from '../router/main.ts'
+import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
 import {
   type Fetch,
   type RunCommand,
@@ -14,6 +16,7 @@ import {
   manifestProblems,
   runSetup,
   SetupError,
+  stopRouter,
   verifyTokens,
   writeEnvTokens,
   writeKeychainTokens,
@@ -227,9 +230,18 @@ describe('runSetup', () => {
 
   test('end to end into .env: manifest, verified tokens, assistant folder, plugin lines; no token printed', async () => {
     const io = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] })
+    const stops: string[] = []
     const identity = await runSetup({
       io, fetch: fakeSlack(GOOD_SLACK).fetch, run: () => ({ exitCode: 1 }), tsukumoHome: home, checkout: CHECKOUT, store: 'env',
+      stopRouter: async () => {
+        stops.push(readFileSync(join(home, '.env'), 'utf8'))
+        return true
+      },
     })
+    // Only once the tokens are there to be read.
+    expect(stops).toHaveLength(1)
+    expect(stops[0]).toContain('SLACK_USER_TOKEN_T0123ABCD')
+    expect(io.said.join('\n')).toContain('The running router was stopped')
     expect(identity.teamId).toBe('T0123ABCD')
     expect(JSON.parse(readFileSync(join(home, 'slack-manifest.json'), 'utf8')).display_information.name).toBe("Sam's AI")
     expect(readFileSync(join(home, '.env'), 'utf8')).toContain(`SLACK_USER_TOKEN_T0123ABCD=${TOKENS.userToken}`)
@@ -249,7 +261,7 @@ describe('runSetup', () => {
     for (const store of ['env', 'keychain'] as const) {
       await expect(
         runSetup({
-          io, fetch: slack.fetch, run: () => ({ exitCode: keychainCalls++ }), tsukumoHome: home, checkout: CHECKOUT, store,
+          io, fetch: slack.fetch, run: () => ({ exitCode: keychainCalls++ }), tsukumoHome: home, checkout: CHECKOUT, store, stopRouter: async () => false,
         }),
       ).rejects.toThrow('token_revoked')
       io.askHidden = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] }).askHidden
@@ -257,5 +269,46 @@ describe('runSetup', () => {
     expect(existsSync(join(home, '.env'))).toBe(false)
     expect(keychainCalls).toBe(0)
     expect(existsSync(join(home, 'assistant'))).toBe(false)
+  })
+
+  test('a router that will not stop is said, not hidden, and setup still finishes', async () => {
+    const io = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] })
+    await runSetup({
+      io, fetch: fakeSlack(GOOD_SLACK).fetch, run: () => ({ exitCode: 1 }), tsukumoHome: home, checkout: CHECKOUT, store: 'env',
+      stopRouter: async () => { throw new Error('busy') },
+    })
+    const output = io.said.join('\n')
+    expect(output).toContain('did not stop, so it does not have this workspace yet')
+    expect(output).toContain('a development copy refuses it')
+    expect(output).not.toContain('it starts on demand')
+    expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
+  })
+})
+
+describe('stopRouter', () => {
+  test('stops the router that answers on this home and waits for it; with none there is nothing to do', async () => {
+    const t = tempHome()
+    try {
+      expect(await stopRouter(t.home)).toBe(false)
+      const engine = fakeEngine()
+      engine.stop = () => Bun.sleep(200)
+      const r = await runRouter({ home: t.home, log: () => {}, deps: () => ({ engine, secrets: memorySessionSecrets() }) })
+      expect(await stopRouter(t.home)).toBe(true)
+      expect(existsSync(t.paths.sock)).toBe(false)
+      await r!.done
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  test('one that hangs is an error', async () => {
+    const t = tempHome()
+    const stuck = Bun.serve({ unix: t.paths.sock, fetch: () => Response.json({ pid: 4242 }) })
+    try {
+      await expect(stopRouter(t.home, 200)).rejects.toThrow('did not stop')
+    } finally {
+      await stuck.stop(true)
+      t.cleanup()
+    }
   })
 })

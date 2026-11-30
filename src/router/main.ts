@@ -4,7 +4,7 @@
 
 import pkg from '../../package.json'
 import { ensureHome, request, routerPaths, tsukumoHome, type RouterPaths } from '../ipc/client.ts'
-import { checkEnvFileMode, openTokenStore } from '../secrets.ts'
+import { checkEnvFileMode, openTokenStore, type TokenStore } from '../secrets.ts'
 import { checkLiveHome, deployedSha, type HomeGuard } from '../service/app.ts'
 import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } from './log.ts'
 import { startRouterServer } from './server.ts'
@@ -184,6 +184,33 @@ function processLogger(paths: RouterPaths): Logger {
   })
 }
 
+/** The router with its Slack adapters; as a service it also waits for tokens it could not read (4.3 "No tokens yet"). */
+export async function runSlackRouter(o: {
+  home: string; service: boolean; tokens: TokenStore; log: Logger; guard?: RunRouterOptions['guard']; tokenCheckMs?: number
+}): Promise<RunningRouter | null> {
+  let loaded = 0
+  const router = await runRouter({
+    home: o.home,
+    log: o.log,
+    service: o.service,
+    guard: o.guard,
+    deps: () => createRouterDeps({
+      home: o.home, version: ROUTER_VERSION, log: o.log,
+      loadAdapters: async () => {
+        const adapters = await loadSlackAdapters(o.tokens, o.log)
+        loaded = adapters.length
+        return adapters
+      },
+    }),
+  })
+  // launchd starts it again; nobody would start an on-demand one.
+  if (router && o.service) {
+    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
+    void router.done.then(stopWatch)
+  }
+  return router
+}
+
 async function main(): Promise<void> {
   const home = tsukumoHome()
   const service = process.argv.includes('--service')
@@ -203,25 +230,7 @@ async function main(): Promise<void> {
     process.on('uncaughtException', fatal)
     process.on('unhandledRejection', fatal)
     const tokens = openTokenStore({ home, storeEnv: process.env.TSUKUMO_TOKEN_STORE })
-    let loaded = 0
-    router = await runRouter({
-      home,
-      log,
-      service,
-      deps: () => createRouterDeps({
-        home, version: ROUTER_VERSION, log,
-        loadAdapters: async () => {
-          const adapters = await loadSlackAdapters(tokens, log)
-          loaded = adapters.length
-          return adapters
-        },
-      }),
-    })
-    if (router && service) {
-      const running = router
-      const stopWatch = await watchForWorkspaces({ store: tokens, loaded, log, onMore: () => void running.stop() })
-      void running.done.then(stopWatch)
-    }
+    router = await runSlackRouter({ home, service, tokens, log })
   } catch (err) {
     log('error', 'router failed to start', err instanceof Error ? err : { err })
     // launchd's and the spawner's stderr file; the message is redacted like any log line.

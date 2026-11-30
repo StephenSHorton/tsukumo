@@ -198,11 +198,12 @@ describe('loadSlackAdapters (9.1)', () => {
 describe('watchForWorkspaces (4.3 No tokens yet)', () => {
   const TEAM = 'T0123ABCD'
   function store() {
-    const s = { teams: [] as string[], appToken: null as string | null, reads: 0 }
+    const s = { teams: [] as string[], appToken: null as string | null, userToken: 'made-up' as string | null, appStored: false, reads: 0, gets: [] as string[] }
     const tokens: TokenStore = {
       backend: 'keychain',
       slackTeams: async () => (s.reads++, s.teams),
-      get: async (k) => (k.kind === 'slack-app-token' ? s.appToken : 'made-up'),
+      get: async (k) => (s.gets.push(k.kind), k.kind === 'slack-app-token' ? s.appToken : s.userToken),
+      has: async (k) => (k.kind === 'slack-app-token' ? s.appStored || s.appToken !== null : true),
     }
     return { s, tokens }
   }
@@ -220,6 +221,27 @@ describe('watchForWorkspaces (4.3 No tokens yet)', () => {
     await Bun.sleep(60)
     expect(more).toBe(1)
     stop()
+  })
+
+  test('a token that is not stored is never read; one that is refused is read ever more rarely', async () => {
+    const { s, tokens } = store()
+    s.teams = [TEAM]
+    const stop = await watchForWorkspaces({ store: tokens, loaded: 0, log: memoryLog().log, onMore: () => {}, everyMs: 10, maxMs: 1_000 })
+    await waitFor(() => s.reads > 5)
+    expect(s.gets).toEqual([])
+    // Stored, but the person's access dialog goes unanswered.
+    s.appStored = true
+    s.userToken = null
+    await Bun.sleep(500)
+    expect(s.gets.length).toBeGreaterThan(2)
+    expect(s.gets.length).toBeLessThan(9)
+    // A refused user token is not followed by a second question.
+    expect(new Set(s.gets)).toEqual(new Set(['slack-user-token']))
+    stop()
+    const { log } = memoryLog()
+    s.gets = []
+    expect(await loadSlackAdapters(tokens, log)).toEqual([])
+    expect(s.gets).toEqual(['slack-user-token'])
   })
 
   test('nothing is watched once every workspace loaded, and stop ends it', async () => {
