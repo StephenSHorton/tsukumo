@@ -41,6 +41,14 @@ describe('start', () => {
     expect(ctx.of('connection').map((c) => c.state)).toEqual(['connecting', 'up'])
     expect(await adapter.openSelfDm()).toBe(conv(SELF_DM))
   })
+
+  test("the workspace's own address comes from the same auth.test; anything else there is left out", async () => {
+    for (const [url, want] of [['https://example-co.slack.com/', 'https://example-co.slack.com/'], ['https://example.com/', undefined]] as const) {
+      const { adapter, api } = await started((a) => void a.on('auth.test', { ok: true, team_id: TEAM, team: 'Fixture Team', user_id: SELF, user: 'self', url }))
+      expect(adapter.account.teamUrl).toBe(want)
+      expect(api.callsTo('auth.test')).toHaveLength(1)
+    }
+  })
 })
 
 describe('start again after a failed start (the engine retries, 4.3)', () => {
