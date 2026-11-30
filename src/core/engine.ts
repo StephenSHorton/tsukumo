@@ -200,6 +200,7 @@ class CoreEngineImpl implements CoreEngine {
       track: (p) => this.track(p.finally(() => this.scheduleTimers())),
       clearWorking: (ref) => this.clearWorking(ref),
       warn: (text) => this.warn(text),
+      unwarn: (text) => void this.warnings.delete(text),
     })
   }
 
@@ -1233,6 +1234,12 @@ class CoreEngineImpl implements CoreEngine {
         const rows = this.repo.drafts.list(req.state)
         const order = (d: DraftRow): number => (d.state === 'pending' ? 0 : 1)
         return ok<'list_drafts'>([...rows].sort((a, b) => order(a) - order(b)).map((d) => this.desk.view(d)))
+      }
+      case 'dismiss_draft': {
+        const d = this.desk.get(req.id)
+        if (!d) return fail('unknown_draft')
+        const gone = this.desk.dismiss(req.id)
+        return gone ? ok<'dismiss_draft'>(this.desk.view(gone)) : fail('not_failed', d.state)
       }
       case 'designate_assistant':
         return this.designate(req.sessionId, req.takeOver ?? false)

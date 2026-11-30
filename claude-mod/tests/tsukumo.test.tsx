@@ -235,6 +235,13 @@ describe('pure parts', () => {
       expect(parseCommand(args)).toEqual({ verb: 'usage', why: expect.stringContaining('in your Slack message box') })
     }
     expect(USAGE).not.toMatch(/send <draft-id>|discard/)
+    expect(parseCommand('drafts')).toEqual({ verb: 'drafts' })
+    expect(parseCommand('drafts dismiss d_1')).toEqual({ verb: 'drafts-dismiss', id: 'd_1' })
+    for (const args of ['drafts dismiss', 'drafts dismiss d_1 d_2', 'drafts send d_1']) expect(parseCommand(args).verb).toBe('usage')
+    for (const tool of ['dismiss_draft', 'drafts_dismiss']) {
+      expect(buildOp(tool, { id: 'd_1' }).ok).toBe(false)
+      expect(TOOLS.map(t => t.name)).not.toContain(tool)
+    }
     expect(parseCommand('policy sender U0789XYZ auto')).toEqual({ verb: 'policy-set', scope: 'sender', target: 'U0789XYZ', tier: 'auto' })
     expect(parseCommand('policy kind dm clear')).toEqual({ verb: 'policy-set', scope: 'kind', target: 'dm', tier: null })
     expect(parseCommand('set catchupHours 12')).toEqual({ verb: 'set', key: 'catchupHours', value: 12 })
@@ -638,6 +645,16 @@ describe('/tsukumo', () => {
     expect(w.argvs.flat().join(' ')).not.toContain(SECRET)
   })
 
+  test('/tsukumo drafts dismiss sends the person op, only when the person typed it', async ($, on) => {
+    const w = world(on, { answer: req => (req.op === 'dismiss_draft' && req.id === 'd_waiting1' ? { ok: false, error: 'not_failed' } : undefined) })
+    await start($)
+    expect((await commandAs($, 'drafts dismiss d_failed01', 'plugin')).text).toBe('Tsukumo commands run only when you type them.')
+    expect(w.ops('dismiss_draft')).toEqual([])
+    expect((await commandAs($, 'drafts dismiss d_failed01', 'composer')).text).toBe('Dismissed d_failed01.')
+    expect(w.ops('dismiss_draft')).toEqual([expect.objectContaining({ id: 'd_failed01', person: { secret: SECRET, via: 'command' } })])
+    expect((await commandAs($, 'drafts dismiss d_waiting1', 'composer')).text).toBe('Not dismissed: only a draft Slack refused can be dismissed')
+  })
+
   test('/tsukumo drafts lists what the pane shows: pending and failed, not placed', async ($, on) => {
     const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
     const w = world(on, { answer: req => (req.op === 'list_drafts' ? { ok: true, data: [DRAFT, WAITING, FAILED] } : undefined) })
@@ -686,6 +703,52 @@ describe('the pane and the band', () => {
       await ui.press({ key: `row-d-${WAITING.id}` })
       expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeUndefined()
       expect(w.ops('decide_draft')).toEqual([])
+      await ui.unmount()
+    })
+
+    test(`an open failed draft has Dismiss, as the person; it leaves the list and the warnings refresh (${surface})`, async ($, on) => {
+      const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
+      let isDismissed = false
+      const w = world(on, {
+        answer: req => {
+          if (req.op === 'dismiss_draft') isDismissed = true
+          if (req.op === 'list_drafts') return { ok: true, data: isDismissed ? [WAITING] : [WAITING, FAILED] }
+          if (req.op === 'status') return { ok: true, data: { ...STATUS, warnings: isDismissed ? [] : ['Slack refused a draft for #ops'] } }
+          return undefined
+        },
+      })
+      await start($)
+      await commandAs($, '', 'composer')
+      const ui = await $.ui.mount({ ...PANE, surface } as never)
+      expect(await ui.find({ type: 'Text', text: 'Slack refused a draft for #ops' })).toBeDefined()
+      expect(await ui.find({ type: 'Button', key: `dismiss-draft-${FAILED.id}` })).toBeUndefined()
+      await ui.press({ key: `row-d-${WAITING.id}` })
+      expect(await ui.find({ type: 'Button', key: `dismiss-draft-${WAITING.id}` })).toBeUndefined()
+      await ui.press({ key: `row-d-${FAILED.id}` })
+      await ui.press({ key: `dismiss-draft-${FAILED.id}` })
+      expect(w.ops('dismiss_draft')).toEqual([expect.objectContaining({ id: FAILED.id, person: { secret: SECRET, via: 'pane' } })])
+      await w.clock.settle()
+      expect(await ui.find({ type: 'Button', key: `row-d-${FAILED.id}` })).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: 'Slack refused a draft for #ops' })).toBeUndefined()
+      await ui.unmount()
+    })
+
+    test(`a dismissal the router refuses says why and keeps the row (${surface})`, async ($, on) => {
+      const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
+      const w = world(on, {
+        answer: req => {
+          if (req.op === 'dismiss_draft') return { ok: false, error: 'unknown_draft' }
+          return req.op === 'list_drafts' ? { ok: true, data: [FAILED] } : undefined
+        },
+      })
+      await start($)
+      await commandAs($, '', 'composer')
+      const ui = await $.ui.mount({ ...PANE, surface } as never)
+      await ui.press({ key: `row-d-${FAILED.id}` })
+      await ui.press({ key: `dismiss-draft-${FAILED.id}` })
+      await w.clock.settle()
+      expect(w.toasts).toContain('Not dismissed: unknown_draft')
+      expect(await ui.find({ type: 'Button', key: `row-d-${FAILED.id}` })).toBeDefined()
       await ui.unmount()
     })
 

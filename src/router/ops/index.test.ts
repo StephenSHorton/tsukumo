@@ -19,6 +19,7 @@ const SAMPLES: OpRequest[] = [
   { op: 'defer', sessionId: SID, ref: MSG, minutes: 60 },
   { op: 'notify_person', sessionId: SID, ref: MSG, summary: 'asks about the release' },
   { op: 'list_drafts', sessionId: SID, state: 'pending' },
+  { op: 'dismiss_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, id: 'd_FAILED01' },
   { op: 'designate_assistant', sessionId: SID, person: { secret: 's', via: 'command' }, takeOver: true },
   { op: 'release_assistant', sessionId: SID, person: { secret: 's', via: 'command' } },
   { op: 'set_paused', sessionId: SID, person: { secret: 's', via: 'command' }, paused: true },

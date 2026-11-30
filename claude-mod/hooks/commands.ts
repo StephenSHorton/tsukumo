@@ -16,6 +16,7 @@ export type Command =
   | { verb: 'policy' }
   | { verb: 'policy-set'; scope: ScopeKind; target: string; tier: Tier | null }
   | { verb: 'drafts' }
+  | { verb: 'drafts-dismiss'; id: string }
   | { verb: 'set'; key: string; value: string | number | boolean }
   | { verb: 'setup' }
   | { verb: 'usage'; why?: string }
@@ -28,6 +29,7 @@ export const USAGE = [
   '/tsukumo policy                            list your rules',
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
   '/tsukumo drafts                            drafts not in your Slack message box yet (once there, a draft is yours)',
+  '/tsukumo drafts dismiss <id>               take a failed draft (Slack refused it) off the list',
   '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, idleMinutes, sdkPostsAsPerson',
   '/tsukumo setup                             how to connect Slack',
 ].join('\n')
@@ -74,11 +76,15 @@ export function parseCommand(args: string): Command {
       const tier = TIERS.find(t => t === tierWord)
       return tier ? { verb: 'policy-set', scope: kind, target, tier } : { verb: 'usage', why: `"${tierWord}" is not a tier.` }
     }
-    case 'drafts':
-      return { verb: 'drafts' }
+    case 'drafts': {
+      const [what, id, ...more] = rest
+      if (what === undefined) return { verb: 'drafts' }
+      if (what.toLowerCase() === 'dismiss' && id && more.length === 0) return { verb: 'drafts-dismiss', id }
+      return { verb: 'usage', why: 'Use /tsukumo drafts, or /tsukumo drafts dismiss <id> for a draft Slack refused.' }
+    }
     case 'send':
     case 'discard':
-      return { verb: 'usage', why: "Drafts are in your Slack message box: send, edit or delete them there. Tsukumo can't change one." }
+      return { verb: 'usage', why: "Drafts are in your Slack message box: send, edit or delete them there. Tsukumo can't change one. A draft Slack refused: /tsukumo drafts dismiss <id>." }
     case 'set': {
       const [key = '', ...value] = rest
       if (!SETTING_KEYS.includes(key) || value.length === 0) return { verb: 'usage', why: `Settings: ${SETTING_KEYS.join(', ')}.` }

@@ -1,5 +1,5 @@
 // The Tsukumo pane (design v2, 8.5): a header (Slack's mark, accounts, the
-// assistant, warnings), then drafts (read only) and the inbox as compact rows. Drawn from
+// assistant, warnings), then drafts and the inbox as compact rows. Drawn from
 // plain data; register.tsx reads the state and hands in the actions.
 
 import type { Link, RouterStatus } from '../../types'

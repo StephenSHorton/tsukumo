@@ -1486,6 +1486,55 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
   })
 
+  describe('a failed draft is dismissed by the person (15.4)', () => {
+    const dismiss = (id: string) => h.op({ op: 'dismiss_draft', sessionId: ASSISTANT, person: PERSON, id })
+    const refusedWarnings = async () => (await h.data({ op: 'status', sessionId: ASSISTANT })).warnings.filter((w) => w.startsWith('Slack refused a draft'))
+    /** A draft Slack refuses, answering message n of `c`. */
+    async function failed(c: string, n: number): Promise<string> {
+      h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'drafts.create: invalid_blocks' })
+      await h.live(msg(c, n, { mentions: [SELF] }))
+      return (await send({ conversation: c, replyTo: ref(c, n), turnOrigin: { kind: 'other' } })).draftId!
+    }
+
+    test('it becomes withdrawn by the person, its warning goes, the assistant hears of it, and its item is left alone', async () => {
+      h.attach()
+      const id = await failed(DM, 1)
+      expect(h.repo.drafts.get(id)).toMatchObject({ state: 'failed' })
+      expect(await refusedWarnings()).toHaveLength(1)
+      const item = h.repo.inbox.get(ref(DM, 1))!.state
+      expect(await dismiss(id)).toMatchObject({ ok: true, data: { id, state: 'withdrawn' } })
+      expect(h.repo.drafts.get(id)).toMatchObject({ state: 'withdrawn', decidedBy: 'person', deliveryError: 'drafts.create: invalid_blocks' })
+      expect(h.events.filter((e) => e.type === 'draft').at(-1)).toMatchObject({ draft: { id, state: 'withdrawn' } })
+      expect(await refusedWarnings()).toEqual([])
+      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe(item)
+      expect(await dismiss(id)).toMatchObject({ ok: false, error: 'not_failed' })
+    })
+
+    test('a warning another failed draft shares stays until that one is dismissed too', async () => {
+      const a = await failed(DM, 1)
+      const b = await failed(DM, 2)
+      expect(await refusedWarnings()).toHaveLength(1)
+      await dismiss(a)
+      expect(await refusedWarnings()).toHaveLength(1)
+      await dismiss(b)
+      expect(await refusedWarnings()).toEqual([])
+    })
+
+    test('only failed drafts, only by the person', async () => {
+      await first()
+      expect(draft().state).toBe('placed')
+      expect(await dismiss(draftId)).toMatchObject({ ok: false, error: 'not_failed' })
+      expect(draft().state).toBe('placed')
+      stored('d_WAITING1', { delivery: 'blocked_existing_draft', attempts: 1 })
+      expect(await dismiss('d_WAITING1')).toMatchObject({ ok: false, error: 'not_failed' })
+      expect(h.repo.drafts.get('d_WAITING1')!.state).toBe('pending')
+      expect(await dismiss('d_NOPE0001')).toMatchObject({ ok: false, error: 'unknown_draft' })
+      const id = await failed(CHAN, 3)
+      expect(await h.op({ op: 'dismiss_draft', sessionId: ASSISTANT, turnOrigin: { kind: 'person' }, id })).toMatchObject({ ok: false, error: 'person_only' })
+      expect(h.repo.drafts.get(id)!.state).toBe('failed')
+    })
+  })
+
   test('U6: a draft not placed yet never expires, stale after 24 h; list_drafts keeps placed ones as history, pending first', async () => {
     await first()
     stored('d_WAITING1', { delivery: 'blocked_existing_draft', attempts: 1, createdAt: h.clock.t + 1 })

@@ -84,6 +84,8 @@ export interface DraftIO {
   clearWorking(ref: string): Promise<void>
   /** A status warning (and a `warning` event), once per text. */
   warn(text: string): void
+  /** Takes a status warning back. */
+  unwarn(text: string): void
 }
 
 const inThread = (m: { ref: string; thread?: string }): boolean => m.thread !== undefined && m.thread !== m.ref
@@ -94,6 +96,8 @@ const awaitingPlacement = (d: DraftRow): boolean => d.state === 'pending'
 export class DraftDesk {
   /** Drafts with a placement call in flight: timers skip them. */
   private readonly placing = new Set<string>()
+  /** Failed draft → the status warning it raised (warnings live as long as the process). */
+  private readonly refusals = new Map<string, string>()
 
   constructor(private readonly io: DraftIO) {}
 
@@ -234,6 +238,23 @@ export class DraftDesk {
     }
   }
 
+  /**
+   * The person dismisses a failed draft (15.4): it becomes `withdrawn`, and
+   * its warning goes unless another failed draft has the same one. The item
+   * it answers is left as it is. Null when it is not a failed draft.
+   */
+  dismiss(id: string): DraftRow | null {
+    const d = this.get(id)
+    if (!d || d.state !== 'failed') return null
+    const done = this.end(d, 'withdrawn', { decidedBy: 'person' })
+    if (!done) return null
+    const text = this.refusals.get(id)
+    this.refusals.delete(id)
+    if (text !== undefined && ![...this.refusals.values()].includes(text)) this.io.unwarn(text)
+    this.changed(done)
+    return done
+  }
+
   /** Starts every placement retry that is due, in workspaces that are up (15.5). */
   retryDue(now: number): void {
     for (const d of this.timed()) if (d.nextAttemptAt! <= now) this.io.track(this.place(d.id))
@@ -313,12 +334,16 @@ export class DraftDesk {
     const failed = this.end(d, 'failed', { delivery: 'failed', deliveryError: detail, decidedBy: 'slack' })
     if (!failed) return null
     if (d.replyTo !== null) this.io.inbox.move(d.replyTo, ['drafted'], 'unanswered')
-    const name = this.io.conversation(d.conversation)?.name ?? d.conversation
-    if (warn) this.io.warn(`Slack refused a draft for ${name.replace(/\s+/g, ' ')} (${detail}): it was not placed in your message box`)
+    if (warn) {
+      const name = this.io.conversation(d.conversation)?.name ?? d.conversation
+      const text = `Slack refused a draft for ${name.replace(/\s+/g, ' ')} (${detail}): it was not placed in your message box`
+      this.refusals.set(d.id, text)
+      this.io.warn(text)
+    }
     return failed
   }
 
-  /** A pending draft ends; null when it moved meanwhile. */
+  /** A draft ends (pending, or failed and dismissed); null when it moved meanwhile. */
   private end(d: DraftRow, state: Exclude<DraftState, 'pending'>, fields: DraftFields): DraftRow | null {
     return this.io.repo.drafts.cas(d.id, d.state, d.updatedAt, state, { nextAttemptAt: null, ...fields }) ? this.get(d.id) : null
   }

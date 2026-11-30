@@ -90,7 +90,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'list_drafts',
-    description: "Drafts Tsukumo made, not yet placed first: pending (waiting to go into the person's Slack message box), then history: placed (in Slack; the person's now, not followed), withdrawn, failed. Read only: no tool can send, change or withdraw a draft.",
+    description: "Drafts Tsukumo made, not yet placed first: pending (waiting to go into the person's Slack message box), then history: placed (in Slack; the person's now, not followed), withdrawn, failed. Read only: no tool can send, change, withdraw or dismiss a draft.",
     inputSchema: schema({ state: { type: 'string', enum: DRAFT_STATES } }),
   },
   {

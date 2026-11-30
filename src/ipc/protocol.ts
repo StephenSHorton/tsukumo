@@ -108,8 +108,10 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
-  /** Read only: no op sends, edits or discards a draft; the person sends it from Slack (U11). */
+  /** No op sends or edits a draft; the person sends it from Slack (U11). */
   | { op: 'list_drafts'; state?: DraftState }
+  /** Person only; a failed draft leaves the list (15.4). Any other state is refused. */
+  | { op: 'dismiss_draft'; id: string }
   /** Person only. */
   | { op: 'designate_assistant'; takeOver?: boolean }
   /** Person only. */
@@ -142,7 +144,7 @@ export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
 
 /** Ops refused without a valid PersonOp (9.3). */
 export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
-  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'set_policy', 'set_setting',
+  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'dismiss_draft', 'set_policy', 'set_setting',
 ])
 
 export type OpResult<K extends OpName = OpName> =
@@ -159,6 +161,7 @@ export interface OpResultMap {
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
+  dismiss_draft: DraftView
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }

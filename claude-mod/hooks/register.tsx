@@ -571,6 +571,10 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
       const r = await op($, { op: 'set_policy', scope, tier: cmd.tier }, { person })
       return r.ok ? policyText(r.data) : `Not changed: ${r.error}`
     }
+    case 'drafts-dismiss': {
+      const why = await dismissDraft($, cmd.id, person)
+      return why === null ? `Dismissed ${cmd.id}.` : `Not dismissed: ${why}`
+    }
     case 'set': {
       const r = await op($, { op: 'set_setting', key: cmd.key, value: cmd.value }, { person })
       return r.ok ? `${r.data.key} = ${JSON.stringify(r.data.value)}` : `Not changed: ${r.error}`
@@ -602,6 +606,22 @@ async function paneDismiss($: EngineInterface, ref: string) {
   else $.ui.toast(`Not dismissed: ${r.error}`)
 }
 
+/** Dismisses a failed draft (15.4); null, or why not. The refresh drops its warning too. */
+async function dismissDraft($: EngineInterface, id: string, person: PersonOp): Promise<string | null> {
+  const r = await op($, { op: 'dismiss_draft', id }, { person })
+  if (!r.ok) return r.error === 'not_failed' ? 'only a draft Slack refused can be dismissed' : r.error
+  await update($, draftsAtom, list => list.filter(d => d.id !== id))
+  await refreshPane($)
+  return null
+}
+
+async function paneDismissDraft($: EngineInterface, id: string) {
+  const person = await personOp($, 'pane')
+  if (!person) return
+  const why = await dismissDraft($, id, person)
+  if (why !== null) $.ui.toast(`Not dismissed: ${why}`)
+}
+
 async function toggleKey($: EngineInterface, key: string) {
   await update($, expandedAtom, list => (list.includes(key) ? list.filter(k => k !== key) : [...list, key].slice(-50)))
 }
@@ -620,6 +640,7 @@ async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<Ren
   return pane(uiOf($, e), model, {
     toggle: key => void toggleKey($, key),
     dismiss: ref => void paneDismiss($, ref),
+    dismissDraft: id => void paneDismissDraft($, id),
     refresh: () => void refreshPane($),
   })
 }

@@ -1,8 +1,8 @@
-// The pane's drafts (design v2, 8.5, U11, U12): read only. A draft goes into the
+// The pane's drafts (design v2, 8.5, U11, U12). A draft goes into the
 // person's own Slack message box, and once there it is theirs: placed drafts are
 // not shown. One compact row per draft not placed (waiting, blocked or failed)
-// says why; opening it shows the text and why it was held. No send, edit or
-// discard: Tsukumo cannot send, change or remove a draft.
+// says why; opening it shows the text and why it was held. A failed one can be
+// dismissed (15.4). No send, edit or discard: the person does that in Slack.
 
 import type { DraftView } from '../../types'
 import { age, draftChip, draftWaits, notPlaced, oneLine, plainSlack, SLACK } from '../look'
@@ -16,6 +16,7 @@ export type DraftsModel = {
 
 export type DraftsActions = {
   toggle: (key: string) => void
+  dismissDraft: (id: string) => void
 }
 
 export const draftKey = (id: string) => `d-${id}`
@@ -47,6 +48,11 @@ function draftRow(ui: Ui, d: DraftView, model: DraftsModel, act: DraftsActions) 
           {quoted(ui, key, plainSlack(d.text))}
           <Text dimColor wrap="wrap">{`held: ${d.why}`}</Text>
           {d.error ? <Text dimColor wrap="wrap">{`last error: ${d.error}`}</Text> : null}
+          {d.state === 'failed' ? (
+            <Box gap={1}>
+              <Button key={`dismiss-draft-${d.id}`} label="Dismiss" onPress={() => act.dismissDraft(d.id)} />
+            </Box>
+          ) : null}
         </Box>
       ) : null}
     </Box>

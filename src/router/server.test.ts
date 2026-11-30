@@ -194,6 +194,7 @@ describe('person-op secret (9.3, A7, G4)', () => {
       { op: 'release_assistant' },
       { op: 'set_paused', paused: false },
       { op: 'inbox_action', ref, action: 'dismiss' },
+      { op: 'dismiss_draft', id: 'd_FAILED01' },
       { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
       { op: 'set_setting', key: 'idleMinutes', value: 5 },
     ]

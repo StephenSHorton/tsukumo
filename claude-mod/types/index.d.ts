@@ -122,6 +122,7 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
   | { op: 'list_drafts'; state?: DraftState }
+  | { op: 'dismiss_draft'; id: string }
   | { op: 'designate_assistant'; takeOver?: boolean }
   | { op: 'release_assistant' }
   | { op: 'set_paused'; paused: boolean }
@@ -158,6 +159,7 @@ export interface OpResultMap {
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
+  dismiss_draft: DraftView
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }
