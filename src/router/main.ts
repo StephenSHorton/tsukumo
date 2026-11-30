@@ -6,6 +6,7 @@ import pkg from '../../package.json'
 import { ensureHome, request, routerPaths, tsukumoHome, type RouterPaths } from '../ipc/client.ts'
 import { checkEnvFileMode, openTokenStore, type TokenStore } from '../secrets.ts'
 import { checkLiveHome, deployedSha, type HomeGuard } from '../service/app.ts'
+import { settleJournal } from '../service/journal.ts'
 import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } from './log.ts'
 import { startRouterServer } from './server.ts'
 import { acquireLock, endSilentRouter, pidExists, sameRouter, type AcquireResult } from './singleton.ts'
@@ -16,6 +17,8 @@ export const ROUTER_VERSION: string = pkg.version
 
 const PRUNE_EVERY_MS = 60 * 60_000
 const LOCK_CHECK_MS = 30_000
+/** Ready this long, a service shows its version runs (10.4 Cut off). */
+const PROVEN_MS = 60_000
 /** Generous: a busy router judged dead would get a second router beside it. */
 const LIVENESS_TIMEOUT_MS = 5_000
 
@@ -29,6 +32,7 @@ export interface RunRouterOptions {
   /** What the live-home guard sees (10.4); injected in tests. */
   guard?: Omit<HomeGuard, 'home'>
   lockCheckMs?: number
+  provenMs?: number
   startupGraceMs?: number
   heartbeatMs?: number
   silenceMs?: number
@@ -100,6 +104,7 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
 
   let pruneTimer: ReturnType<typeof setInterval> | undefined
   let lockTimer: ReturnType<typeof setInterval> | undefined
+  let provenTimer: ReturnType<typeof setInterval> | undefined
   let resolveDone!: () => void
   const done = new Promise<void>((r) => (resolveDone = r))
   let stopping: Promise<void> | null = null
@@ -108,6 +113,7 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
     stopping ??= (async () => {
       clearInterval(pruneTimer)
       clearInterval(lockTimer)
+      clearInterval(provenTimer)
       try {
         // The engine (adapters, catch-up) stops while the socket still answers
         // /status with our pid: a starter meanwhile sees a live router, not a
@@ -170,6 +176,19 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
     log('error', lock.held() ? 'the socket is gone; stopping' : 'router.lock is no longer ours; stopping')
     void stop()
   }, opts.lockCheckMs ?? LOCK_CHECK_MS)
+
+  if (opts.service && sha) {
+    provenTimer = setInterval(() => {
+      try {
+        const r = settleJournal(opts.home, sha, startedAt, pidExists)
+        if (r === 'wait') return
+        if (r === 'settled') log('info', 'a deploy that was cut off is over; this version runs', { sha })
+      } catch (err) {
+        log('warn', 'could not settle the deploy journal', { err })
+      }
+      clearInterval(provenTimer)
+    }, opts.provenMs ?? PROVEN_MS)
+  }
 
   log('info', 'router started', { pid: process.pid, version: ROUTER_VERSION, ...(sha ? { sha } : {}), service: opts.service ?? false })
   return { done, stop }

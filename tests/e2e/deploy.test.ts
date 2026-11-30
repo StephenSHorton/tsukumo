@@ -292,6 +292,7 @@ describe('deploy (10.4)', () => {
     expect(aside).toHaveLength(1)
     expect(rows(join(app().backups, aside[0]!))).toEqual([{ key: 'mark', value: 'before' }, { key: 'mark2', value: 'migrated' }])
     expect(output()).toContain(aside[0]!)
+    expect(output()).toMatch(/Restored state-\S+ \(made \d{4}-\d\d-\d\d \d\d:\d\d UTC\)/)
     expect(lstatSync(join(t.home, 'state.db')).mode & 0o777).toBe(0o600)
     expect(existsSync(t.paths.lock) && JSON.parse(readFileSync(t.paths.lock, 'utf8')).pid).toBe(launchd.proc!.pid)
   }, 40_000)
@@ -437,6 +438,62 @@ describe('deploy (10.4)', () => {
     expect(await go({ verifyMs: 1_500 })).toBe(false)
     expect(current()).toBe(second)
     expect(dbSchema(t.home)).toBe(SCHEMA_VERSION + 1)
+  }, 60_000)
+
+  test('a version that ran after its deploy was cut off is what a later failure goes back to, though it is down by then', async () => {
+    seedDb()
+    edit('src/router/main.ts', 'const PROVEN_MS = 60_000', 'const PROVEN_MS = 300')
+    commit()
+    expect(await go()).toBe(true)
+    addMigration()
+    const second = commit()
+    const real = fx()
+    let died!: () => void
+    const dead = new Promise<void>((r) => (died = r))
+    void deploy(target, {
+      ...real,
+      sleep: async (ms) => {
+        if (current() !== second || (await probeStatus(t.paths.sock))?.sha !== second) return Bun.sleep(ms)
+        died()
+        return new Promise(() => {})
+      },
+    }, FAST)
+    await dead
+    // The deploy may still be at work: its journal is not the router's to remove.
+    await Bun.sleep(1_000)
+    expect(existsSync(app().journal)).toBe(true)
+    writeFileSync(app().deployLock, '999999')
+    await waitFor(() => !existsSync(app().journal), 5_000)
+    // Later it stops working, and the fix does not start either.
+    await launchd.stop()
+    await waitFor(() => launchd.proc === null, 5_000)
+    edit('src/router/main.ts', 'async function main(): Promise<void> {', 'async function main(): Promise<void> {\n  process.exit(1)')
+    commit()
+    expect(await go({ verifyMs: 1_500 })).toBe(false)
+    expect(current()).toBe(second)
+    expect(await probeStatus(t.paths.sock)).toMatchObject({ sha: second, service: true })
+    expect(rows(join(t.home, 'state.db'))).toEqual([{ key: 'mark', value: 'before' }, { key: 'mark2', value: 'migrated' }])
+    expect(readdirSync(app().backups).filter((n) => n.includes('rolled-back'))).toEqual([])
+  }, 60_000)
+
+  test('a version that only starts does not end the journal', async () => {
+    edit('src/router/main.ts', 'const PROVEN_MS = 60_000', 'const PROVEN_MS = 300')
+    const good = commit()
+    expect(await go()).toBe(true)
+    await launchd.stop()
+    // Left by a deploy of this commit; its router answers 503 while it waits for its tokens.
+    edit('src/router/main.ts', 'loadAdapters: async () => {', 'loadAdapters: async () => {\n        await Bun.sleep(60_000)')
+    const waiting = commit()
+    expect(await go({ verifyMs: 1_500 })).toBe(false)
+    expect(current()).toBe(good)
+    rmSync(app().current)
+    symlinkSync(waiting, app().current)
+    await launchd.stop()
+    writeFileSync(app().journal, JSON.stringify({ sha: waiting, previous: good, schemaBefore: null, started: 1, plist: null }))
+    await launchd.run(['bootstrap', 'gui/501', join(target.agents, 'dev.tsukumo.router.plist')])
+    await waitFor(() => existsSync(t.paths.sock), 5_000)
+    await Bun.sleep(1_000)
+    expect(existsSync(app().journal)).toBe(true)
   }, 60_000)
 
   test('asked to stop: before anything live it just ends; while waiting it rolls back', async () => {

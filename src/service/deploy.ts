@@ -17,6 +17,7 @@ import { takeOver } from '../router/takeover.ts'
 import { BACKUP_RE, fileTime, schemaVersion, soundAt } from '../store/db.ts'
 import { appPaths, type AppPaths } from './app.ts'
 import { ASSISTANT_FILES, templateMatches } from './assistant-files.ts'
+import { readJournal, type Journal } from './journal.ts'
 import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
 
 export const KEEP_VERSIONS = 3
@@ -132,38 +133,20 @@ async function schemaOf(c: Ctx, sha: string): Promise<number> {
 
 interface Plan { sha: string; ref: string; schema: number; schemaBefore: number | null; previous: string | null }
 
-/** What a rollback goes back to. Written before anything live changes, removed when the deploy or its rollback is done. */
-interface Journal {
-  sha: string
-  previous: string | null
-  schemaBefore: number | null
-  started: number
-  /** The plist there was, or null. */
-  plist: string | null
-}
-
-function readJournal(c: Ctx): Journal | null {
-  try {
-    const j = JSON.parse(readFileSync(c.app.journal, 'utf8')) as Journal
-    return SHA.test(j.sha) && typeof j.started === 'number' ? j : null
-  } catch {
-    return null
-  }
-}
-
 function readPlist(c: Ctx): string | null {
   return existsSync(c.plist) ? readFileSync(c.plist, 'utf8') : null
 }
 
 /**
  * The point a failure of this deploy goes back to. An earlier deploy that was
- * cut off, or whose rollback failed, did not prove its version: unless that
- * runs now, its own starting point still counts, not what it left behind.
+ * cut off, or whose rollback failed, did not prove its version: its own starting
+ * point still counts, not what it left behind. Unless that version runs now;
+ * one that ran since has removed the journal itself (journal.ts).
  */
 async function baseline(c: Ctx, p: Plan): Promise<Journal> {
-  const left = readJournal(c)
+  const left = readJournal(c.t.home)
   if (left && !(await steady(c, left.sha))) {
-    c.fx.say(`An earlier deploy of ${left.sha.slice(0, SHORT)} did not finish; if this one fails, ${left.previous ? `${left.previous.slice(0, SHORT)} is what comes back` : 'the service is removed'}`)
+    c.fx.say(`An earlier deploy of ${left.sha.slice(0, SHORT)}, begun ${new Date(left.started).toISOString()}, did not finish; if this one fails, ${left.previous ? `${left.previous.slice(0, SHORT)} is what comes back` : 'the service is removed'}`)
     return { ...left, sha: p.sha }
   }
   return { sha: p.sha, previous: p.previous, schemaBefore: p.schemaBefore, started: c.fx.now(), plist: readPlist(c) }
@@ -329,6 +312,11 @@ async function steady(c: Ctx, sha: string): Promise<boolean> {
 
 const quiet: Logger = () => {}
 
+/** When a backup was made, readable, from its name. */
+function backupTime(name: string): string {
+  return name.replace(/^state-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d).*$/, '$1-$2-$3 $4:$5 UTC')
+}
+
 function newestBackup(c: Ctx, from: number, since: number): string | null {
   const names = existsSync(c.app.backups) ? readdirSync(c.app.backups) : []
   const mine = names.filter((n) => {
@@ -391,7 +379,7 @@ async function putBack(c: Ctx, j: Journal): Promise<void> {
           + `state.db was left as it is and the service is not loaded; deploy a commit that knows schema ${schemaNow}`)
       }
       const aside = restore(c.t.home, backup, j.schemaBefore, c.fx.now())
-      say(`Restored ${backup}. The migrated database, with anything recorded since, is kept at ${aside}`)
+      say(`Restored ${backup} (made ${backupTime(backup)}). The migrated database, with anything recorded since, is kept at ${aside}`)
       schemaNow = j.schemaBefore
     }
     const knows = j.previous ? readDeployed(c, j.previous)?.schema : undefined
@@ -498,7 +486,7 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
   const c = context(t, fx, o)
   let p = await makePlan(c)
   const short = p.sha.slice(0, SHORT)
-  if (readJournal(c)) fx.say(`An earlier deploy did not finish (${c.app.journal}); a failure of this one goes back to where that one began`)
+  if (readJournal(c.t.home)) fx.say(`An earlier deploy did not finish (${c.app.journal}); a failure of this one goes back to where that one began`)
   const migrates = p.schemaBefore !== null && p.schema > p.schemaBefore
   fx.say(`Deploy ${short} (${p.ref}) to ${c.app.app}; live now: ${p.previous?.slice(0, SHORT) ?? 'nothing deployed'}`)
   if (migrates) fx.say(`state.db goes from schema ${p.schemaBefore} to ${p.schema}; the router backs it up to ${c.app.backups} first`)
