@@ -1,0 +1,454 @@
+// Deploy, roll back and uninstall the live router (design v2, 10.4). Installs a
+// committed ref into $TSUKUMO_HOME/app/<sha> and runs the LaunchAgent from it.
+// Every effect on git, launchd and other processes is injected; files are only
+// touched under the home and the LaunchAgents folder it is given.
+
+import { Database } from 'bun:sqlite'
+import {
+  chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs'
+import { basename, join } from 'node:path'
+import { ensureHome, probeStatus, request, routerPaths, type RouterPaths } from '../ipc/client.ts'
+import { probeRouter } from '../router/main.ts'
+import type { Logger } from '../router/log.ts'
+import { takeOver } from '../router/takeover.ts'
+import { BACKUP_RE, fileTime, schemaVersion } from '../store/db.ts'
+import { appPaths, type AppPaths } from './app.ts'
+import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
+
+export const KEEP_VERSIONS = 3
+export const KEEP_BACKUPS = 5
+
+export class DeployError extends Error {}
+
+/** A command with its arguments, run in `cwd`; output is stdout, plus stderr when it failed. */
+export type Run = (argv: string[], cwd: string) => Promise<{ code: number; output: string }>
+
+export interface DeployEffects {
+  run: Run
+  launchctl: Launchctl
+  kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
+  pidExists: (pid: number) => boolean
+  say: (text: string) => void
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+}
+
+export interface DeployTarget {
+  home: string
+  /** The git checkout deployed from. */
+  repo: string
+  userHome: string
+  /** `~/Library/LaunchAgents`. */
+  agents: string
+  uid: number
+  pid: number
+  platform: string
+  /** Absolute path of the bun the service runs. */
+  bun: string
+  tokenStore?: string
+}
+
+export interface DeployOptions {
+  ref?: string
+  allowDirty?: boolean
+  dryRun?: boolean
+  /** Waits, shortened in tests. */
+  verifyMs?: number
+  settleMs?: number
+  pollMs?: number
+  bootstrapMs?: number
+  unloadMs?: number
+  lockMs?: number
+}
+
+interface Deployed { sha: string; ref: string; installedAt: number; schema: number }
+
+const SHA = /^[0-9a-f]{40}$/
+const SHORT = 7
+
+interface Ctx { t: DeployTarget; fx: DeployEffects; o: DeployOptions; app: AppPaths; paths: RouterPaths; plist: string }
+
+function context(t: DeployTarget, fx: DeployEffects, o: DeployOptions): Ctx {
+  return { t, fx, o, app: appPaths(t.home), paths: routerPaths(t.home), plist: join(t.agents, `${SERVICE_LABEL}.plist`) }
+}
+
+// ---------- checks (read only) ----------
+
+async function git(c: Ctx, ...args: string[]): Promise<string> {
+  const r = await c.fx.run(['git', '-C', c.t.repo, ...args], c.t.repo)
+  if (r.code !== 0) throw new DeployError(`git ${args[0]} failed: ${r.output.trim()}`)
+  return r.output.trim()
+}
+
+/** One service per machine: a plist of another home is not ours to replace. */
+function checkPlistOwner(c: Ctx): void {
+  if (!existsSync(c.plist)) return
+  const owner = plistHome(readFileSync(c.plist, 'utf8'))
+  if (owner !== c.t.home) {
+    throw new DeployError(`${c.plist} belongs to ${owner ?? 'something else'}, not to ${c.t.home}; uninstall it with that TSUKUMO_HOME first`)
+  }
+}
+
+/** state.db's schema, or null with no file. */
+export function dbSchema(home: string): number | null {
+  const path = join(home, 'state.db')
+  if (!existsSync(path)) return null
+  const db = new Database(path, { readonly: true })
+  try {
+    return schemaVersion(db)
+  } finally {
+    db.close()
+  }
+}
+
+/** The highest migration number in a commit. */
+async function schemaOf(c: Ctx, sha: string): Promise<number> {
+  const names = await git(c, 'ls-tree', '--name-only', `${sha}:src/store/migrations`)
+  return Math.max(0, ...names.split('\n').map((n) => Number(/^(\d{3})_.*\.sql$/.exec(n)?.[1] ?? 0)))
+}
+
+interface Plan { sha: string; ref: string; schema: number; schemaBefore: number | null; previous: string | null }
+
+async function makePlan(c: Ctx): Promise<Plan> {
+  if (c.t.platform !== 'darwin') throw new DeployError('the service is a macOS LaunchAgent; deploy needs macOS')
+  checkPlistOwner(c)
+  const ref = c.o.ref ?? 'HEAD'
+  if (ref.startsWith('-')) throw new DeployError(`not a ref: ${ref}`)
+  const dirty = await git(c, 'status', '--porcelain')
+  if (dirty && !c.o.allowDirty) {
+    throw new DeployError('the tree has uncommitted changes, which would not be installed; commit them, or pass --allow-dirty to deploy the commit as it is')
+  }
+  const sha = await git(c, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`)
+  if (!SHA.test(sha)) throw new DeployError(`${ref} is not a commit`)
+  const has = await c.fx.run(['git', '-C', c.t.repo, 'cat-file', '-e', `${sha}:src/router/takeover.ts`], c.t.repo)
+  if (has.code !== 0) throw new DeployError(`${sha.slice(0, SHORT)} predates the service; it cannot run under launchd`)
+  const schema = await schemaOf(c, sha)
+  const schemaBefore = dbSchema(c.t.home)
+  if (schemaBefore !== null && schema < schemaBefore) {
+    throw new DeployError(`${sha.slice(0, SHORT)} knows schema ${schema}, state.db has ${schemaBefore}; it could not open it`)
+  }
+  return { sha, ref, schema, schemaBefore, previous: currentSha(c) }
+}
+
+/** The installed copy `current` points at, or null. */
+function currentSha(c: Ctx): string | null {
+  try {
+    const sha = basename(readlinkSync(c.app.current))
+    return SHA.test(sha) && readDeployed(c, sha) ? sha : null
+  } catch {
+    return null
+  }
+}
+
+function readDeployed(c: Ctx, name: string): Deployed | null {
+  try {
+    const d = JSON.parse(readFileSync(join(c.app.app, name, 'deployed.json'), 'utf8')) as Deployed
+    return d.sha === name ? d : null
+  } catch {
+    return null
+  }
+}
+
+// ---------- install ----------
+
+async function install(c: Ctx, p: Plan): Promise<void> {
+  const target = join(c.app.app, p.sha)
+  if (readDeployed(c, p.sha)) {
+    c.fx.say(`Already installed: ${target}`)
+    return
+  }
+  rmSync(target, { recursive: true, force: true })
+  const staging = join(c.app.app, `.install-${p.sha.slice(0, SHORT)}`)
+  rmSync(staging, { recursive: true, force: true })
+  mkdirSync(staging, { recursive: true, mode: 0o700 })
+  const tar = `${staging}.tar`
+  try {
+    await git(c, 'archive', '--format=tar', '-o', tar, p.sha)
+    await must(c, ['/usr/bin/tar', '-xf', tar, '-C', staging], staging)
+    await must(c, [c.t.bun, 'install', '--frozen-lockfile'], staging)
+    const record: Deployed = { sha: p.sha, ref: p.ref, installedAt: c.fx.now(), schema: p.schema }
+    writeFileSync(join(staging, 'deployed.json'), JSON.stringify(record) + '\n')
+    renameSync(staging, target)
+  } finally {
+    rmSync(tar, { force: true })
+    rmSync(staging, { recursive: true, force: true })
+  }
+  c.fx.say(`Installed ${target}`)
+}
+
+async function must(c: Ctx, argv: string[], cwd: string): Promise<void> {
+  const r = await c.fx.run(argv, cwd)
+  if (r.code !== 0) throw new DeployError(`${basename(argv[0]!)} ${argv[1]} failed: ${r.output.trim()}`)
+}
+
+/** Points `current` at a copy in one rename; null removes it. */
+function flip(c: Ctx, sha: string | null): void {
+  if (sha === null) {
+    rmSync(c.app.current, { force: true })
+    return
+  }
+  const tmp = `${c.app.current}.new`
+  rmSync(tmp, { force: true })
+  symlinkSync(sha, tmp)
+  renameSync(tmp, c.app.current)
+}
+
+function writeAtomic(path: string, text: string): void {
+  writeFileSync(`${path}.new`, text)
+  renameSync(`${path}.new`, path)
+}
+
+// ---------- launchd ----------
+
+const loaded = async (c: Ctx): Promise<boolean> => (await c.fx.launchctl(['print', serviceTarget(c.t.uid)])).code === 0
+
+function writeService(c: Ctx): void {
+  mkdirSync(c.t.agents, { recursive: true })
+  const { home, userHome, bun, tokenStore } = c.t
+  writeAtomic(c.plist, plistFor({ home, userHome, bun, errLog: c.paths.err, ...(tokenStore ? { tokenStore } : {}) }))
+  writeAtomic(c.app.marker, JSON.stringify({ label: SERVICE_LABEL }) + '\n')
+}
+
+function removeService(c: Ctx): void {
+  rmSync(c.plist, { force: true })
+  rmSync(c.app.marker, { force: true })
+}
+
+/** Unloads the service (a graceful stop) and waits until launchd has let go of it. */
+async function unload(c: Ctx): Promise<void> {
+  if (!(await loaded(c))) return
+  const r = await c.fx.launchctl(['bootout', serviceTarget(c.t.uid)])
+  const until = c.fx.now() + (c.o.unloadMs ?? 40_000)
+  while (await loaded(c)) {
+    if (c.fx.now() >= until) throw new DeployError(`launchctl bootout did not unload the service: ${r.output || `exit ${r.code}`}`)
+    await c.fx.sleep(c.o.pollMs ?? 200)
+  }
+}
+
+async function load(c: Ctx): Promise<void> {
+  // A label the person disabled once stays disabled until enabled; harmless otherwise.
+  await c.fx.launchctl(['enable', serviceTarget(c.t.uid)])
+  const until = c.fx.now() + (c.o.bootstrapMs ?? 10_000)
+  for (;;) {
+    const r = await c.fx.launchctl(['bootstrap', guiDomain(c.t.uid), c.plist])
+    if (r.code === 0) return
+    // launchd can still be removing the old instance just after a bootout.
+    if (c.fx.now() >= until) throw new DeployError(`launchctl bootstrap failed: ${r.output || `exit ${r.code}`}`)
+    await c.fx.sleep(c.o.pollMs ?? 200)
+  }
+}
+
+/** The service answers as this copy, and still does, with the same pid, a moment later. */
+async function verify(c: Ctx, sha: string): Promise<boolean> {
+  const until = c.fx.now() + (c.o.verifyMs ?? 90_000)
+  while (c.fx.now() < until) {
+    const first = await probeStatus(c.paths.sock)
+    if (first?.sha === sha && first.service) {
+      await c.fx.sleep(c.o.settleMs ?? 3_000)
+      const again = await probeStatus(c.paths.sock)
+      if (again?.sha === sha && again.service && again.pid === first.pid) return true
+    }
+    await c.fx.sleep(c.o.pollMs ?? 200)
+  }
+  return false
+}
+
+// ---------- rollback ----------
+
+const quiet: Logger = () => {}
+
+function newestBackup(c: Ctx, from: number, since: number): string | null {
+  const names = existsSync(c.app.backups) ? readdirSync(c.app.backups) : []
+  const mine = names.filter((n) => {
+    const m = BACKUP_RE.exec(n)
+    return m !== null && Number(m[2]) === from && m[1]! >= fileTime(since)
+  })
+  return mine.sort().at(-1) ?? null
+}
+
+/** Puts this deploy's backup in place of a migrated state.db, which is set aside, never deleted. */
+function restore(c: Ctx, backup: string, schemaBefore: number): string {
+  const db = join(c.t.home, 'state.db')
+  const from = join(c.app.backups, backup)
+  const check = new Database(from, { readonly: true })
+  try {
+    const ok = check.query<{ quick_check: string }, []>('PRAGMA quick_check').get()?.quick_check === 'ok'
+    if (!ok || schemaVersion(check) !== schemaBefore) throw new DeployError(`the backup ${from} is not sound`)
+  } finally {
+    check.close()
+  }
+  const tmp = `${db}.restoring`
+  copyFileSync(from, tmp)
+  chmodSync(tmp, 0o600)
+  const aside = join(c.app.backups, `state-rolled-back-${fileTime(c.fx.now())}.db`)
+  // A WAL left beside the restored file would be replayed into it.
+  for (const tail of ['-wal', '-shm', '']) if (existsSync(db + tail)) renameSync(db + tail, aside + tail)
+  renameSync(tmp, db)
+  return aside
+}
+
+async function rollback(c: Ctx, p: Plan, started: number, why: string): Promise<void> {
+  const { say } = c.fx
+  say(`Deploy of ${p.sha.slice(0, SHORT)} failed: ${why}`)
+  say(p.previous ? `Rolling back to ${p.previous.slice(0, SHORT)}` : 'Nothing was deployed before; removing the service')
+  flip(c, p.previous)
+  await unload(c)
+  // No router may start while the database is looked at: deploy holds the lock itself.
+  const lock = await takeOver({
+    paths: c.paths, pid: c.t.pid, now: c.fx.now, log: quiet, deadline: c.fx.now() + (c.o.lockMs ?? 60_000),
+    probe: () => probeRouter(c.paths.sock), pidExists: c.fx.pidExists, kill: c.fx.kill,
+    askStop: async () => void (await request(c.paths.sock, 'POST', '/stop', undefined, AbortSignal.timeout(5_000))),
+  })
+  if (!lock) throw new DeployError('a router would not stop, so the database was not checked; the service is not loaded. Stop it, then run bun run deploy again')
+  try {
+    const schemaNow = dbSchema(c.t.home)
+    if (p.schemaBefore !== null && schemaNow !== null && schemaNow > p.schemaBefore) {
+      const backup = newestBackup(c, p.schemaBefore, started)
+      if (!backup) {
+        throw new DeployError(`state.db is at schema ${schemaNow} and there is no backup from this deploy, so the previous version could not open it. `
+          + `state.db was left as it is and the service is not loaded; a copy that knows schema ${schemaNow} can open it`)
+      }
+      const aside = restore(c, backup, p.schemaBefore)
+      say(`Restored ${backup}. The migrated database, with anything recorded since, is kept at ${aside}`)
+    }
+  } finally {
+    lock.release()
+  }
+  if (!p.previous) {
+    removeService(c)
+    say('Routers start on demand again.')
+    return
+  }
+  await load(c)
+  if (!(await verify(c, p.previous))) throw new DeployError(`${p.previous.slice(0, SHORT)} did not answer after the rollback; see ${c.paths.log} and ${c.paths.err}`)
+  say(`${p.previous.slice(0, SHORT)} is running again.`)
+}
+
+// ---------- prune ----------
+
+/** Removes old copies and backups; never `current`, the copy before it, or a database set aside. */
+export function prune(home: string, previous: string | null): string[] {
+  const app = appPaths(home)
+  const removed: string[] = []
+  const drop = (path: string): void => {
+    rmSync(path, { recursive: true, force: true })
+    removed.push(path)
+  }
+  let current = ''
+  try {
+    current = basename(readlinkSync(app.current))
+  } catch {
+    // nothing deployed
+  }
+  const installedAt = (name: string): number => {
+    try {
+      return (JSON.parse(readFileSync(join(app.app, name, 'deployed.json'), 'utf8')) as Deployed).installedAt
+    } catch {
+      return 0
+    }
+  }
+  const copies = readdirSync(app.app).filter((n) => SHA.test(n)).sort((a, b) => installedAt(b) - installedAt(a))
+  const keep = new Set([current, ...(previous ? [previous] : [])])
+  for (const name of copies) if (keep.size < KEEP_VERSIONS) keep.add(name)
+  for (const name of copies) if (!keep.has(name)) drop(join(app.app, name))
+  const backups = existsSync(app.backups) ? readdirSync(app.backups).filter((n) => BACKUP_RE.test(n)).sort() : []
+  for (const name of backups.slice(0, -KEEP_BACKUPS)) drop(join(app.backups, name))
+  return removed
+}
+
+// ---------- the commands ----------
+
+function lockDeploy(c: Ctx): () => void {
+  ensureHome(c.t.home)
+  mkdirSync(c.app.app, { recursive: true, mode: 0o700 })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(c.app.deployLock, String(c.t.pid), { flag: 'wx' })
+      return () => rmSync(c.app.deployLock, { force: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      const pid = Number(readFileSync(c.app.deployLock, 'utf8'))
+      if (pid > 0 && c.fx.pidExists(pid)) throw new DeployError(`another deploy is running (pid ${pid})`)
+      unlinkSync(c.app.deployLock)
+    }
+  }
+  throw new DeployError('another deploy is running')
+}
+
+/** True when the new version runs; false when it failed and was rolled back. Throws DeployError otherwise. */
+export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOptions = {}): Promise<boolean> {
+  const c = context(t, fx, o)
+  let p = await makePlan(c)
+  const short = p.sha.slice(0, SHORT)
+  const migrates = p.schemaBefore !== null && p.schema > p.schemaBefore
+  fx.say(`Deploy ${short} (${p.ref}) to ${c.app.app}; live now: ${p.previous?.slice(0, SHORT) ?? 'nothing deployed'}`)
+  if (migrates) fx.say(`state.db goes from schema ${p.schemaBefore} to ${p.schema}; the router backs it up to ${c.app.backups} first`)
+  if (o.dryRun) {
+    fx.say([
+      'Dry run, nothing changed. It would:',
+      `  install ${join(c.app.app, p.sha)} (git archive, bun install --frozen-lockfile)`,
+      `  write ${c.plist} and ${c.app.marker}, then unload ${SERVICE_LABEL} if it is loaded`,
+      `  point ${c.app.current} at ${p.sha}, then load ${SERVICE_LABEL}, which takes over from any router running now`,
+      `  wait until the router answers as ${short}, else roll back`,
+    ].join('\n'))
+    return true
+  }
+  const unlock = lockDeploy(c)
+  try {
+    // What another deploy changed until we had the lock.
+    p = await makePlan(c)
+    await install(c, p)
+    const started = fx.now()
+    let failure: string | null = null
+    try {
+      writeService(c)
+      await unload(c)
+      flip(c, p.sha)
+      await load(c)
+      if (!(await verify(c, p.sha))) failure = `the router did not answer as ${short}; see ${c.paths.log} and ${c.paths.err}`
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err)
+    }
+    if (failure !== null) {
+      if (p.previous === p.sha) {
+        throw new DeployError(`${failure}. ${short} was already the live version, so there is nothing to roll back to; it stays installed`)
+      }
+      await rollback(c, p, started, failure)
+      return false
+    }
+    for (const path of prune(t.home, p.previous)) fx.say(`Removed ${path}`)
+    fx.say([
+      `${short} is running as ${SERVICE_LABEL}.`,
+      'Claude Code loads the plugin from (set it in ~/.claude/settings.json yourself; deploy does not edit it):',
+      `  CLAUDE_CODE_PLUGIN_DIRS=${join(c.app.current, 'claude-mod')}`,
+      'Sessions open now keep their plugin until they reload plugins or restart.',
+    ].join('\n'))
+    return true
+  } finally {
+    unlock()
+  }
+}
+
+export async function uninstall(t: DeployTarget, fx: DeployEffects, o: DeployOptions = {}): Promise<void> {
+  const c = context(t, fx, o)
+  checkPlistOwner(c)
+  if (!existsSync(c.plist) && !existsSync(c.app.marker)) {
+    fx.say('The service is not installed for this home.')
+    return
+  }
+  if (o.dryRun) {
+    fx.say(`Dry run, nothing changed. It would unload ${SERVICE_LABEL} and remove ${c.plist} and ${c.app.marker}; the copies, state.db and the backups stay`)
+    return
+  }
+  const unlock = lockDeploy(c)
+  try {
+    // Marker and plist last: while launchd still has the service, clients must not spawn beside it.
+    await unload(c)
+    removeService(c)
+  } finally {
+    unlock()
+  }
+  fx.say('Service removed. Routers start on demand; the copies, state.db and the backups stay.')
+}

@@ -194,6 +194,8 @@ describe('assistant folder', () => {
     const deny: string[] = settings.permissions.deny
     expect(deny).toContain(`Read(/${home}/.env)`)
     expect(deny).toContain(`Read(/${home}/state.db*)`)
+    expect(deny).toContain(`Read(/${home}/backups/**)`)
+    expect(deny).toContain(`Edit(/${home}/app/**)`)
     expect(deny).toContain(`Read(/${home}/router.sock)`)
     expect(deny).toContain(`Bash(*${home}/.env*)`)
     expect(deny).toContain('Bash(*src/cli/call.ts*)')
@@ -233,7 +235,8 @@ describe('runSetup', () => {
     expect(readFileSync(join(home, '.env'), 'utf8')).toContain(`SLACK_USER_TOKEN_T0123ABCD=${TOKENS.userToken}`)
     expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
     const output = io.said.join('\n')
-    expect(output).toContain(`"CLAUDE_CODE_PLUGIN_DIRS": "${join(CHECKOUT, 'claude-mod')}"`)
+    expect(output).toContain(`"CLAUDE_CODE_PLUGIN_DIRS": "${join(home, 'app/current/claude-mod')}"`)
+    expect(output).toContain('bun run deploy')
     expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)
     expect(output).not.toContain(TOKENS.appToken)
     expect(output).not.toContain(TOKENS.userToken)

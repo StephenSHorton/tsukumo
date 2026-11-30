@@ -252,12 +252,14 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
   for (const path of written) io.say(`Wrote ${path}`)
   for (const path of kept) io.say(`Kept your ${path}`)
 
-  const pluginEnv = { env: { CLAUDE_CODE_PLUGIN_DIRS: join(checkout, 'claude-mod'), CLAUDE_CODE_PLUGIN_DIR_WATCH: '1' } }
+  const pluginEnv = { env: { CLAUDE_CODE_PLUGIN_DIRS: join(tsukumoHome, 'app', 'current', 'claude-mod') } }
   const otherSessions = { permissions: { deny: denyRulesFor(tsukumoHome, checkout) } }
   io.say(
     [
       '',
-      'Load the Claude Code plugin: merge this into ~/.claude/settings.json (setup does not edit it):',
+      `Install the router as a login service (macOS): bun run deploy (elsewhere it starts on demand; load the plugin from ${join(checkout, 'claude-mod')} below)`,
+      '',
+      'Then load the Claude Code plugin: merge this into ~/.claude/settings.json (setup does not edit it):',
       JSON.stringify(pluginEnv, null, 2),
       '',
       'Optional: the same deny rules for your other sessions (the assistant folder has them already):',
