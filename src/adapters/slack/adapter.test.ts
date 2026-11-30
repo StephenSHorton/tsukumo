@@ -409,6 +409,31 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(await texts(adapter.replies(msgRef(CHANNEL, root), { oldest: root, limit: 3 }))).toEqual(['m1', 'm3', 'm5'])
   })
 
+  test('without `oldest`, a channel of join lines is read a few full pages back, not to its beginning; with it, to the end', async () => {
+    // 10 pages, newest first: join lines only, but for one message on the second page and one on the last.
+    const asked: Record<string, string>[] = []
+    const { adapter } = await started((a) => a.on('conversations.history', (p) => {
+      asked.push(p)
+      const n = Number(p.cursor ?? 0)
+      const ts = (i: number) => `${1700001000 - n}.${String(900000 - i)}`
+      const text = n === 1 ? 'recent' : n === 9 ? 'first' : null
+      const messages = [
+        ...Array.from({ length: 5 }, (_, i) => ({ ts: ts(i), user: OTHER, text: 'joined', subtype: 'channel_join' })),
+        ...(text ? [{ ts: ts(9), user: OTHER, text }] : []),
+      ]
+      return { ok: true, messages, response_metadata: { next_cursor: n < 9 ? String(n + 1) : '' } }
+    }))
+    const texts = async (it: AsyncIterable<ChatMessage>) => (await collect(it)).map((m) => m.text)
+    expect(await texts(adapter.history(conv(CHANNEL), { limit: 20 }))).toEqual(['recent'])
+    expect(asked.map((p) => p.limit)).toEqual(['200', '200', '200'])
+    asked.length = 0
+    expect(await texts(adapter.history(conv(CHANNEL), { limit: 1 }))).toEqual(['recent'])
+    expect(asked).toHaveLength(2)
+    asked.length = 0
+    expect(await texts(adapter.history(conv(CHANNEL), { oldest: '1700000000.000000', limit: 20 }))).toEqual(['first', 'recent'])
+    expect(asked).toHaveLength(10)
+  })
+
   test('catchUp cut at limit keeps no reply newer than the last top-level message read', async () => {
     const { adapter } = await started((a) => a
       .on('conversations.history', { ok: true, messages: [

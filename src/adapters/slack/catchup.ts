@@ -7,6 +7,8 @@ import { Invalid } from '../adapter.ts'
 import { SlackApiError, type SlackWeb } from './web.ts'
 
 const PAGE = 200
+/** Pages of a newest-first read: a channel of join lines must not be paged to its beginning on each wake. */
+const RECENT_MAX_PAGES = 3
 export const POST_METADATA_TYPE = 'tsukumo_post'
 
 interface Page { messages?: RawMessage[]; channels?: RawChannel[]; response_metadata?: { next_cursor?: string } }
@@ -31,14 +33,15 @@ const byTs = (a: RawMessage, b: RawMessage) => ((a.ts ?? '') < (b.ts ?? '') ? -1
 /**
  * Top-level messages (and thread broadcasts) of a conversation, oldest first.
  * With `oldest` (exclusive): the first `limit` after it, so a caller can page
- * forward from the last one. Without: the newest `limit`. System lines are
- * left out before the cut: a full page then always comes back full, and a
- * caller does not take one short by a join line for the last.
+ * forward from the last one; system lines are left out before the cut, so it
+ * is short only when it is the last. Without: the newest `limit` of the last
+ * RECENT_MAX_PAGES pages, so a short answer proves nothing.
  */
 export async function historyRaw(web: SlackWeb, token: string, channel: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
-  const params = { channel, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
+  const params = { channel, oldest: opts.oldest, limit: PAGE, include_all_metadata: true }
+  let pages = 0
   // Slack pages newest first, so reading forward from `oldest` needs every page.
-  const enough = (n: number) => opts.oldest === undefined && n >= opts.limit
+  const enough = (n: number) => opts.oldest === undefined && (n >= opts.limit || ++pages >= RECENT_MAX_PAGES)
   const pick = (p: Page) => (p.messages ?? []).filter(isReadable)
   const all = (await readPages(web, token, 'conversations.history', params, enough, pick)) as RawMessage[]
   all.sort(byTs)
