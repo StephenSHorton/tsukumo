@@ -227,6 +227,16 @@ describe('loadSlackAdapters when the Keychain asks and nobody answers (4.3 No to
     expect(lines.join('')).not.toContain('bun run setup')
   })
 
+  test('the limit is on every read: the list and the app token too', async () => {
+    const started = Date.now()
+    const app = keychain((a) => (a.startsWith('slack-app-token') ? 'stuck' : 'now'))
+    expect(await loadSlackAdapters(app.store, memoryLog().log, 600)).toEqual([])
+    const seen: (AbortSignal | undefined)[] = []
+    await loadSlackAdapters({ ...app.store, slackTeams: async (signal) => (seen.push(signal), []) }, memoryLog().log, 600)
+    expect(seen[0]).toBeInstanceOf(AbortSignal)
+    expect(Date.now() - started).toBeLessThan(4_000)
+  })
+
   test('a slow answer uses up the time of the next; what was read in time is loaded', async () => {
     const { store, asked } = keychain((a) => (a.endsWith('T0123ABCD') ? 'slow' : 'stuck'))
     const { log } = memoryLog()
