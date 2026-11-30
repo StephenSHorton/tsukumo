@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
 import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
+import { pluginCommands } from '../service/app.ts'
 import {
   type Fetch,
   type RunCommand,
@@ -247,7 +248,8 @@ describe('runSetup', () => {
     expect(readFileSync(join(home, '.env'), 'utf8')).toContain(`SLACK_USER_TOKEN_T0123ABCD=${TOKENS.userToken}`)
     expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
     const output = io.said.join('\n')
-    expect(output).toContain(`"CLAUDE_CODE_PLUGIN_DIRS": "${join(home, 'app/current/claude-mod')}"`)
+    for (const line of pluginCommands(join(home, 'app/current'))) expect(output).toContain(line)
+    expect(output).not.toContain('CLAUDE_CODE_PLUGIN_DIR')
     expect(output).toContain('bun run deploy')
     expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)
     expect(output).not.toContain(TOKENS.appToken)

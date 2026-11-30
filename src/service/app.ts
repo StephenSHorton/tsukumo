@@ -36,6 +36,12 @@ export function appPaths(home: string): AppPaths {
   }
 }
 
+/** The commands that install the plugin from the deployed copy, once (10.4). The person runs them: they write `~/.claude`. */
+export function pluginCommands(marketplace: string): string[] {
+  const path = /^[\w@%+=:,./-]+$/.test(marketplace) ? marketplace : `'${marketplace.replaceAll("'", "'\\''")}'`
+  return [`claude plugin marketplace add ${path}`, 'claude plugin install tsukumo@tsukumo']
+}
+
 /** The real path of `path`, resolving as much of it as exists. */
 export function realPath(path: string): string {
   const abs = resolve(path)

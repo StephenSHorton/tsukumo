@@ -10,7 +10,7 @@
     "tsukumoDir": {
       "type": "string",
       "title": "Tsukumo copy",
-      "description": "Folder the tools run from, holding Tsukumo's package.json (~ is allowed). Empty means the deployed copy, ~/.tsukumo/app/current, or ~/projects/tsukumo when nothing is deployed.",
+      "description": "Folder the tools run from, holding Tsukumo's package.json (~ is allowed). Empty means the deployed copy, ~/.tsukumo/app/current; when nothing is deployed, the checkout this plugin is in, else ~/projects/tsukumo.",
       "default": ""
     },
     "bunPath": {

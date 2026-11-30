@@ -66,10 +66,12 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    bun run deploy
    ```
    It copies the current commit to `~/.tsukumo/app/<sha>`, starts it with launchd (label `dev.tsukumo.router`) and waits until it answers. It starts at login and comes back after a crash. Run it again to update; if the new version does not come up, the old one is put back. `--dry-run` shows what it would do, `--uninstall` removes the service. Details: design [10.4](docs/design/v2.md).
-4. **Load the plugin.** Merge the line deploy prints into `~/.claude/settings.json`:
-   ```json
-   { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/.tsukumo/app/current/claude-mod" } }
+4. **Install the plugin** from the deployed copy, once:
+   ```sh
+   claude plugin marketplace add ~/.tsukumo/app/current
+   claude plugin install tsukumo@tsukumo
    ```
+   It loads in place, so new sessions get each later deploy with nothing more to run.
 5. **Start the assistant.**
    ```sh
    cd ~/.tsukumo/assistant && claude

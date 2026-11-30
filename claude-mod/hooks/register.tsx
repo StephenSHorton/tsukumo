@@ -100,13 +100,25 @@ function expandHome(path: string, home: string): string {
 /** The copy call.ts and attach.ts run from: the option, else the deployed one (10.4), else a checkout. */
 async function copyDir($: EngineInterface, home: string): Promise<string> {
   if (options.tsukumoDir) return expandHome(String(options.tsukumoDir), home)
-  const deployed = expandHome('~/.tsukumo/app/current', home)
-  try {
-    if (await $.fs.exists(`${deployed}/package.json`)) return deployed
-  } catch (err) {
-    debug($, `could not look for ${deployed}: ${errText(err)}`)
-  }
+  const deployed = `${await tsukumoHome($, home)}/app/current`
+  if (await isCopy($, deployed)) return deployed
+  // Loaded in place from a checkout (a directory marketplace, --plugin-dir): the plugin's parent is that checkout.
+  const checkout = String((await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT ?? '').replace(/\/[^/]+\/?$/, '')
+  if (checkout && (await isCopy($, checkout))) return checkout
   return expandHome('~/projects/tsukumo', home)
+}
+
+async function tsukumoHome($: EngineInterface, home: string): Promise<string> {
+  return (await $.env.get('TSUKUMO_HOME')) || expandHome('~/.tsukumo', home)
+}
+
+async function isCopy($: EngineInterface, dir: string): Promise<boolean> {
+  try {
+    return (await $.fs.exists(`${dir}/package.json`)) && (await $.fs.exists(`${dir}/src/cli/call.ts`))
+  } catch (err) {
+    debug($, `could not look for ${dir}: ${errText(err)}`)
+    return false
+  }
 }
 
 async function paths($: EngineInterface): Promise<{ dir: string; bun: string; assistantDir: string }> {
@@ -754,7 +766,7 @@ async function attachIfFree($: EngineInterface, status: RouterStatus) {
 }
 
 async function askStatus($: EngineInterface): Promise<RouterStatus | 'down' | 'unknown'> {
-  const base = (await $.env.get('TSUKUMO_HOME')) || expandHome('~/.tsukumo', (await $.env.get('HOME')) ?? '')
+  const base = await tsukumoHome($, (await $.env.get('HOME')) ?? '')
   try {
     const ran = await $.process.run(['/usr/bin/curl', '-s', '--max-time', '2', '--unix-socket', `${base}/router.sock`, 'http://router/status'], { timeoutMs: 5_000 })
     const answer = readStatus(ran.exitCode, ran.stdout)

@@ -102,6 +102,7 @@ export const SETUP_TEXT = [
   'In a terminal, from the Tsukumo checkout, run:  bun run setup',
   'It walks you through creating the app from slack/manifest.json and stores the tokens in the Keychain.',
   'Then  bun run deploy  installs the router as a login service (macOS), so it is always on.',
+  'It prints the two commands that install this plugin from the deployed copy, if this is not that one already.',
   'Never paste a token into a chat.',
 ].join('\n')
 

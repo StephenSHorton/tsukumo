@@ -40,7 +40,7 @@ Notes for coding agents working in this repo. Human docs: [README.md](README.md)
 
 The live router runs from its own copy, `~/.tsukumo/app/current`, under launchd. Nothing you build may open the live home: a checkout or worktree refuses to run a router on `~/.tsukumo` (`dev_checkout`). Don't set `TSUKUMO_ALLOW_DEV_HOME` to get round it, and don't weaken the guard; use a short temp `TSUKUMO_HOME` and the fake adapter (`tests/e2e/smoke-router.ts`). In tests, `launchctl`, `bun install`, `security` and Slack are always fakes. Git (on a fixture repo, with the person's git config shut out), tar, `plutil` and router processes are real, always on temp folders and temp homes. No test may run the real `launchctl`, `security` or `bun install`, name the real home, or write to `~/Library`. Deploying (`bun run deploy`) is the person's call, from a clean committed tree.
 
-Load the plugin straight from the checkout: `~/.claude/settings.json` sets `CLAUDE_CODE_PLUGIN_DIRS=<checkout>/claude-mod` and `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`. Don't also install it from the marketplace; a marketplace install runs the copy cached at install time. Changing the person's Claude Code settings is their call: show the change, don't make it unasked.
+The person's sessions load the plugin installed from the deployed copy (`tsukumo@tsukumo`, design 10.4). To try a checkout's plugin, start one session with `claude --plugin-dir <checkout>/claude-mod`; it replaces the installed one there. Changing the person's Claude Code settings is their call: show the change, don't make it unasked.
 
 The mod's tools run from the deployed copy whatever folder the plugin was loaded from. New router code goes live with `bun run deploy` only; `POST /stop` on the socket restarts the same version.
 

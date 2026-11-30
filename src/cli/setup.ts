@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
 import { request, routerPaths, routerPid } from '../ipc/client.ts'
+import { appPaths, pluginCommands } from '../service/app.ts'
 import { ASSISTANT_FILES, fillTemplate } from '../service/assistant-files.ts'
 
 /** Slack caps an app's display name at 35 characters; "'s AI" takes 5. */
@@ -256,17 +257,16 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
   for (const path of written) io.say(`Wrote ${path}`)
   for (const path of kept) io.say(`Kept your ${path}`)
 
-  const pluginEnv = { env: { CLAUDE_CODE_PLUGIN_DIRS: join(tsukumoHome, 'app', 'current', 'claude-mod') } }
   const otherSessions = { permissions: { deny: denyRulesFor(tsukumoHome, checkout) } }
   io.say(
     [
       '',
-      `Install the router as a login service (macOS): bun run deploy. Until it has succeeded no router runs on ${tsukumoHome} if that is your default home: a development copy refuses it (TSUKUMO_ALLOW_DEV_HOME=1 overrides, for systems without launchd; then load the plugin from ${join(checkout, 'claude-mod')} below).`,
+      `Install the router as a login service (macOS): bun run deploy. Until it has succeeded no router runs on ${tsukumoHome} if that is your default home: a development copy refuses it (TSUKUMO_ALLOW_DEV_HOME=1 overrides, for systems without launchd; then add ${checkout} as the marketplace below).`,
       '',
-      'Then load the Claude Code plugin: merge this into ~/.claude/settings.json (setup does not edit it):',
-      JSON.stringify(pluginEnv, null, 2),
+      'After the deploy, install the Claude Code plugin from the deployed copy (setup does not touch ~/.claude):',
+      ...pluginCommands(appPaths(tsukumoHome).current).map((line) => `  ${line}`),
       '',
-      'Optional: the same deny rules for your other sessions (the assistant folder has them already):',
+      'Optional, in ~/.claude/settings.json: the same deny rules for your other sessions (the assistant folder has them already):',
       JSON.stringify(otherSessions, null, 2),
       '',
       `Then start the assistant: cd ${join(tsukumoHome, 'assistant')} && claude`,

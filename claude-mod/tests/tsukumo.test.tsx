@@ -97,6 +97,8 @@ type Setup = {
   /** Holds call.ts for a request until it resolves (a slow router start). */
   hold?: (req: Request) => Promise<void> | undefined
   /** The attach child's stdout, chunk by chunk; then it waits for `hold` and exits with `code`. */
+  pluginRoot?: string
+  tsukumoHome?: string
   attach?: { chunks: Array<string | Promise<string>>; hold?: Promise<void>; code?: number }
 }
 
@@ -110,7 +112,7 @@ function world(on: On, setup: Setup = {}) {
   const argvs: string[][] = []
   const spawns: Array<{ argv: readonly string[]; env?: Record<string, string>; cwd?: string }> = []
   const clock = mock.clock(on, { now: 1_000_000 })
-  mock.env(on, { HOME })
+  mock.env(on, { HOME, ...(setup.tsukumoHome && { TSUKUMO_HOME: setup.tsukumoHome }) })
   on('session.id', () => ({ value: setup.session?.() ?? SESSION }))
   on('session.info', () => ({ value: { transcriptPath: '', platform: setup.platform ?? 'macos', isHosted: false } }) as never)
   on('session.surfaces', () => ({ value: setup.surfaces ?? ['terminal'] }) as never)
@@ -131,7 +133,7 @@ function world(on: On, setup: Setup = {}) {
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__tsukumo__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_PLUGIN_ROOT: '/plugin' } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_PLUGIN_ROOT: setup.pluginRoot ?? '/plugin' } }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -407,18 +409,32 @@ describe('the assistant link', () => {
     expect(w.spawns.length).toBe(2)
   })
 
-  test('with a deployed copy, tools and attach run from it', async ($, on) => {
-    const w = world(on, { files: { [`${HOME}/.tsukumo/app/current/package.json`]: '' } })
+  const copyAt = (...dirs: string[]) => Object.fromEntries(dirs.flatMap(d => [[`${d}/package.json`, ''], [`${d}/src/cli/call.ts`, '']]))
+  const runsFrom = async ($: Engine, on: On, setup: Setup) => {
+    const w = world(on, setup)
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
-    expect(w.spawns[0]?.cwd).toBe(`${HOME}/.tsukumo/app/current`)
+    return w.spawns[0]?.cwd
+  }
+
+  test('with a deployed copy, tools and attach run from it, even for a plugin loaded from a checkout', async ($, on) => {
+    expect(await runsFrom($, on, { files: copyAt(`${HOME}/.tsukumo/app/current`, '/checkout'), pluginRoot: '/checkout/claude-mod' })).toBe(`${HOME}/.tsukumo/app/current`)
+  })
+
+  test('TSUKUMO_HOME says where the deployed copy is', async ($, on) => {
+    expect(await runsFrom($, on, { files: copyAt('/other/app/current', `${HOME}/.tsukumo/app/current`), tsukumoHome: '/other' })).toBe('/other/app/current')
+  })
+
+  test('nothing deployed: the checkout the plugin was loaded from', async ($, on) => {
+    expect(await runsFrom($, on, { files: copyAt('/checkout'), pluginRoot: '/checkout/claude-mod' })).toBe('/checkout')
+  })
+
+  test('nothing deployed and a plugin folder with no Tsukumo around it: ~/projects/tsukumo', async ($, on) => {
+    expect(await runsFrom($, on, { files: { '/cache/tsukumo/package.json': '' }, pluginRoot: '/cache/tsukumo/2.0.0' })).toBe(`${HOME}/projects/tsukumo`)
   })
 
   test('tsukumoDir wins over the deployed copy', { options: { tsukumoDir: '~/elsewhere' } }, async ($, on) => {
-    const w = world(on, { files: { [`${HOME}/.tsukumo/app/current/package.json`]: '' } })
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    expect(w.spawns[0]?.cwd).toBe(`${HOME}/elsewhere`)
+    expect(await runsFrom($, on, { files: copyAt(`${HOME}/.tsukumo/app/current`) })).toBe(`${HOME}/elsewhere`)
   })
 
   test('{drop} acks dropped; turn.complete or a headless prompt sends no assistant_ready, the next typed prompt does (A11)', async ($, on) => {
@@ -1405,7 +1421,7 @@ describe('a hand-over (7.3)', () => {
   async function inWakeTurn($: Engine, on: On) {
     let more!: (s: string) => void
     const later = new Promise<string>(r => (more = r))
-    const session = mock.session(on, {})
+    const session = mock.session(on)
     const w = world(on, { attach: { chunks: [HELLO, later], code: 4 } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()

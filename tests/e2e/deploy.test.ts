@@ -16,7 +16,7 @@ import { probeStatus } from '../../src/ipc/client.ts'
 import { pidExists } from '../../src/router/singleton.ts'
 import { killQuiet } from '../../src/router/takeover.ts'
 import { tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
-import { appPaths } from '../../src/service/app.ts'
+import { appPaths, pluginCommands } from '../../src/service/app.ts'
 import { dbSchema, deploy, DeployError, prune, restore, uninstall, type DeployEffects, type DeployOptions, type DeployTarget } from '../../src/service/deploy.ts'
 import { serviceInstalled } from '../../src/service/launchd.ts'
 import { fileTime, openDb } from '../../src/store/db.ts'
@@ -225,7 +225,7 @@ describe('deploy (10.4)', () => {
     expect(readFileSync(t.paths.log, 'utf8')).toContain(sha)
     expect(serviceInstalled(t.home)).toBe(true)
     expect(readFileSync(join(target.agents, 'dev.tsukumo.router.plist'), 'utf8')).toContain(`${app().current}/src/router/main.ts`)
-    expect(output()).toContain(`CLAUDE_CODE_PLUGIN_DIRS=${app().current}/claude-mod`)
+    for (const line of pluginCommands(app().current)) expect(output()).toContain(line)
     expect(existsSync(app().deployLock)).toBe(false)
     expect(readdirSync(app().app).filter((n) => n.startsWith('.'))).toEqual([])
     // Current schema: no migration, no backup.

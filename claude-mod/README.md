@@ -11,34 +11,24 @@ Slack ──Socket Mode──► router (one per machine) ──ndjson──► 
 
 ## Install
 
-Run `bun run setup` and `bun run deploy` in the checkout first (see the [main README](../README.md)). Then pick one.
-
-**A. Load the deployed copy (recommended).** Merge into `~/.claude/settings.json`, then start a new session:
-
-```json
-{
-  "env": {
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/.tsukumo/app/current/claude-mod"
-  }
-}
-```
-
-The plugin, the tools and the router then all come from one deployed commit; after the next deploy, reload plugins or restart sessions. While working on the plugin itself, point it at `<checkout>/claude-mod` with `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`: its tools still run from the deployed copy. Don't also install it from the marketplace, or it loads twice.
-
-**B. From the marketplace (another machine, no local edits).**
+Run `bun run setup` and `bun run deploy` in the checkout (see the [main README](../README.md)), then, once:
 
 ```sh
-claude plugin marketplace add StephenSHorton/tsukumo
+claude plugin marketplace add ~/.tsukumo/app/current
 claude plugin install tsukumo@tsukumo
 ```
 
-A marketplace install runs the copy cached at install time; `claude plugin update tsukumo@tsukumo` after a version bump. The router and tool calls run from the deployed copy.
+Claude Code loads the plugin in place through the `current` link, so the plugin, the tools and the router all come from one deployed commit. After a deploy, new sessions load the new version; run `/reload-plugins` in open ones or restart them. No `claude plugin update` is needed. If a marketplace named `tsukumo` is already there from another source, run `claude plugin marketplace remove tsukumo` first. Without a deploy (no launchd), add the checkout as the marketplace instead.
+
+**Moving from the old env lines.** Remove `CLAUDE_CODE_PLUGIN_DIRS` (or this plugin's folder from it) and `CLAUDE_CODE_PLUGIN_DIR_WATCH` from `env` in `~/.claude/settings.json`, rename `pluginConfigs["tsukumo@inline"]` to `["tsukumo@tsukumo"]` if it is there, run the two commands, and restart your sessions. If the env line stays, its copy replaces the installed one without saying so; Claude Code loads only one plugin of a name, so nothing runs twice.
+
+**Working on the plugin.** `claude --plugin-dir <checkout>/claude-mod` loads the checkout's plugin in that one session in place of the installed one. Its tools still run from the deployed copy, and its options are those of `tsukumo@inline`.
 
 **Options** (only if your paths differ):
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `tsukumoDir` | the deployed copy, `~/.tsukumo/app/current`; without one `~/projects/tsukumo` | `call.ts` and `attach.ts` run from here |
+| `tsukumoDir` | the deployed copy, `~/.tsukumo/app/current`; without one the checkout the plugin is in, else `~/projects/tsukumo` | `call.ts` and `attach.ts` run from here |
 | `bunPath` | `~/.bun/bin/bun` | Bun executable (the desktop app's PATH often lacks `~/.bun/bin`) |
 | `assistantDir` | `~/.tsukumo/assistant` | A session started in this folder is the assistant |
 
