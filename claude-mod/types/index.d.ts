@@ -226,6 +226,8 @@ export type TurnRecord = {
   origin: TurnOrigin
   /** The wake this turn was started by, kept after a downgrade so turn.complete still acks it. */
   wakeId?: string
+  /** The person typed into this turn: a hand-over leaves it running (7.3). */
+  isJoined?: boolean
 }
 
 /** A wake waiting for the submitter: the router's prompt, sent unchanged (8.1), and the refs it answers. */
@@ -242,6 +244,8 @@ declare module 'claude-code' {
     tsukumo: {
       link: Link
       status: RouterStatus | null
+      /** Something wrong, drawn where this session is not the assistant (8.5 Card). */
+      trouble: { text: string; at: number } | null
       isAssistant: boolean
       drafts: DraftView[]
       inbox: InboxRow[]

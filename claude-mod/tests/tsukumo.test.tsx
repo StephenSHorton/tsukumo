@@ -5,10 +5,11 @@ import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 import { draftsText, parseCommand, statusText, USAGE } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
+import { isSlackLink } from '../hooks/notices'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
 import { enqueueWake, notifyText, rowsFrom, rowsNotified, withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText, TOOLS } from '../hooks/tools'
-import type { DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
+import type { DraftNotice, DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
 
 // Made-up ids only.
 const T = 'T0123ABCD'
@@ -36,6 +37,7 @@ const STATUS: RouterStatus = {
   beyondLookback: 0,
   pendingDrafts: 1,
   staleDrafts: 0,
+  draftNotices: [],
   warnings: [],
 }
 
@@ -77,6 +79,16 @@ const BAND = {
 } as const
 
 type Setup = {
+  /** What curl gets from the router's socket; the default is STATUS. 'down' refuses, 'starting' is a 503. */
+  socket?: () => RouterStatus | 'down' | 'starting'
+  /** `open`'s exit code. */
+  openExit?: number
+  /** Where the session draws, and on what; the default is a terminal on a Mac. */
+  surfaces?: string[]
+  platform?: string
+  session?: () => string
+  /** Files by path, for $.fs. */
+  files?: Record<string, string>
   /** The engine's answer to a submitted prompt; the default lets it enter. */
   submit?: (e: PromptSubmitInput) => PromptSubmitResult | Promise<PromptSubmitResult>
   /** What the fake router answers; the default answers each op plausibly. */
@@ -91,11 +103,29 @@ type Setup = {
 function world(on: On, setup: Setup = {}) {
   const requests: Request[] = []
   const toasts: string[] = []
+  const invalidated: string[] = []
+  const aborted: string[] = []
+  const files = setup.files ?? { [`${HOME}/.tsukumo/state.db`]: '' }
   const argvs: string[][] = []
   const spawns: Array<{ argv: readonly string[]; env?: Record<string, string>; cwd?: string }> = []
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, { HOME })
-  on('session.id', () => ({ value: SESSION }))
+  on('session.id', () => ({ value: setup.session?.() ?? SESSION }))
+  on('session.info', () => ({ value: { transcriptPath: '', platform: setup.platform ?? 'macos', isHosted: false } }) as never)
+  on('session.surfaces', () => ({ value: setup.surfaces ?? ['terminal'] }) as never)
+  on('ui.invalidate', (_, e) => {
+    invalidated.push(String((e as { event?: unknown }).event))
+    return { value: undefined } as never
+  })
+  on('turn.abort', (_, e) => {
+    aborted.push(e.turnId)
+    return { value: undefined } as never
+  })
+  on('fs.exists', (_, e) => ({ value: e.path in files }) as never)
+  on('fs.read', (_, e) => {
+    if (!(e.path in files)) throw new Error('no such file')
+    return { value: files[e.path] } as never
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__tsukumo__${e.name}` } }))
@@ -113,6 +143,12 @@ function world(on: On, setup: Setup = {}) {
   on('process.run', async (_, e) => {
     argvs.push([...e.argv])
     if (e.argv[0] === 'git') return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
+    if (e.argv[0] === '/usr/bin/open') return { value: { exitCode: setup.openExit ?? 0, stdout: '', stderr: '' } } as never
+    if (e.argv[0] === '/usr/bin/curl') {
+      const s = setup.socket ? setup.socket() : STATUS
+      if (s === 'down') return { value: { exitCode: 7, stdout: '', stderr: '' } } as never
+      return { value: { exitCode: 0, stdout: JSON.stringify(s === 'starting' ? { error: 'starting' } : s), stderr: '' } } as never
+    }
     const req = JSON.parse(e.init?.stdin ?? '{}') as Request
     requests.push(req)
     await setup.hold?.(req)
@@ -126,7 +162,7 @@ function world(on: On, setup: Setup = {}) {
     return { value: { code: setup.attach?.code ?? 0, signal: null } } as never
   })
   const ops = (name: string) => requests.filter(r => r.op === name)
-  return { requests, toasts, argvs, spawns, clock, ops }
+  return { requests, toasts, invalidated, aborted, argvs, spawns, clock, ops }
 }
 
 function defaultAnswer(req: Request): OpResult {
@@ -283,17 +319,15 @@ describe('the assistant link', () => {
     expect(w.ops('register_session').length).toBe(1)
   })
 
-  test('exit 3 (another session is the assistant) is not respawned, and the band says so', async ($, on) => {
+  test('exit 3 (another session is the assistant) is not respawned, and the band shows nothing: that is no trouble', async ($, on) => {
     const w = world(on, { attach: { chunks: [], code: 3 } })
     await start($, ASSISTANT_DIR)
     await w.clock.advance(60_000)
     expect(w.spawns.length).toBe(1)
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    expect(await ui.find({ type: 'Text', text: /another session is the assistant/ })).toBeDefined()
-    await ui.unmount()
+    expect(await bandTexts($)).toEqual([])
   })
 
-  test('detached by a take-over: exit 4 is not respawned, and the band says the assistant moved', async ($, on) => {
+  test('detached by a take-over: exit 4 is not respawned; the person is told once, and the band shows nothing', async ($, on) => {
     const w = world(on, {
       attach: { chunks: [line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] }), line({ type: 'detached', why: 'taken_over' })], code: 4 },
     })
@@ -301,18 +335,21 @@ describe('the assistant link', () => {
     await w.clock.advance(60_000)
     expect(w.spawns.length).toBe(1)
     expect(w.toasts).toContain('Tsukumo: the assistant moved to another session')
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    expect(await ui.find({ type: 'Text', text: /moved to another session/ })).toBeDefined()
-    await ui.unmount()
+    expect(await bandTexts($)).toEqual([])
   })
 
-  test('a link that dies before hello shows red with its reason, even with no router status', async ($, on) => {
+  test('a link that dies before hello is grey with a short red message, even with no router status; the pane says why', async ($, on) => {
     const w = world(on, { attach: { chunks: [], code: 1 }, answer: r => (r.op === 'register_session' ? { ok: false, error: 'no router' } : undefined) })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    expect(await ui.find({ type: 'Text', text: /attach ended \(code 1\)/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: '❖' }))?.props).toMatchObject({ dimColor: true })
+    expect((await ui.find({ type: 'Text', text: 'Slack' }))?.props).toMatchObject({ dimColor: true })
+    expect((await ui.find({ type: 'Text', text: '· link down, reconnecting' }))?.props).toMatchObject({ color: '#E01E5A' })
     await ui.unmount()
+    const inPane = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await inPane.find({ type: 'Text', text: /attach ended \(code 1\)/ })).toBeDefined()
+    await inPane.unmount()
   })
 
   test('90 s with no line at all kills the child; it is respawned', async ($, on) => {
@@ -343,21 +380,14 @@ describe('the assistant link', () => {
   })
 
   test('with a deployed copy, tools and attach run from it', async ($, on) => {
-    const asked: string[] = []
-    on('fs.exists', (_, e) => {
-      asked.push(e.path)
-      return { value: true }
-    })
-    const w = world(on)
+    const w = world(on, { files: { [`${HOME}/.tsukumo/app/current/package.json`]: '' } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     expect(w.spawns[0]?.cwd).toBe(`${HOME}/.tsukumo/app/current`)
-    expect(asked[0]).toBe(`${HOME}/.tsukumo/app/current/package.json`)
   })
 
   test('tsukumoDir wins over the deployed copy', { options: { tsukumoDir: '~/elsewhere' } }, async ($, on) => {
-    on('fs.exists', () => ({ value: true }))
-    const w = world(on)
+    const w = world(on, { files: { [`${HOME}/.tsukumo/app/current/package.json`]: '' } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     expect(w.spawns[0]?.cwd).toBe(`${HOME}/elsewhere`)
@@ -872,16 +902,6 @@ describe('the pane and the band', () => {
     expect(notifyText(undefined, 'one\nline')).toBe('one line')
   })
 
-  test('the band shows the mark, Slack up and the draft count', async ($, on) => {
-    world(on)
-    await start($)
-    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
-    expect(await ui.find({ type: 'Svg' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Slack up' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /1 draft/ })).toBeDefined()
-    await ui.unmount()
-  })
-
   test('a new draft notifies; with no notification surface it toasts instead (15.5)', async ($, on) => {
     const w = world(on, { attach: { chunks: [line({ type: 'draft', draft: DRAFT })], hold: new Promise(() => {}) } })
     on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
@@ -897,6 +917,503 @@ describe('the pane and the band', () => {
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     expect(w.toasts.filter(t => t.startsWith('Draft reply to Alex'))).toHaveLength(1)
+  })
+})
+
+/** Every text the band draws on the terminal; [] when it draws nothing of its own. */
+async function bandTexts($: Engine, surface = 'terminal'): Promise<string[]> {
+  const ui = await $.ui.mount({ ...BAND, surface } as never)
+  const found = await ui.findAll({ type: 'Text' })
+  const texts = found.map((t: { text: string }) => t.text)
+  await ui.unmount()
+  return texts
+}
+
+const HELLO = line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] })
+const NEVER = new Promise<void>(() => {})
+const pushed = (over: Partial<RouterStatus>) => line({ type: 'status', status: { ...QUIET, ...over } })
+const QUIET: RouterStatus = { ...STATUS, inbox: { ...STATUS.inbox, delivered: 0 }, pendingDrafts: 0 }
+const DOWN: RouterStatus = { ...QUIET, accounts: [{ ...STATUS.accounts[0]!, state: 'down' }] }
+const NOTICE: DraftNotice = { id: 'd_placed01', person: 'Alex', conversation: 'DM with Alex', url: `slack://channel?team=${T}&id=D0456EFGH`, at: 0 }
+const THREAD_NOTICE: DraftNotice = { id: 'd_placed02', person: 'Sam', conversation: '#general', url: 'https://example-co.slack.com/archives/C0456EFGH/p1700000000000100', at: 0 }
+
+describe('the band of the assistant session (U14)', () => {
+  const cases: Array<[string, Partial<RouterStatus>, string[]]> = [
+    ['nothing pending', {}, []],
+    ['messages waiting', { inbox: { ...QUIET.inbox, queued: 1, delivered: 1 } }, ['· 2 waiting']],
+    ['a draft not placed', { pendingDrafts: 1 }, ['· 1 draft blocked']],
+    ['paused', { paused: true }, ['· paused']],
+    ['warnings', { warnings: ['one', 'two'] }, ['· 2 warnings']],
+  ]
+  for (const [name, over, texts] of cases) {
+    test(`${name}`, async ($, on) => {
+      const w = world(on, { attach: { chunks: [HELLO, pushed(over)], hold: NEVER } })
+      await start($, ASSISTANT_DIR)
+      await w.clock.settle()
+      expect(await bandTexts($)).toEqual(['❖', 'Slack', ...texts])
+    })
+  }
+
+  test('Slack disconnected: mark and word grey, a short red message, no counts', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...DOWN, pendingDrafts: 2, draftNotices: [NOTICE] })], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect((await ui.find({ type: 'Text', text: '❖' }))?.props).toMatchObject({ dimColor: true })
+    expect((await ui.find({ type: 'Text', text: '· disconnected' }))?.props).toMatchObject({ color: '#E01E5A' })
+    await ui.unmount()
+    expect(await bandTexts($)).toEqual(['❖', 'Slack', '· disconnected'])
+  })
+
+  test('it follows the pushed status, and ☰ opens the pane', async ($, on) => {
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ pendingDrafts: 1 }), later], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toContain('· 1 draft blocked')
+    more(pushed({}))
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['❖', 'Slack'])
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    await ui.press({ key: 'open' })
+    await ui.unmount()
+    expect(w.ops('list_drafts')).toHaveLength(1)
+  })
+
+  test('off the terminal it keeps the real mark', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed({})], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+    expect(await ui.find({ type: 'Svg' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '❖' })).toBeUndefined()
+    await ui.unmount()
+  })
+})
+
+describe('the band of every other session (U14)', () => {
+  const WAITING_NONE: RouterStatus = { ...QUIET, assistant: null, inbox: { ...QUIET.inbox, queued: 2 } }
+
+  test('nothing at all while all is well, whatever is pending elsewhere', async ($, on) => {
+    const w = world(on, { socket: () => ({ ...STATUS, draftNotices: [NOTICE], warnings: ['x'] }) })
+    await start($)
+    await w.clock.advance(120_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  const troubles: Array<[string, RouterStatus | 'down', string]> = [
+    ['router unreachable', 'down', 'Slack: router not reachable'],
+    ['Slack disconnected', DOWN, 'Slack disconnected'],
+    ['no account', { ...QUIET, accounts: [] }, 'Slack: no account (/tsukumo setup)'],
+    ['nobody listening', WAITING_NONE, 'Slack: no session listening'],
+  ]
+  for (const [name, bad, text] of troubles) {
+    test(`${name}: one red line after two bad answers, gone after one good one, again and again`, async ($, on) => {
+      let answer: RouterStatus | 'down' | 'starting' = QUIET
+      const w = world(on, { socket: () => answer })
+      await start($)
+      await w.clock.advance(10_000)
+      for (let round = 0; round < 2; round += 1) {
+        answer = bad
+        await w.clock.advance(30_000)
+        expect(await bandTexts($)).toEqual([])
+        await w.clock.advance(10_000)
+        expect(await bandTexts($)).toEqual(['❖', text])
+        answer = QUIET
+        await w.clock.advance(10_000)
+        expect(await bandTexts($)).toEqual([])
+      }
+    })
+  }
+
+  test('the trouble line is red and opens the pane', async ($, on) => {
+    const w = world(on, { socket: () => DOWN })
+    await start($)
+    await w.clock.advance(20_000)
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect((await ui.find({ type: 'Text', text: '❖' }))?.props).toMatchObject({ color: '#E01E5A' })
+    expect((await ui.find({ type: 'Text', text: 'Slack disconnected' }))?.props).toMatchObject({ color: '#E01E5A' })
+    await ui.press({ key: 'open' })
+    await ui.unmount()
+    expect(w.ops('list_drafts').length).toBeGreaterThan(0)
+  })
+
+  test('paused, or a router still starting, is no trouble', async ($, on) => {
+    let answer: RouterStatus | 'starting' = { ...WAITING_NONE, paused: true }
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await w.clock.advance(60_000)
+    expect(await bandTexts($)).toEqual([])
+    answer = 'starting'
+    await w.clock.advance(60_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  test('no router where Tsukumo was never set up is no trouble', async ($, on) => {
+    const w = world(on, { socket: () => 'down', files: {} })
+    await start($)
+    await w.clock.advance(120_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  test('a verdict nothing has checked for 45 s is not drawn', async ($, on) => {
+    let answer: RouterStatus | 'starting' = DOWN
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await w.clock.advance(20_000)
+    expect(await bandTexts($)).toEqual(['❖', 'Slack disconnected'])
+    answer = 'starting'
+    await w.clock.advance(50_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  test('the check is a curl on the router socket and starts no process of Tsukumo; none where nothing is drawn', async ($, on) => {
+    const w = world(on, { socket: () => QUIET })
+    await start($)
+    const before = w.requests.length
+    await w.clock.advance(95_000)
+    const curls = w.argvs.filter(a => a[0] === '/usr/bin/curl')
+    expect(curls.length).toBeGreaterThanOrEqual(3)
+    expect(curls.length).toBeLessThanOrEqual(4)
+    expect(curls[0]).toEqual(['/usr/bin/curl', '-s', '--max-time', '2', '--unix-socket', `${HOME}/.tsukumo/router.sock`, 'http://router/status'])
+    expect(w.requests).toHaveLength(before)
+  })
+
+  test('a headless session checks nothing', async ($, on) => {
+    const w = world(on, { socket: () => DOWN, surfaces: [] })
+    await start($)
+    await w.clock.advance(95_000)
+    expect(w.argvs.filter(a => a[0] === '/usr/bin/curl')).toEqual([])
+  })
+
+  test('the assistant, with its live link, does not poll; once the role moves away it does, and shows nothing when all is well', async ($, on) => {
+    let go!: (s: string) => void
+    const moved = new Promise<string>(r => (go = r))
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ pendingDrafts: 1 }), moved], code: 4 }, socket: () => QUIET })
+    await start($, ASSISTANT_DIR)
+    await w.clock.advance(60_000)
+    expect(w.argvs.filter(a => a[0] === '/usr/bin/curl')).toEqual([])
+    go(line({ type: 'detached', why: 'taken_over' }))
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual([])
+    await w.clock.advance(30_000)
+    expect(w.argvs.filter(a => a[0] === '/usr/bin/curl').length).toBeGreaterThan(0)
+  })
+
+  test('an open pane follows the same status', async ($, on) => {
+    let answer: RouterStatus = QUIET
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await commandAs($, '', 'composer')
+    const before = w.ops('list_drafts').length
+    answer = DOWN
+    await w.clock.advance(30_000)
+    expect(w.ops('list_drafts').length).toBeGreaterThan(before)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await ui.find({ type: 'Text', text: /Example Co down/ })).toBeDefined()
+    await ui.unmount()
+  })
+})
+
+describe('drafts just placed (U15)', () => {
+  const withNotices = (on: On, draftNotices: DraftNotice[], setup: Setup = {}) =>
+    world(on, { attach: { chunks: [HELLO, pushed({ draftNotices })], hold: NEVER }, ...setup })
+  const opens = (w: { argvs: string[][] }) => w.argvs.filter(a => a[0] === '/usr/bin/open')
+
+  for (const [notice, label] of [[NOTICE, 'draft for Alex'], [THREAD_NOTICE, 'draft for Sam']] as const) {
+    test(`one notice: "${label}" opens its link with an argument list, then goes`, async ($, on) => {
+      const w = withNotices(on, [notice])
+      await start($, ASSISTANT_DIR)
+      await w.clock.settle()
+      expect(await bandTexts($)).toContain(label)
+      const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+      await ui.press({ key: `notice-${notice.id}` })
+      await ui.unmount()
+      await w.clock.settle()
+      expect(opens(w)).toEqual([['/usr/bin/open', notice.url!]])
+      expect(w.ops('clear_draft_notice')).toEqual([expect.objectContaining({ id: notice.id, person: { secret: SECRET, via: 'pane' } })])
+      expect(await bandTexts($)).toEqual(['❖', 'Slack'])
+    })
+  }
+
+  test('a draft in no reply is named by its conversation', async ($, on) => {
+    const w = withNotices(on, [{ ...NOTICE, person: undefined }])
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toContain('draft for Alex')
+  })
+
+  test('several: "2 drafts" opens the pane, which has a row each, its link and ✕', async ($, on) => {
+    const w = withNotices(on, [NOTICE, THREAD_NOTICE], { answer: r => (r.op === 'status' ? { ok: true, data: { ...QUIET, draftNotices: [NOTICE, THREAD_NOTICE] } } : undefined) })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const b = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect(await b.find({ type: 'Text', text: '2 drafts' })).toBeDefined()
+    await b.press({ key: 'drafts-open' })
+    await b.unmount()
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await ui.find({ type: 'Text', text: 'Draft for Alex' })).toBeDefined()
+    await ui.press({ key: `notice-${THREAD_NOTICE.id}` })
+    await w.clock.settle()
+    expect(opens(w)).toEqual([['/usr/bin/open', THREAD_NOTICE.url!]])
+    await ui.press({ key: `clear-${NOTICE.id}` })
+    await w.clock.settle()
+    expect(opens(w)).toHaveLength(1)
+    expect(w.ops('clear_draft_notice').map(r => r.id)).toEqual([THREAD_NOTICE.id, NOTICE.id])
+    expect(await ui.find({ type: 'Text', text: /Draft for/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('when Slack does not open, the notice stays and the person is told', async ($, on) => {
+    const w = withNotices(on, [NOTICE], { openExit: 1 })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    await ui.press({ key: `notice-${NOTICE.id}` })
+    await ui.unmount()
+    await w.clock.settle()
+    expect(w.ops('clear_draft_notice')).toEqual([])
+    expect(w.toasts.some(t => t.startsWith('Could not open Slack'))).toBe(true)
+  })
+
+  const bad = [
+    'https://example.com/', 'slack://channel?team=T0123ABCD&id=C0456EFGH&x=1', 'slack://open', 'file:///Applications/Calculator.app',
+    'https://slack.com.example.com/archives/C0456EFGH/p1700000000000100', 'https://example-co.slack.com/archives/C0456EFGH/p1700000000000100?x=$(id)',
+    'slack://channel?team=T0123ABCD&id=C0456EFGH\n-a Calculator', '-a Calculator',
+  ]
+  test('a link in any other form is plain text and never opened', async ($, on) => {
+    for (const url of bad) expect(isSlackLink(url)).toBe(false)
+    expect(isSlackLink(NOTICE.url)).toBe(true)
+    expect(isSlackLink(THREAD_NOTICE.url)).toBe(true)
+    const w = withNotices(on, [{ ...NOTICE, url: bad[0] }])
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect(await ui.find({ type: 'Text', text: 'draft for Alex' })).toBeDefined()
+    expect(await ui.find({ key: `notice-${NOTICE.id}` })).toBeUndefined()
+    await ui.unmount()
+    expect(opens(w)).toEqual([])
+  })
+
+  for (const [where, setup, surface] of [['off macOS', { platform: 'linux' }, 'terminal'], ['on the phone', {}, 'mobile']] as const) {
+    test(`${where} the name is plain text`, async ($, on) => {
+      const w = withNotices(on, [NOTICE], setup)
+      await start($, ASSISTANT_DIR)
+      await w.clock.settle()
+      const ui = await $.ui.mount({ ...BAND, surface } as never)
+      expect(await ui.find({ type: 'Text', text: 'draft for Alex' })).toBeDefined()
+      expect(await ui.find({ key: `notice-${NOTICE.id}` })).toBeUndefined()
+      await ui.unmount()
+    })
+  }
+
+  test('the model is given a count, never the names or the links', () => {
+    const text = resultText('status', { ok: true, data: { ...QUIET, draftNotices: [NOTICE] } })
+    expect(JSON.parse(text).draftNotices).toBe(1)
+    expect(text).not.toContain('Alex')
+    expect(text).not.toContain('slack://')
+    expect(statusText({ ...QUIET, draftNotices: [NOTICE] }, SESSION)).not.toContain('Alex')
+    const tool = TOOLS.map(t => t.name)
+    expect(tool.some(n => n.includes('notice'))).toBe(false)
+  })
+
+  test('a status from a router older than notices still draws', async ($, on) => {
+    const { draftNotices: _, ...old } = QUIET
+    const w = world(on, { attach: { chunks: [HELLO, line({ type: 'status', status: old })], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['❖', 'Slack'])
+  })
+})
+
+describe("the role's instructions (U16)", () => {
+  const ROLE = `${ASSISTANT_DIR}/CLAUDE.md`
+  const OWN = { path: '/work/repo/CLAUDE.md', kind: 'project' as const, content: 'the repo rules' }
+  const files = { [`${HOME}/.tsukumo/state.db`]: '', [ROLE]: '# Jo\'s chat assistant\n' }
+  const contextOf = async ($: Engine, instructionFiles: unknown = [OWN]) => {
+    const raw = $ as unknown as { prompt: { context: (e: unknown) => Promise<{ instructionFiles?: Array<{ path: string; kind: string; content: string }> }> } }
+    return (await raw.prompt.context({ blocks: [], ...(instructionFiles ? { instructionFiles } : {}) })).instructionFiles
+  }
+  const beneath = (on: On) => on('prompt.context', (_, e) => e as never)
+
+  test('a session that is not the assistant gets nothing', async ($, on) => {
+    beneath(on)
+    world(on, { files })
+    await start($)
+    expect(await contextOf($)).toEqual([OWN])
+  })
+
+  test('any session made the assistant gets the file beside its own, once, and loses it when the role goes', async ($, on) => {
+    beneath(on)
+    let go!: (s: string) => void
+    const moved = new Promise<string>(r => (go = r))
+    const w = world(on, { files, attach: { chunks: [HELLO, moved], code: 4 } })
+    await start($)
+    await commandAs($, 'assistant here --take-over', 'composer')
+    await w.clock.settle()
+    expect(await contextOf($)).toEqual([OWN, { path: ROLE, kind: 'local', content: files[ROLE]! }])
+    expect(w.invalidated).toEqual(['prompt.context'])
+    go(line({ type: 'detached', why: 'taken_over' }))
+    await w.clock.settle()
+    expect(await contextOf($)).toEqual([OWN])
+    expect(w.invalidated).toEqual(['prompt.context', 'prompt.context'])
+  })
+
+  test('/tsukumo assistant off takes it away', async ($, on) => {
+    beneath(on)
+    const w = world(on, { files, attach: { chunks: [HELLO], hold: NEVER } })
+    await start($)
+    await commandAs($, 'assistant here', 'composer')
+    await w.clock.settle()
+    expect(await contextOf($)).toHaveLength(2)
+    await commandAs($, 'assistant off', 'composer')
+    expect(await contextOf($)).toEqual([OWN])
+  })
+
+  test('a file the engine already has, by path or by text, is not added again', async ($, on) => {
+    beneath(on)
+    const w = world(on, { files, attach: { chunks: [HELLO], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const same = { path: ROLE, kind: 'project' as const, content: 'loaded' }
+    expect(await contextOf($, [same])).toEqual([same])
+    const linked = { path: '/private/x/CLAUDE.md', kind: 'project' as const, content: files[ROLE]!.trim() }
+    expect(await contextOf($, [linked])).toEqual([linked])
+  })
+
+  test('with no file list from the engine nothing is added', async ($, on) => {
+    beneath(on)
+    const w = world(on, { files, attach: { chunks: [HELLO], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await contextOf($, null)).toBeUndefined()
+  })
+
+  test("without setup's copy, the deployed template stands in, with its slots filled", async ($, on) => {
+    beneath(on)
+    const template = `${HOME}/projects/tsukumo/templates/assistant/CLAUDE.md`
+    const w = world(on, { files: { [template]: "# {{NAME}}'s chat assistant" }, attach: { chunks: [HELLO], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await contextOf($)).toEqual([OWN, { path: template, kind: 'local', content: "# the person's chat assistant" }])
+  })
+
+  test('after /clear of the assistant the first context already has it: the new id is registered first', async ($, on) => {
+    beneath(on)
+    let id = SESSION
+    const w = world(on, {
+      files, session: () => id, attach: { chunks: [HELLO], hold: NEVER },
+      answer: r => (r.op === 'register_session' ? { ok: true, data: { secret: SECRET, isAssistant: r.previous !== undefined, status: STATUS } } : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.session.end({ reason: 'clear', sessionId: SESSION, resume: {} } as never)
+    id = 'sess-0002'
+    expect(await contextOf($)).toHaveLength(2)
+    await $.turn.start({ text: 'hello', turnId: 't1' })
+    await w.clock.settle()
+    expect(w.ops('register_session').map(r => r.sessionId)).toEqual([SESSION, 'sess-0002'])
+  })
+
+  test('a registration that hangs holds the prompt 3 s at most', async ($, on) => {
+    beneath(on)
+    let id = SESSION
+    const w = world(on, {
+      files, session: () => id, attach: { chunks: [HELLO], hold: NEVER },
+      hold: r => (r.op === 'register_session' && r.previous ? NEVER : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.session.end({ reason: 'clear', sessionId: SESSION, resume: {} } as never)
+    id = 'sess-0002'
+    const context = contextOf($)
+    await w.clock.advance(3_000)
+    expect(await context).toEqual([OWN])
+  })
+})
+
+describe('a hand-over (7.3)', () => {
+  const taken = line({ type: 'detached', why: 'taken_over' })
+
+  test('a wake that comes during a turn waits in the mod, and goes out when the turn ends', async ($, on) => {
+    const prompts: string[] = []
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    const w = world(on, { attach: { chunks: [HELLO, later], hold: NEVER }, submit: e => (prompts.push(e.text), { text: e.text }) })
+    await start($, ASSISTANT_DIR)
+    await $.turn.start({ text: 'long work', turnId: 't1' })
+    more(line(wakeEvent()))
+    await w.clock.settle()
+    expect(prompts).toEqual([])
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await w.clock.settle()
+    expect(prompts).toHaveLength(1)
+  })
+
+  test('a wake still waiting when the role leaves is never submitted here', async ($, on) => {
+    const prompts: string[] = []
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    const w = world(on, { attach: { chunks: [HELLO, later], code: 4 }, submit: e => (prompts.push(e.text), { text: e.text }) })
+    await start($, ASSISTANT_DIR)
+    await $.turn.start({ text: 'long work', turnId: 't1' })
+    more(line(wakeEvent()) + taken)
+    await w.clock.settle()
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await w.clock.advance(60_000)
+    expect(prompts).toEqual([])
+    expect(w.aborted).toEqual([])
+  })
+
+  /** The assistant, with a wake's turn t1 running; `more` sends the next lines. */
+  async function inWakeTurn($: Engine, on: On) {
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    const w = world(on, { attach: { chunks: [HELLO, later], code: 4 } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.turn.start({ text: wakeText(), turnId: 't1' })
+    await w.clock.settle()
+    return { w, more: (s: string) => more(s) }
+  }
+  const wakeText = () => `[tsukumo wake ${WAKE}] slack`
+
+  test('a turn that is only a wake ends when the role moves', async ($, on) => {
+    const { w, more } = await inWakeTurn($, on)
+    more(taken)
+    await w.clock.settle()
+    expect(w.aborted).toEqual(['t1'])
+  })
+
+  test('one the person typed into goes on', async ($, on) => {
+    const { w, more } = await inWakeTurn($, on)
+    await typed($, 'also check the build', 't1')
+    more(taken)
+    await w.clock.settle()
+    expect(w.aborted).toEqual([])
+  })
+
+  test("a turn of the session's own work goes on", async ($, on) => {
+    const { w, more } = await inWakeTurn($, on)
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await $.turn.start({ text: 'my own work', turnId: 't2' })
+    more(taken)
+    await w.clock.settle()
+    expect(w.aborted).toEqual([])
+  })
+
+  test('a wake turn that starts after the role left is ended; one the person typed by hand, or in the assistant, is not', async ($, on) => {
+    const { w, more } = await inWakeTurn($, on)
+    expect(w.aborted).toEqual([])
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    more(taken)
+    await w.clock.settle()
+    await $.turn.start({ text: wakeText(), turnId: 't2' })
+    expect(w.aborted).toEqual(['t2'])
+    await typed($, wakeText())
+    await $.turn.start({ text: wakeText(), turnId: 't3' })
+    expect(w.aborted).toEqual(['t2'])
   })
 })
 

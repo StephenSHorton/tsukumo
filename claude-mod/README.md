@@ -84,9 +84,11 @@ No tool can send a draft, change a rule or setting, or pick the assistant. Those
 
 ## Card and pane
 
-The card above the prompt shows Slack's state, where the assistant is, the number of drafts and waiting messages, and a spinner while a wake turn runs. It turns red on a warning (adapter down, a second machine listening with your app).
+The card above the prompt is quiet. The **assistant** session shows `❖ Slack`, then only what is pending: `· draft for Alex` (press it to open Slack there; macOS only), `· 3 drafts` (opens the pane), `· 2 waiting`, `· 1 draft blocked`, `· paused`, `· handling ✻`, `· 1 warning`. Grey with a short red message means it is not connected. Every **other** session shows nothing, unless something needs you: `❖ Slack: no session listening`, `❖ Slack disconnected` or `❖ Slack: router not reachable`. It appears after two failed checks and goes with the first good one.
 
-The pane (`/tsukumo` or ☰) has: **Drafts** (drafts not in Slack yet, one collapsed row each: "Draft in #channel · blocked: you have a draft open there", "not in Slack yet: retrying" or "not placed: <Slack's reason>"; stale ones marked; opening a row shows the text and why it was held; a failed one has Dismiss; placed drafts are yours and leave the list), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
+The session with the assistant role, whichever it is, gets the instructions in `<assistantDir>/CLAUDE.md` as a `CLAUDE.md` of its own for as long as it has the role. If the role moves while it works on a wake, that turn ends there and the new session gets the messages.
+
+The pane (`/tsukumo` or ☰) has: **In your Slack message box** (each draft just placed: press it to open Slack there, ✕ to take the notice off; it also goes when you post there; nothing happens to the draft), **Drafts** (drafts not in Slack yet, one collapsed row each: "Draft in #channel · blocked: you have a draft open there", "not in Slack yet: retrying" or "not placed: <Slack's reason>"; stale ones marked; opening a row shows the text and why it was held; a failed one has Dismiss; placed drafts are yours and leave the list), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, Tier ▸), **Policy**, and a **Feed** of recent messages. Buttons count as you; the assistant's pane updates live.
 
 On your phone, drafts are in Slack itself, in each conversation's message box. Slack does not notify you about them.
 

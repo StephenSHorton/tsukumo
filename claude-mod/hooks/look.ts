@@ -25,8 +25,8 @@ export const SLACK = {
   red: '#E01E5A',
 } as const
 
-/** The mark drawn on surfaces without SVG (the terminal): Slack's channel sign on an aubergine chip. */
-export const MARK_GLYPH = '#'
+/** The mark on surfaces without SVG (the terminal): U+2756, four petals like Slack's own. */
+export const MARK_GLYPH = '❖'
 
 /** The mark as an SVG document: in Slack's four colours, or all in one (dim when not connected). */
 export function slackMarkSvg(mono?: string): string {

@@ -4,18 +4,21 @@
 // takes `$` is a top-level declaration here (`claude plugin validate`).
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PluginOptions, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
+import type { EngineInterface, PluginOptions, PromptContextInput, PromptContextResult, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
 
 import type {
-  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterToAssistant, TurnOrigin, TurnRecord,
+  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterStatus, RouterToAssistant, TurnOrigin, TurnRecord,
 } from '../types'
 import {
   type Command, draftsText, parseCommand, PLATFORMS, policyText, RULE_KINDS, SETUP_TEXT, statusText, USAGE,
 } from './commands'
+import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
+import { assistantFiles, holdsFile, roleFile } from './instructions'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
-import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin } from './origin'
-import { band } from './pane/band'
+import { isSlackLink, noticesOf, openArgv } from './notices'
+import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin, wakeIdIn } from './origin'
+import { band, troubleBand } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
 import type { Ui } from './pane/row'
 import { appendedToast, enqueueWake, notifyText, queuedFrom, rowsFrom, rowsNotified, withdrawFrom } from './submit'
@@ -33,9 +36,12 @@ const RESPAWN_MAX_MS = 30_000
 /** A lost ack_wake answer is retried this often, this far apart (8.4). */
 const ACK_TRIES = 5
 const ACK_RETRY_MS = 3_000
+/** A prompt waits this long at most for the re-registration after /clear (8.4 Role instructions). */
+const CONTEXT_WAIT_MS = 3_000
 
 const linkAtom = atom({ plugin: 'tsukumo', key: 'link' } as const, { state: 'off' as const })
 const statusAtom = atom({ plugin: 'tsukumo', key: 'status' } as const, null)
+const troubleAtom = atom({ plugin: 'tsukumo', key: 'trouble' } as const, null)
 const isAssistantAtom = atom({ plugin: 'tsukumo', key: 'isAssistant' } as const, false)
 const draftsAtom = atom({ plugin: 'tsukumo', key: 'drafts' } as const, [])
 const inboxAtom = atom({ plugin: 'tsukumo', key: 'inbox' } as const, [])
@@ -66,6 +72,17 @@ let lastLineAt = 0
 let respawnDelay = RESPAWN_FIRST_MS
 let respawnTimer: Timer | null = null
 let submitting = false
+/** The main-loop turn running here; wakes are submitted only between turns (7.3). */
+let runningTurn: string | null = null
+/** Bad answers in a row, and when the router's socket was last asked (8.5 Card). */
+let badAnswers = 0
+let lastCheckAt = Number.NEGATIVE_INFINITY
+let checking = false
+/** The pane was opened here, so it follows the status. */
+let paneOpened = false
+/** The session a /clear or /resume left behind held the role (8.4). */
+let previousHeldRole = false
+let reRegistering: Promise<void> | null = null
 /** The current turn's origin is being confirmed with the router; tool calls wait for it. */
 let originReady: Promise<void> = Promise.resolve()
 
@@ -136,15 +153,25 @@ async function registerSession($: EngineInterface): Promise<boolean> {
   }
   secret = r.data.secret
   // The router revoked the old secret on the carry-over; nothing is left to send.
-  if (previous === carried) previous = null
+  if (previous === carried) {
+    previous = null
+    previousHeldRole = false
+  }
   await update($, statusAtom, () => r.data.status)
-  await update($, isAssistantAtom, () => r.data.isAssistant)
+  await setRole($, r.data.isAssistant)
   return r.data.isAssistant
 }
 
 /** After /clear or /resume: register under the new id, then re-attach if the role came along. */
 async function reRegisterIfNeeded($: EngineInterface) {
   if (!previous) return
+  reRegistering ??= reRegister($).finally(() => {
+    reRegistering = null
+  })
+  await reRegistering
+}
+
+async function reRegister($: EngineInterface) {
   const isAssistant = await registerSession($)
   if (isAssistant) {
     wantAttach = true
@@ -172,7 +199,15 @@ function stopAttach() {
 async function clearAssistantState($: EngineInterface) {
   await update($, queueAtom, () => [])
   await update($, inboxAtom, () => [])
-  await update($, isAssistantAtom, () => false)
+  await setRole($, false)
+}
+
+/** The role's instructions come and go with it (8.4). */
+async function setRole($: EngineInterface, isAssistant: boolean) {
+  if ((await read($, isAssistantAtom)) === isAssistant) return
+  await update($, isAssistantAtom, () => isAssistant)
+  // The next turn's context is rebuilt; the engine sends the file once, or says it no longer applies.
+  $.ui.invalidate('prompt.context')
 }
 
 function startAttach($: EngineInterface) {
@@ -260,12 +295,21 @@ async function checkSilence($: EngineInterface) {
   }
 }
 
+async function watch($: EngineInterface) {
+  try {
+    await checkSilence($)
+    await checkStatus($)
+  } catch (err) {
+    debug($, `watch: ${errText(err)}`)
+  }
+}
+
 async function onEvent($: EngineInterface, ev: RouterToAssistant) {
   switch (ev.type) {
     case 'hello':
       respawnDelay = RESPAWN_FIRST_MS
       await update($, linkAtom, () => ({ state: 'up' as const }))
-      await update($, isAssistantAtom, () => true)
+      await setRole($, true)
       // The router starts a new stream clean, waiting for no assistant_ready (7.3); so does the mod,
       // or the wakes the router now sends would sit unsubmitted, holding its one slot.
       await update($, dropPendingAtom, () => false)
@@ -302,6 +346,7 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
     case 'detached':
       wantAttach = false
       await clearAssistantState($)
+      void abortHandedOver($).catch(err => debug($, `abort: ${errText(err)}`))
       await update($, linkAtom, () => ({ state: 'detached' as const, why: ev.why === 'taken_over' ? 'the assistant moved to another session' : 'released' }))
       $.ui.toast(ev.why === 'taken_over' ? 'Tsukumo: the assistant moved to another session' : 'Tsukumo: this session is no longer the assistant')
       return
@@ -344,7 +389,8 @@ async function pumpSubmit($: EngineInterface) {
   submitting = true
   try {
     for (;;) {
-      if (await read($, dropPendingAtom)) return
+      // During a turn the wake stays here, where a detach takes it back; turn.complete pumps again.
+      if (runningTurn !== null || (await read($, dropPendingAtom))) return
       const wake = (await read($, queueAtom))[0]
       if (!wake) return
       // Out of the queue before the submit, so a reload mid-submit cannot submit it twice.
@@ -396,6 +442,22 @@ async function appendWake($: EngineInterface, wake: QueuedWake) {
   $.ui.toast(appendedToast(wake.refs.length))
 }
 
+// ---- Hand-over (7.3) ----
+
+/** The role moved while a wake's turn runs: its messages are the new assistant's now, so this turn ends. One the person typed into, or anyone else's, goes on. */
+async function abortHandedOver($: EngineInterface) {
+  await originReady
+  const turn = await read($, turnAtom)
+  if (turn?.origin.kind === 'wake' && !turn.isJoined && runningTurn === turn.turnId) await $.turn.abort({ turnId: turn.turnId })
+}
+
+/** A wake that was on its way into a turn when the role left: ended before the model sees it. */
+async function abortIfNotOurs($: EngineInterface, text: string, turnId: string) {
+  if (!wakeIdIn(text) || previous || (await read($, isAssistantAtom))) return
+  if ((await read($, promptsAtom)).some(p => p.text === text)) return
+  await $.turn.abort({ turnId })
+}
+
 // ---- Turn origin (8.4) ----
 
 async function onPromptSubmit($: EngineInterface, e: PromptSubmitInput) {
@@ -408,7 +470,9 @@ async function onPromptSubmit($: EngineInterface, e: PromptSubmitInput) {
     await update($, dropPendingAtom, () => false)
     void readyThenPump($).catch(err => debug($, `assistant_ready: ${errText(err)}`))
   }
-  if (e.turnId !== undefined && !isTypedInput(kind)) await downgradeIfWake($, e.turnId, kind)
+  if (e.turnId === undefined) return
+  if (isTypedInput(kind)) await update($, turnAtom, t => (t && t.turnId === e.turnId ? { ...t, isJoined: true } : t))
+  else await downgradeIfWake($, e.turnId, kind)
 }
 
 /**
@@ -451,10 +515,13 @@ async function onTurnStart($: EngineInterface, text: string, turnId: string) {
   if (found.kind !== 'wake') return
   const origin = await confirmWake($, found.wakeId, turnId)
   const turn: TurnRecord = origin.kind === 'wake' ? { turnId, origin, wakeId: origin.wakeId } : { turnId, origin }
-  await update($, turnAtom, () => turn)
-  if (origin.kind === 'wake') {
-    await update($, inboxAtom, list => list.map(r => (r.wakeId === origin.wakeId ? { ...r, state: 'started' as const } : r)))
+  await update($, turnAtom, t => (t?.turnId === turnId && t.isJoined ? { ...turn, isJoined: true } : turn))
+  // Refused because the role left while it was asked: the same as a wake that starts after that (7.3).
+  if (origin.kind !== 'wake') {
+    if (runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await abortIfNotOurs($, text, turnId)
+    return
   }
+  await update($, inboxAtom, list => list.map(r => (r.wakeId === origin.wakeId ? { ...r, state: 'started' as const } : r)))
 }
 
 async function onTurnComplete($: EngineInterface, turnId: string) {
@@ -472,6 +539,7 @@ async function onTurnComplete($: EngineInterface, turnId: string) {
     await update($, inboxAtom, list => list.filter(r => r.wakeId !== appended.wakeId))
   }
   await update($, turnAtom, t => (t?.turnId === turnId ? null : t))
+  void pumpSubmit($)
   if (wantAttach && !stopChild && !respawnTimer) startAttach($)
 }
 
@@ -573,7 +641,7 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
       const r = await op($, { op: 'designate_assistant', takeOver: cmd.takeOver }, { person })
       if (!r.ok) return r.error === 'assistant_attached' ? 'Another session is the assistant. /tsukumo assistant here --take-over moves it here.' : `Not changed: ${r.error}`
       wantAttach = true
-      await update($, isAssistantAtom, () => true)
+      await setRole($, true)
       startAttach($)
       return 'This session is now your chat assistant.'
     }
@@ -583,6 +651,7 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
       wantAttach = false
       stopAttach()
       await clearAssistantState($)
+      void abortHandedOver($).catch(err => debug($, `abort: ${errText(err)}`))
       await update($, linkAtom, () => ({ state: 'off' as const }))
       return 'This session is no longer the assistant; wakes wait until one attaches.'
     }
@@ -611,9 +680,136 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
   }
 }
 
+// ---- Drafts just placed (15.5 Notices) ----
+
+/** A link opens on the person's own Mac only: not from a hosted or remote session, nor for the phone app. */
+async function canOpenLinks($: EngineInterface, surface: string): Promise<boolean> {
+  if (surface === 'mobile') return false
+  try {
+    const info = await $.session.info()
+    return info.platform === 'macos' && !info.isHosted && !info.isWorkspaceRemote
+  } catch {
+    return false
+  }
+}
+
+/** Opens Slack where the draft is; that was the notice's purpose, so it goes. */
+async function openNotice($: EngineInterface, id: string) {
+  const url = noticesOf(await read($, statusAtom)).find(n => n.id === id)?.url
+  if (!isSlackLink(url)) return
+  try {
+    const ran = await $.process.run(openArgv(url), { timeoutMs: 5_000 })
+    if (ran.exitCode !== 0) throw new Error(`open exited ${ran.exitCode}`)
+  } catch (err) {
+    $.ui.toast(`Could not open Slack: ${oneLine(errText(err), 80)}`)
+    return
+  }
+  await clearNotice($, id)
+}
+
+async function clearNotice($: EngineInterface, id: string) {
+  const person = await personOp($, 'pane')
+  if (!person) return
+  const r = await op($, { op: 'clear_draft_notice', id }, { person })
+  if (!r.ok && r.error !== 'unknown_notice') {
+    $.ui.toast(`Not dismissed: ${r.error}`)
+    return
+  }
+  await update($, statusAtom, s => (s ? { ...s, draftNotices: noticesOf(s).filter(n => n.id !== id) } : s))
+}
+
+// ---- What other sessions show (8.5 Card) ----
+
+/**
+ * Asks the router's socket for its status where this session draws it but has
+ * no live link. No process of Tsukumo's is started, and no router.
+ */
+async function checkStatus($: EngineInterface) {
+  if (checking || wantAttach) return
+  const now = await $.clock.now()
+  if (now - lastCheckAt < (badAnswers > 0 ? 0 : CHECK_EVERY_MS)) return
+  checking = true
+  try {
+    if ((await $.session.surfaces()).length === 0) return
+    lastCheckAt = now
+    const answer = await askStatus($)
+    if (answer !== 'unknown' && !wantAttach) await onAnswer($, answer)
+  } finally {
+    checking = false
+  }
+}
+
+async function askStatus($: EngineInterface): Promise<RouterStatus | 'down' | 'unknown'> {
+  const base = (await $.env.get('TSUKUMO_HOME')) || expandHome('~/.tsukumo', (await $.env.get('HOME')) ?? '')
+  try {
+    const ran = await $.process.run(['/usr/bin/curl', '-s', '--max-time', '2', '--unix-socket', `${base}/router.sock`, 'http://router/status'], { timeoutMs: 5_000 })
+    const answer = readStatus(ran.exitCode, ran.stdout)
+    // Never set up here: no router is no trouble.
+    return answer === 'down' && !(await $.fs.exists(`${base}/state.db`)) ? 'unknown' : answer
+  } catch (err) {
+    debug($, `status check: ${errText(err)}`)
+    return 'unknown'
+  }
+}
+
+/** Counts a bad answer, or clears the trouble: one good answer is enough. */
+async function onAnswer($: EngineInterface, answer: RouterStatus | 'down') {
+  const text = answer === 'down' ? UNREACHABLE : troubleOf(answer)
+  badAnswers = text === null ? 0 : badAnswers + 1
+  if (text === null) await update($, troubleAtom, () => null)
+  else if (badAnswers >= BAD_ANSWERS) {
+    const at = await $.clock.now()
+    await update($, troubleAtom, () => ({ text, at }))
+  }
+  if (answer === 'down') return
+  const isNew = JSON.stringify(await read($, statusAtom)) !== JSON.stringify(answer)
+  if (!isNew) return
+  await update($, statusAtom, () => answer)
+  if (!paneOpened) return
+  const drafts = await op($, { op: 'list_drafts' })
+  if (drafts.ok) await update($, draftsAtom, () => drafts.data)
+}
+
+// ---- The role's instructions (8.4) ----
+
+/** The instruction file of the role, while this session holds it. */
+async function withRoleFile($: EngineInterface, context: PromptContextResult): Promise<PromptContextResult> {
+  const files = context.instructionFiles
+  if (!files || !(await holdsRole($))) return context
+  const { dir, assistantDir } = await paths($)
+  for (const file of assistantFiles(assistantDir, dir)) {
+    const text = await readOrNull($, file)
+    if (text === null) continue
+    const added = roleFile(file, text)
+    return holdsFile(files, added) ? context : { ...context, instructionFiles: [...files, added] }
+  }
+  debug($, 'no instructions found for the assistant role')
+  return context
+}
+
+/** After /clear or /resume the role comes along with the re-registration, so the first prompt waits for it, briefly. */
+async function holdsRole($: EngineInterface): Promise<boolean> {
+  // Under the same id still, the /clear or /resume has not taken effect: the turn's start registers it.
+  if (previous && previousHeldRole && previous.sessionId !== (await $.session.id())) {
+    const registered = reRegisterIfNeeded($).catch(err => debug($, `re-register: ${errText(err)}`))
+    await Promise.race([registered, $.clock.sleep(CONTEXT_WAIT_MS)])
+    if (previous) return false
+  }
+  return read($, isAssistantAtom)
+}
+
+async function readOrNull($: EngineInterface, path: string): Promise<string | null> {
+  try {
+    return await $.fs.read(path)
+  } catch {
+    return null
+  }
+}
+
 // ---- The pane and the band (8.5) ----
 
 async function openPane($: EngineInterface) {
+  paneOpened = true
   await $.ui.open({ id: PANE_ID, title: PANE_TITLE })
   await refreshPane($)
 }
@@ -658,7 +854,8 @@ async function toggleKey($: EngineInterface, key: string) {
 
 function uiOf($: EngineInterface, e: RenderInput<'Pane'> | RenderInput<'AbovePrompt'>): Ui {
   const table = $.ui.resolve(e)
-  return { Box: table.Box, Text: table.Text, Button: table.Button, ...('Svg' in table ? { Svg: table.Svg } : {}) }
+  // The terminal's table holds an Svg too, at run time only, which draws as an empty box.
+  return { Box: table.Box, Text: table.Text, Button: table.Button, ...(e.surface !== 'terminal' && 'Svg' in table ? { Svg: table.Svg } : {}) }
 }
 
 async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<RenderElement> {
@@ -666,19 +863,32 @@ async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<Ren
     read($, statusAtom), read($, linkAtom), read($, isAssistantAtom), read($, draftsAtom), read($, inboxAtom),
     read($, expandedAtom), $.clock.now(), $.session.id(),
   ])
-  const model = { status, link, isAssistant, drafts, rows, expanded, now, sessionId, columns: Math.max(30, e.props.bodyColumns - 2) }
+  const canOpen = await canOpenLinks($, e.surface)
+  const model = { status, link, isAssistant, drafts, rows, expanded, now, sessionId, canOpen, columns: Math.max(30, e.props.bodyColumns - 2) }
   return pane(uiOf($, e), model, {
     toggle: key => void toggleKey($, key),
     dismiss: ref => void paneDismiss($, ref),
     dismissDraft: id => void paneDismissDraft($, id),
+    openNotice: id => void openNotice($, id),
+    clearNotice: id => void clearNotice($, id),
     refresh: () => void refreshPane($),
   })
 }
 
 async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next: (e: RenderInput<'AbovePrompt'>) => Promise<RenderElement>): Promise<RenderElement> {
-  const [status, link, turn, sessionId] = await Promise.all([read($, statusAtom), read($, linkAtom), read($, turnAtom), $.session.id()])
-  if (e.props.hasSurvey || (!status && link.state === 'off')) return next(e)
-  return band(uiOf($, e), { status, link, sessionId, isWakeTurn: turn?.origin.kind === 'wake' }, () => void openPane($))
+  if (e.props.hasSurvey) return next(e)
+  const [status, link, turn, isAssistant, trouble, now] = await Promise.all([
+    read($, statusAtom), read($, linkAtom), read($, turnAtom), read($, isAssistantAtom), read($, troubleAtom), $.clock.now(),
+  ])
+  if (isAssistant || link.state === 'up' || link.state === 'starting' || link.state === 'down') {
+    const canOpen = await canOpenLinks($, e.surface)
+    return band(uiOf($, e), { status, link, isWakeTurn: turn?.origin.kind === 'wake', canOpen }, {
+      open: () => void openPane($),
+      openNotice: id => void openNotice($, id),
+    })
+  }
+  if (!trouble || now - trouble.at > TROUBLE_MAX_AGE_MS) return next(e)
+  return troubleBand(uiOf($, e), trouble.text, () => void openPane($))
 }
 
 // ---- Session start ----
@@ -687,7 +897,7 @@ async function begin($: EngineInterface, cwd: string) {
   sessionCwd = cwd
   await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your Slack assistant, drafts and inbox (status, assistant, policy, drafts…)' })
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
-  $.clock.every(WATCHDOG_EVERY_MS, () => void checkSilence($))
+  $.clock.every(WATCHDOG_EVERY_MS, () => void watch($))
   const isAssistant = await registerSession($)
   const { assistantDir } = await paths($)
   if (isAssistant || cwd.replace(/\/+$/, '') === assistantDir.replace(/\/+$/, '')) {
@@ -698,8 +908,10 @@ async function begin($: EngineInterface, cwd: string) {
 
 async function onSessionEnd($: EngineInterface, sessionId: string, reason: string) {
   stopAttach()
+  runningTurn = null
   // /clear or /resume: the process goes on under a new id with no session.start (8.4).
   if ((reason === 'clear' || reason === 'resume') && secret) {
+    previousHeldRole = await read($, isAssistantAtom)
     previous = { sessionId, secret }
     secret = null
     return
@@ -742,15 +954,30 @@ export const register: Register = (on, pluginOptions) => {
     return entered
   })
 
+  // A failed addition leaves the context as it was.
+  on('prompt.context', async ($, e: PromptContextInput, next) => {
+    const context = await next(e)
+    try {
+      return await withRoleFile($, context)
+    } catch (err) {
+      debug($, `instructions: ${errText(err)}`)
+      return context
+    }
+  })
+
   on('turn.start', async ($, e, next) => {
+    // Set before anything is awaited: no wake is submitted into this turn.
+    if (e.agentId === undefined) runningTurn = e.turnId
     const started = await next(e)
     // Only the main loop has an origin; a subagent's or teammate's turn is never one.
+    if (e.agentId === undefined) await abortIfNotOurs($, e.text, e.turnId).catch(err => debug($, `abort: ${errText(err)}`))
     if (e.agentId === undefined) originReady = onTurnStart($, e.text, e.turnId).catch(err => debug($, `turn start: ${errText(err)}`))
     return started
   })
 
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    if (e.agentId === undefined && runningTurn === e.turnId) runningTurn = null
     if (e.agentId === undefined) void onTurnComplete($, e.turnId).catch(err => debug($, `turn end: ${errText(err)}`))
     return done
   })

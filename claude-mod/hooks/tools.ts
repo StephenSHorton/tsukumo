@@ -3,7 +3,8 @@
 // field from known arguments: the model's input is never spread into a
 // request, so it can never carry a session, an origin or a person-op secret.
 
-import type { DraftState, DraftView, OpName, OpRequest, OpResult, Platform } from '../types'
+import type { DraftState, DraftView, OpName, OpRequest, OpResult, Platform, RouterStatus } from '../types'
+import { noticesOf } from './notices'
 
 /** An op as a tool builds it; the mod adds the session and the turn's origin. */
 export type OpBody = OpRequest extends infer R ? (R extends unknown ? Omit<R, 'sessionId' | 'turnOrigin' | 'person'> : never) : never
@@ -240,5 +241,7 @@ export function resultText(op: OpName, result: OpResult): string {
   const data = result.data as unknown
   if (op === 'get_messages' || op === 'get_message') return JSON.stringify((data as { fenced: string }).fenced)
   if (op === 'list_drafts') return JSON.stringify((data as DraftView[]).map(draftForModel))
+  // Who and where a notice is about is chat text, and nothing the model acts on (15.5 Notices).
+  if (op === 'status') return JSON.stringify({ ...(data as RouterStatus), draftNotices: noticesOf(data as RouterStatus).length })
   return JSON.stringify(data)
 }

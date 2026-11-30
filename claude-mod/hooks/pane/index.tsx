@@ -3,9 +3,12 @@
 // plain data; register.tsx reads the state and hands in the actions.
 
 import type { Link, RouterStatus } from '../../types'
+import { slackUp } from '../health'
 import { MARK_GLYPH, SLACK, slackMarkSvg } from '../look'
 import { type DraftsActions, type DraftsModel, draftsSection } from './drafts'
 import { type InboxActions, type InboxModel, inboxSection } from './inbox'
+import { noticesOf } from '../notices'
+import { noticesSection, type NoticesActions } from './notices'
 import type { Ui } from './row'
 
 export const PANE_ID = 'tsukumo'
@@ -15,9 +18,10 @@ export type PaneModel = DraftsModel &
   InboxModel & {
     link: Link
     sessionId: string
+    canOpen: boolean
   }
 
-export type PaneActions = InboxActions & DraftsActions & { refresh: () => void }
+export type PaneActions = InboxActions & DraftsActions & NoticesActions & { refresh: () => void }
 
 /** Slack's state in one phrase, and whether it is fine. */
 export function slackState(status: RouterStatus | null): { text: string; isUp: boolean } {
@@ -25,10 +29,10 @@ export function slackState(status: RouterStatus | null): { text: string; isUp: b
   if (status.accounts.length === 0) return { text: 'no Slack account (/tsukumo setup)', isUp: false }
   const down = status.accounts.find(a => a.state !== 'up')
   if (down) return { text: `${down.workspaceName} ${down.state}${down.detail ? `: ${down.detail}` : ''}`, isUp: false }
-  return { text: `${status.accounts.map(a => a.workspaceName).join(', ')} up`, isUp: true }
+  return { text: `${status.accounts.map(a => a.workspaceName).join(', ')} up`, isUp: slackUp(status) }
 }
 
-/** The assistant link is in trouble: it died, another session holds the role, or the role moved away (red, 4.3). */
+/** Something to say about the assistant link: it died, another session holds the role, or the role moved away (4.3). */
 export function linkTrouble(link: Link): boolean {
   return link.state === 'down' || link.state === 'refused' || link.state === 'detached'
 }
@@ -39,19 +43,11 @@ export function assistantWord(status: RouterStatus | null, sessionId: string): '
   return status.assistant.sessionId === sessionId ? 'here' : 'elsewhere'
 }
 
-/** The mark: Slack's four colours where the surface draws SVG, the channel sign elsewhere. */
-export function mark(ui: Ui, isUp: boolean) {
+/** The mark: Slack's four colours where the surface draws SVG, a glyph in one of them elsewhere; grey when not connected. */
+export function mark(ui: Ui, isUp: boolean, color: string = SLACK.blue) {
   const { Svg, Text } = ui
   if (Svg) return <Svg key="mark" source={slackMarkSvg(isUp ? undefined : '#8a8a8a')} alt="Slack" width={14} height={14} />
-  return isUp ? (
-    <Text backgroundColor={SLACK.aubergine} color="#FFFFFF" bold>
-      {` ${MARK_GLYPH} `}
-    </Text>
-  ) : (
-    <Text dimColor bold>
-      {` ${MARK_GLYPH} `}
-    </Text>
-  )
+  return isUp ? <Text color={color}>{MARK_GLYPH}</Text> : <Text dimColor>{MARK_GLYPH}</Text>
 }
 
 export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
@@ -82,6 +78,7 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
           {w}
         </Text>
       ))}
+      {noticesSection(ui, { notices: noticesOf(model.status), canOpen: model.canOpen, now: model.now }, act)}
       <Box marginTop={1} flexDirection="column">
         {draftsSection(ui, model, act)}
       </Box>
