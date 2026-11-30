@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
 import { EnvFileModeError } from '../secrets.ts'
@@ -145,6 +145,38 @@ describe('router lifecycle (4.3)', () => {
     await r!.done
     expect(lines.some((l) => l.includes('no longer ours'))).toBe(true)
     expect(existsSync(t.paths.lock)).toBe(true)
+  })
+
+  test('stopping after the lock was lost leaves the next router its socket (4.3)', async () => {
+    t = tempHome()
+    const r = await run({ lockCheckMs: 20 })
+    const next = Bun.serve({ unix: join(t.home, 'next.sock'), fetch: () => Response.json({ pid: 4242 }) })
+    try {
+      writeFileSync(t.paths.lock, JSON.stringify({ pid: 4242, startedAt: 0 }))
+      renameSync(join(t.home, 'next.sock'), t.paths.sock)
+      await r!.done
+      expect((await socketStatus())?.pid).toBe(4242)
+    } finally {
+      await next.stop(true)
+    }
+  })
+
+  test('stopping with the lock lost keeps even its own socket file: unlinking is for the holder', async () => {
+    t = tempHome()
+    const r = await run()
+    writeFileSync(t.paths.lock, JSON.stringify({ pid: 4242, startedAt: 0 }))
+    await r!.stop()
+    expect(existsSync(t.paths.sock)).toBe(true)
+  })
+
+  test('a router whose socket file is gone stops, so launchd or the next call starts one that can be reached', async () => {
+    t = tempHome()
+    const { log, lines } = memoryLog()
+    const r = await run({ lockCheckMs: 20, log })
+    rmSync(t.paths.sock)
+    await r!.done
+    expect(lines.some((l) => l.includes('the socket is gone'))).toBe(true)
+    expect(existsSync(t.paths.lock)).toBe(false)
   })
 
   test('status names the build: the service, and no sha for a development copy; also while starting', async () => {

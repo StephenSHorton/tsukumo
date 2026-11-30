@@ -18,6 +18,12 @@ export interface SingletonOptions {
    * than this whose pid exists counts as starting, not stale.
    */
   startupGraceMs?: number
+  /**
+   * Called before a lock is broken whose holder does not answer but whose pid
+   * exists: ends that process if it is the very router that wrote the lock (4.3).
+   * False when it answered after all, or would not end: the lock is left alone.
+   */
+  endHolder: (holder: LockHolder) => Promise<boolean>
   /** A router.lock.break older than this was left by a crashed breaker (4.3). */
   breakStaleMs?: number
 }
@@ -26,7 +32,8 @@ export type AcquireResult =
   | { acquired: true; release: () => void; held: () => boolean }
   | { acquired: false; holder: LockHolder | null }
 
-const DEFAULT_GRACE_MS = 10_000
+/** Covers opening and migrating the database, which happens before the socket listens. */
+export const DEFAULT_GRACE_MS = 30_000
 const DEFAULT_BREAK_STALE_MS = 10_000
 const MAX_ATTEMPTS = 20
 
@@ -37,6 +44,60 @@ export function pidExists(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM'
   }
+}
+
+/**
+ * Whether `pid` is the process that wrote a lock at `startedAt`, not one that
+ * got its number later: it runs a router and started before the lock was
+ * written. False when in doubt.
+ */
+export function sameRouter(holder: LockHolder): boolean {
+  const r = Bun.spawnSync(['/bin/ps', '-ww', '-o', 'lstart=,command=', '-p', String(holder.pid)], {
+    env: { LC_ALL: 'C', TZ: 'UTC' }, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5_000,
+  })
+  return r.exitCode === 0 && isRouterLine(r.stdout.toString(), holder.startedAt)
+}
+
+/** One `ps -o lstart=,command=` line (C locale, UTC). */
+export function isRouterLine(line: string, startedAt: number): boolean {
+  const m = /^\s*(\w{3}\s+\w{3}\s+\d+ [\d:]+ \d{4})\s+(.*)$/s.exec(line)
+  if (!m) return false
+  const started = Date.parse(`${m[1]} UTC`)
+  return started <= startedAt && /\brouter(\/main)?\.ts\b/.test(m[2]!)
+}
+
+export interface EndHolderEffects {
+  /** The pid the socket reports, asked once more: a sleeping machine can cost one probe. */
+  probePid: () => Promise<number | null>
+  sameRouter: (holder: LockHolder) => boolean
+  pidExists: (pid: number) => boolean
+  kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
+  log: (level: 'warn', msg: string, data?: object) => void
+  /** For the SIGTERM to work. */
+  termMs?: number
+  /** For the SIGKILL to work. */
+  killMs?: number
+}
+
+/**
+ * 4.3: a router that holds the lock and no longer answers (stalled, its socket
+ * gone) is ended before its lock is broken, so two never share the Slack app or
+ * the database. Any other process with that pid is not touched.
+ */
+export async function endSilentRouter(holder: LockHolder, fx: EndHolderEffects): Promise<boolean> {
+  if (!fx.sameRouter(holder)) return true
+  if ((await fx.probePid()) === holder.pid) return false
+  const gone = async (ms: number): Promise<boolean> => {
+    for (const until = Date.now() + ms; Date.now() < until && fx.pidExists(holder.pid);) await Bun.sleep(20)
+    return !fx.pidExists(holder.pid)
+  }
+  fx.log('warn', 'the router holding the lock does not answer; ending it', { pid: holder.pid })
+  fx.kill(holder.pid, 'SIGTERM')
+  if (await gone(fx.termMs ?? 5_000)) return true
+  // Checked again: the pid may have changed hands while we waited.
+  if (!fx.sameRouter(holder)) return true
+  fx.kill(holder.pid, 'SIGKILL')
+  return gone(fx.killMs ?? 2_000)
 }
 
 /** O_EXCL create; false when the file exists. */
@@ -123,8 +184,8 @@ function breakStaleLock(opts: SingletonOptions, staleRaw: string | null): void {
 }
 
 export async function acquireLock(opts: SingletonOptions): Promise<AcquireResult> {
-  const mine = JSON.stringify({ pid: opts.pid, startedAt: opts.now() } satisfies LockHolder)
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const mine = JSON.stringify({ pid: opts.pid, startedAt: opts.now() } satisfies LockHolder)
     if (createExclusive(opts.paths.lock, mine)) {
       // A router still answering means the lock was lost, not that it is free.
       if ((await opts.probePid()) !== null) {
@@ -143,7 +204,10 @@ export async function acquireLock(opts: SingletonOptions): Promise<AcquireResult
     }
     const raw = readText(opts.paths.lock)
     if (raw === null) continue
-    if (await holderAlive(opts, raw)) return { acquired: false, holder: parseHolder(raw) }
+    const holder = parseHolder(raw)
+    if (await holderAlive(opts, raw)) return { acquired: false, holder }
+    // Before the break: whoever gets the lock next may rely on the old one being gone.
+    if (holder && holder.pid !== opts.pid && opts.pidExists(holder.pid) && !(await opts.endHolder(holder))) return { acquired: false, holder }
     breakStaleLock(opts, raw)
     await Bun.sleep(20)
   }

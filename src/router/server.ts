@@ -1,6 +1,8 @@
 // HTTP over the router's unix socket (design v2, 4.3 and 4.4): status, the
 // assistant's attach stream with heartbeats, one-shot ops, stop.
 
+import { renameSync, rmSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import type { Engine } from '../core/engine-api.ts'
 import type { Account } from '../core/types.ts'
@@ -40,7 +42,10 @@ export interface RouterServer {
    */
   setStopping(): void
   assistantAttached(): boolean
-  stop(): Promise<void>
+  /** `unlink`: also removes the socket file, if it is still ours. */
+  stop(opts?: { unlink: boolean }): Promise<void>
+  /** The socket file is still ours. */
+  reachable(): boolean
 }
 
 const STOP_GRACE_MS = 1_000
@@ -234,9 +239,13 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
 
   const previousUmask = process.umask(0o177)
   let server: ReturnType<typeof Bun.serve>
+  // Bun's stop() unlinks the path it bound, whoever owns it by then. So it binds a name of
+  // our own, renamed into place: the public path is only ever removed below (4.3).
+  const bound = join(dirname(opts.sock), `r.${process.pid}`)
+  rmSync(bound, { force: true })
   try {
     server = Bun.serve({
-      unix: opts.sock,
+      unix: bound,
       // Attach streams stay quiet up to a heartbeat; Bun's 10 s default would cut them.
       // Bun's types omit idleTimeout for unix sockets, but Bun 1.4 honours it there.
       ...({ idleTimeout: 0 } as object),
@@ -263,16 +272,29 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   } finally {
     process.umask(previousUmask)
   }
+  const inode = (path: string): string | null => {
+    try {
+      const s = statSync(path, { bigint: true })
+      return `${s.dev}:${s.ino}:${s.birthtimeNs}`
+    } catch {
+      return null
+    }
+  }
+  renameSync(bound, opts.sock)
+  const ours = inode(opts.sock)
+  const reachable = (): boolean => inode(opts.sock) === ours
 
   return {
+    reachable,
     setReady: () => void (ready = true),
     setStopping: () => void (stopping = true),
     assistantAttached: () => streams.size > 0,
-    async stop() {
+    async stop({ unlink } = { unlink: true }) {
       for (const s of [...streams.values()]) s.close('router_stop')
       // Graceful first, so in-flight answers (including /stop's own) are flushed.
       await Promise.race([server.stop(), Bun.sleep(STOP_GRACE_MS)])
       await server.stop(true)
+      if (unlink && reachable()) rmSync(opts.sock, { force: true })
     },
   }
 }

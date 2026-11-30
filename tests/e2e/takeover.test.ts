@@ -20,7 +20,7 @@ afterEach(async () => {
 
 function start(...args: string[]): Bun.Subprocess {
   const p = Bun.spawn([process.execPath, '--no-env-file', SCRIPT, ...args], {
-    env: { PATH: process.env.PATH ?? '', HOME: t.home, TSUKUMO_HOME: t.home }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+    env: { PATH: process.env.PATH ?? '', HOME: t.home, TSUKUMO_HOME: t.home, TSK_GRACE_MS: '300' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
   })
   procs.push(p)
   return p
@@ -108,6 +108,22 @@ describe('service hand-over, real processes (4.6, A24)', () => {
     const service = start('--service')
     await until((s) => s?.pid === service.pid)
   }, 20_000)
+
+  for (const arg of ['--service', '']) {
+    test(`a stalled router (it exists, it does not answer) is ended first: never two on Slack, and the socket stays (${arg || 'on demand'})`, async () => {
+      t = tempHome()
+      const old = start()
+      await until((s) => s?.pid === old.pid)
+      old.kill('SIGSTOP')
+      const next = start(...(arg ? [arg] : []))
+      await until((s) => s?.pid === next.pid, 40_000)
+      expect(old.signalCode).toBe('SIGKILL')
+      // The killed one wrote no "down": count it out by its exit.
+      expect(readFileSync(join(t.home, 'slack.txt'), 'utf8')).toBe(`up ${old.pid}\nup ${next.pid}\n`)
+      await Bun.sleep(300)
+      expect((await probeStatus(t.paths.sock))?.pid).toBe(next.pid)
+    }, 60_000)
+  }
 
   test('started on demand while the service is up: leaves with exit 0', async () => {
     t = tempHome()

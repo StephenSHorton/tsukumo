@@ -28,6 +28,7 @@ function world(over: Partial<TakeoverOptions> = {}): { w: World; opts: TakeoverO
         w.probe = null
       },
       pidExists: (pid) => w.alive.has(pid),
+      endHolder: async () => true,
       pollMs: 5, standbyMs: 5, termAfterMs: 60, killAfterMs: 120, goneMs: 100,
       ...over,
     },

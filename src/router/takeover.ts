@@ -5,7 +5,7 @@
 
 import type { RouterPaths } from '../ipc/client.ts'
 import type { Logger } from './log.ts'
-import { acquireLock, type AcquireResult } from './singleton.ts'
+import { acquireLock, type AcquireResult, type LockHolder } from './singleton.ts'
 
 /** What GET /status says about the router that answers, whatever its status code. */
 export interface StatusProbe { pid: number; service: boolean }
@@ -20,6 +20,9 @@ export interface TakeoverOptions {
   askStop: () => Promise<void>
   kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
   pidExists: (pid: number) => boolean
+  /** Ends a holder that does not answer (4.3). */
+  endHolder: (holder: LockHolder) => Promise<boolean>
+  startupGraceMs?: number
   /** Gives up then (deploy); the service never does. */
   deadline?: number
   pollMs?: number
@@ -27,7 +30,7 @@ export interface TakeoverOptions {
   standbyMs?: number
   termAfterMs?: number
   killAfterMs?: number
-  /** For a displaced process to exit once we hold the lock. Below the lock's 10 s start grace. */
+  /** For a displaced process to exit once we hold the lock. Below the lock's 30 s start grace. */
   goneMs?: number
 }
 
@@ -72,7 +75,7 @@ export async function takeOver(opts: TakeoverOptions): Promise<Held | null> {
   return null
 }
 
-/** Two routers on one Slack app would split its events; the old one's cleanup would also remove our socket. */
+/** Two routers on one Slack app would split its events; an old copy's cleanup would also remove our socket. */
 async function waitGone(pids: number[], opts: TakeoverOptions): Promise<void> {
   const until = Date.now() + (opts.goneMs ?? 5_000)
   for (const pid of pids) {

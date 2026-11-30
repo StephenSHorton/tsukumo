@@ -9,8 +9,8 @@ import {
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
-import { ensureHome, probeStatus, request, routerPaths, type RouterPaths } from '../ipc/client.ts'
-import { probeRouter } from '../router/main.ts'
+import { ensureHome, probeStatus, routerPaths, type RouterPaths } from '../ipc/client.ts'
+import { lockEffects } from '../router/main.ts'
 import type { Logger } from '../router/log.ts'
 import { takeOver } from '../router/takeover.ts'
 import { BACKUP_RE, fileTime, schemaVersion } from '../store/db.ts'
@@ -303,8 +303,7 @@ async function rollback(c: Ctx, p: Plan, started: number, why: string): Promise<
   // No router may start while the database is looked at: deploy holds the lock itself.
   const lock = await takeOver({
     paths: c.paths, pid: c.t.pid, now: c.fx.now, log: quiet, deadline: c.fx.now() + (c.o.lockMs ?? 60_000),
-    probe: () => probeRouter(c.paths.sock), pidExists: c.fx.pidExists, kill: c.fx.kill,
-    askStop: async () => void (await request(c.paths.sock, 'POST', '/stop', undefined, AbortSignal.timeout(5_000))),
+    ...lockEffects(c.paths, quiet, c.fx),
   })
   if (!lock) throw new DeployError('a router would not stop, so the database was not checked; the service is not loaded. Stop it, then run bun run deploy again')
   try {

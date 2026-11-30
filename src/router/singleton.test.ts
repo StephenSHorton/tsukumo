@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
-import { acquireLock, parseHolder, type SingletonOptions } from './singleton.ts'
+import { acquireLock, endSilentRouter, isRouterLine, parseHolder, sameRouter, type EndHolderEffects, type SingletonOptions } from './singleton.ts'
 import { tempHome, type TempHome } from './testkit.ts'
 
 const NOW = 1_700_000_000_000
@@ -15,6 +15,7 @@ function opts(over: Partial<SingletonOptions> = {}): SingletonOptions {
     paths: t.paths, pid: 4242, now: () => NOW,
     probePid: async () => null,
     pidExists: () => false,
+    endHolder: async () => true,
     ...over,
   }
 }
@@ -130,5 +131,79 @@ describe('stale lock (R7)', () => {
     const r = await acquireLock(opts({ probePid: async () => 1234 }))
     expect(r.acquired).toBe(false)
     expect(existsSync(t.paths.lock)).toBe(false)
+  })
+})
+
+describe('a holder that does not answer (4.3)', () => {
+  const HOLDER = { pid: 1234, startedAt: OLD }
+
+  test('is ended before its lock is broken; a lock whose router would not end, or answered after all, is left', async () => {
+    t = tempHome()
+    writeLock(1234, OLD)
+    const seen: boolean[] = []
+    const r = await acquireLock(opts({ pidExists: () => true, endHolder: async (h) => (expect(h).toEqual(HOLDER), seen.push(existsSync(t.paths.lock)), true) }))
+    expect(r.acquired).toBe(true)
+    expect(seen).toEqual([true])
+    writeLock(1234, OLD)
+    expect((await acquireLock(opts({ pidExists: () => true, endHolder: async () => false }))).acquired).toBe(false)
+    expect(parseHolder(readFileSync(t.paths.lock, 'utf8'))?.pid).toBe(1234)
+  })
+
+  test('a lock of a dead pid, or of our own pid from before, ends nothing', async () => {
+    t = tempHome()
+    const never = async (): Promise<boolean> => { throw new Error('ended') }
+    writeLock(DEAD_PID, OLD)
+    expect((await acquireLock(opts({ endHolder: never }))).acquired).toBe(true)
+    writeLock(4242, OLD)
+    expect((await acquireLock(opts({ pidExists: () => true, endHolder: never }))).acquired).toBe(true)
+  })
+
+  function effects(over: Partial<EndHolderEffects> = {}): { kills: string[]; fx: EndHolderEffects } {
+    const kills: string[] = []
+    let alive = true
+    return {
+      kills,
+      fx: {
+        probePid: async () => null, sameRouter: () => true, pidExists: () => alive, log: () => {}, termMs: 40, killMs: 40,
+        kill: (_pid, sig) => {
+          kills.push(sig)
+          if (sig === 'SIGKILL') alive = false
+        },
+        ...over,
+      },
+    }
+  }
+
+  test('SIGTERM, then SIGKILL; true once it is gone', async () => {
+    const { kills, fx } = effects()
+    expect(await endSilentRouter(HOLDER, fx)).toBe(true)
+    expect(kills).toEqual(['SIGTERM', 'SIGKILL'])
+    const stubborn = effects({ pidExists: () => true })
+    expect(await endSilentRouter(HOLDER, stubborn.fx)).toBe(false)
+  })
+
+  test('another process with its pid is never signalled, nor one that answers the second probe', async () => {
+    const reused = effects({ sameRouter: () => false })
+    expect(await endSilentRouter(HOLDER, reused.fx)).toBe(true)
+    const busy = effects({ probePid: async () => 1234 })
+    expect(await endSilentRouter(HOLDER, busy.fx)).toBe(false)
+    let asked = 0
+    const replaced = effects({ sameRouter: () => asked++ === 0 })
+    expect(await endSilentRouter(HOLDER, replaced.fx)).toBe(true)
+    expect([...reused.kills, ...busy.kills, ...replaced.kills]).toEqual(['SIGTERM'])
+  })
+
+  test('the router that wrote the lock: a router by its command, started before the lock', () => {
+    const at = Date.parse('2026-11-30T21:43:45Z')
+    const line = (cmd: string, day = '30') => `Mon Nov ${day} 21:43:44 2026     ${cmd}\n`
+    expect(isRouterLine(line('/opt/bun --no-env-file /x/src/router/main.ts --service'), at)).toBe(true)
+    expect(isRouterLine(line('/opt/bun /x/src/router/main.ts'), at - 60_000)).toBe(false)
+    expect(isRouterLine(line('/opt/bun /x/src/cli/deploy.ts'), at)).toBe(false)
+    expect(isRouterLine(line('vim notes.txt', ' 1'), at)).toBe(false)
+    expect(isRouterLine('', at)).toBe(false)
+  })
+
+  test('sameRouter reads the real process table: this test is not a router', () => {
+    expect(sameRouter({ pid: process.pid, startedAt: Date.now() })).toBe(false)
   })
 })

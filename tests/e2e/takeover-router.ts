@@ -19,6 +19,8 @@ engine.stop = async () => {
 }
 const router = await runRouter({
   home, service: process.argv.includes('--service'), log: createLogger(() => {}),
+  // So a test need not wait out the start grace of a stalled router.
+  startupGraceMs: Number(process.env.TSK_GRACE_MS ?? 10_000),
   deps: () => ({ engine, secrets: memorySessionSecrets() }),
 })
 if (!router) process.exit(0)

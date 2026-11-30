@@ -8,8 +8,8 @@ import { checkEnvFileMode, openTokenStore } from '../secrets.ts'
 import { checkLiveHome, deployedSha, type HomeGuard } from '../service/app.ts'
 import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } from './log.ts'
 import { startRouterServer } from './server.ts'
-import { acquireLock, pidExists, type AcquireResult } from './singleton.ts'
-import { killQuiet, takeOver, type StatusProbe } from './takeover.ts'
+import { acquireLock, endSilentRouter, pidExists, sameRouter, type AcquireResult } from './singleton.ts'
+import { killQuiet, takeOver, type StatusProbe, type TakeoverOptions } from './takeover.ts'
 import { createRouterDeps, loadSlackAdapters, watchForWorkspaces, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
@@ -29,6 +29,7 @@ export interface RunRouterOptions {
   /** What the live-home guard sees (10.4); injected in tests. */
   guard?: Omit<HomeGuard, 'home'>
   lockCheckMs?: number
+  startupGraceMs?: number
   heartbeatMs?: number
   silenceMs?: number
 }
@@ -50,14 +51,22 @@ export async function probeRouter(sock: string): Promise<StatusProbe | null> {
   }
 }
 
-async function takeLock(paths: RouterPaths, service: boolean, log: Logger, now: () => number): Promise<AcquireResult> {
+/** What taking the lock needs of the machine; deploy takes it the same way (10.4). */
+export function lockEffects(
+  paths: RouterPaths, log: Logger, fx: { pidExists: (pid: number) => boolean; kill: TakeoverOptions['kill'] } = { pidExists, kill: killQuiet },
+): Pick<TakeoverOptions, 'probe' | 'askStop' | 'endHolder' | 'pidExists' | 'kill'> {
   const probe = () => probeRouter(paths.sock)
-  if (!service) return acquireLock({ paths, pid: process.pid, now, probePid: async () => (await probe())?.pid ?? null, pidExists })
-  const held = await takeOver({
-    paths, pid: process.pid, now, log, probe, pidExists, kill: killQuiet,
+  return {
+    ...fx, probe,
+    endHolder: (h) => endSilentRouter(h, { ...fx, sameRouter, log, probePid: async () => (await probe())?.pid ?? null }),
     askStop: async () => void (await request(paths.sock, 'POST', '/stop', undefined, AbortSignal.timeout(LIVENESS_TIMEOUT_MS))),
-  })
-  return held ?? { acquired: false, holder: null }
+  }
+}
+
+async function takeLock(paths: RouterPaths, opts: RunRouterOptions, log: Logger, now: () => number): Promise<AcquireResult> {
+  const fx = { ...lockEffects(paths, log), paths, pid: process.pid, now, startupGraceMs: opts.startupGraceMs }
+  if (!opts.service) return acquireLock({ ...fx, probePid: async () => (await fx.probe())?.pid ?? null })
+  return (await takeOver({ ...fx, log })) ?? { acquired: false, holder: null }
 }
 
 /**
@@ -73,7 +82,7 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   checkEnvFileMode(opts.home)
   const paths = routerPaths(opts.home)
 
-  const lock = await takeLock(paths, opts.service ?? false, log, now)
+  const lock = await takeLock(paths, opts, log, now)
   if (!lock.acquired) {
     log('info', 'another router is running', { pid: lock.holder?.pid })
     return null
@@ -105,13 +114,12 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
         // stale lock to break, so two routers never share the Slack app (4.3).
         server.setStopping()
         await deps.engine.stop()
-        await server.stop()
+        // Only our own socket file, and only while the lock is ours (4.3): else it is the next router's.
+        await server.stop({ unlink: lock.held() })
         deps.close?.()
       } catch (err) {
         log('error', 'error while stopping', { err })
       } finally {
-        // Bun's server.stop() removes its own socket file; no second unlink here,
-        // since 4.3 allows unlinking the path only while holding the lock.
         lock.release()
         log('info', 'router stopped')
         resolveDone()
@@ -156,10 +164,10 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   prune()
   pruneTimer = setInterval(prune, PRUNE_EVERY_MS)
 
-  // 4.3: without the lock nobody reaches this router, and it would share the Slack app with the next one.
+  // 4.3: without the lock or the socket nobody reaches this router, and it would share the Slack app with the next one.
   lockTimer = setInterval(() => {
-    if (lock.held()) return
-    log('error', 'router.lock is no longer ours; stopping')
+    if (lock.held() && server.reachable()) return
+    log('error', lock.held() ? 'the socket is gone; stopping' : 'router.lock is no longer ours; stopping')
     void stop()
   }, opts.lockCheckMs ?? LOCK_CHECK_MS)
 
