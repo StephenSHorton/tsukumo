@@ -7,8 +7,9 @@ Notes for coding agents working in this repo. Human docs: [README.md](README.md)
 - `src/core/`: the platform-agnostic core. Contracts (`types.ts`, `refs.ts`, `engine-api.ts`) plus classify, policy, the gate, drafts, inbox, catch-up and the wake prompt. Pure where it can be; tested against in-memory SQLite and `src/adapters/fake.ts`.
 - `src/store/`: the one SQLite file (`bun:sqlite`), migrations and the `Repo`.
 - `src/adapters/`: one adapter per platform behind `adapter.ts`. Slack first (Socket Mode, user token, no bot); Discord in M3.
-- `src/router/`: one router per machine, started on demand. Holds the tokens, the adapters, the gate and the IPC socket (`~/.tsukumo/router.sock`, HTTP over a unix socket).
-- `src/cli/`: `attach.ts` (the assistant's event stream), `call.ts` (one op per tool call), `setup.ts` (`bun run setup`).
+- `src/router/`: one router per machine, always on: a LaunchAgent runs it (`--service`), or it starts on demand where no service is installed. Holds the tokens, the adapters, the gate and the IPC socket (`~/.tsukumo/router.sock`, HTTP over a unix socket).
+- `src/cli/`: `attach.ts` (the assistant's event stream), `call.ts` (one op per tool call), `setup.ts` (`bun run setup`), `deploy.ts` (`bun run deploy`).
+- `src/service/`: the LaunchAgent, the installed copies and the live-home guard, deploy and rollback (design 4.6, 10.4). Every effect injected.
 - `src/ipc/protocol.ts`: the ops and events between the router and the mod.
 - `claude-mod/`: the Claude Code plugin `tsukumo`: tools, `/tsukumo` commands, pane, wake submission, turn origin. `.claude-plugin/marketplace.json` makes the repo its marketplace.
 - `templates/assistant/`: the assistant folder's `CLAUDE.md` and deny rules, filled in by setup.
@@ -34,9 +35,11 @@ Notes for coding agents working in this repo. Human docs: [README.md](README.md)
 
 ## Running it while developing
 
+The live router runs from its own copy, `~/.tsukumo/app/current`, under launchd. Nothing you build may open the live home: a checkout or worktree refuses to run a router on `~/.tsukumo` (`dev_checkout`). Don't set `TSUKUMO_ALLOW_DEV_HOME` to get round it, and don't weaken the guard; use a short temp `TSUKUMO_HOME` and the fake adapter (`tests/e2e/smoke-router.ts`). In tests, launchd, git, installs and other processes are always fakes: no test may run the real `launchctl`, name the real home, or write to `~/Library`. Deploying (`bun run deploy`) is the person's call, from a clean committed tree.
+
 Load the plugin straight from the checkout: `~/.claude/settings.json` sets `CLAUDE_CODE_PLUGIN_DIRS=<checkout>/claude-mod` and `CLAUDE_CODE_PLUGIN_DIR_WATCH=1`. Don't also install it from the marketplace; a marketplace install runs the copy cached at install time. Changing the person's Claude Code settings is their call: show the change, don't make it unasked.
 
-After changing router code, stop the running router (`curl --unix-socket ~/.tsukumo/router.sock -X POST http://router/stop`) so the next attach or call starts the new code.
+The mod's tools run from the deployed copy whatever folder the plugin was loaded from. New router code goes live with `bun run deploy` only; `POST /stop` on the socket restarts the same version.
 
 ## Checks
 

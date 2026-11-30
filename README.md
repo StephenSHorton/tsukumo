@@ -8,7 +8,7 @@
 
 Tsukumo gives you a chat assistant that lives in Claude Code. When someone DMs you on Slack, @mentions you, or replies in a thread you're in, your assistant session wakes up with the message. It can read your repos, run your tools and ask your other sessions, then write the answer. Whether that answer goes out from your account, waits as a draft for your OK, or just gets flagged to you is up to rules you set.
 
-Nothing to host. It runs on your machine, keeps its state in one local file, and listens only while you use it.
+Nothing to host. It runs on your machine, keeps its state in one local file, and listens whenever you are logged in.
 
 > Status: v2 is being built (milestone M1, Slack). Discord comes after, on the same core. The design is in [docs/design/v2.md](docs/design/v2.md).
 
@@ -61,11 +61,16 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    bun run setup
    ```
    It asks your name, prints a Slack app manifest to paste, walks you through the two tokens, checks them with Slack, stores them in your macOS Keychain (or `~/.tsukumo/.env`, mode 600), and creates `~/.tsukumo/assistant`. Run it again for each extra Slack workspace.
-3. **Load the plugin.** Merge the lines setup prints into `~/.claude/settings.json`:
-   ```json
-   { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/projects/tsukumo/claude-mod", "CLAUDE_CODE_PLUGIN_DIR_WATCH": "1" } }
+3. **Deploy.** Install the router as a login service (macOS):
+   ```sh
+   bun run deploy
    ```
-4. **Start the assistant.**
+   It copies the current commit to `~/.tsukumo/app/<sha>`, starts it with launchd (label `dev.tsukumo.router`) and waits until it answers. It starts at login and comes back after a crash. Run it again to update; if the new version does not come up, the old one is put back. `--dry-run` shows what it would do, `--uninstall` removes the service. Details: design [10.4](docs/design/v2.md).
+4. **Load the plugin.** Merge the line deploy prints into `~/.claude/settings.json`:
+   ```json
+   { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/Users/you/.tsukumo/app/current/claude-mod" } }
+   ```
+5. **Start the assistant.**
    ```sh
    cd ~/.tsukumo/assistant && claude
    ```
@@ -76,7 +81,7 @@ Commands, tools and the pane are in [claude-mod/README.md](claude-mod/README.md)
 ## Privacy
 
 - **Local only.** No server, no relay, no telemetry. Message text stays on your machine.
-- **One file.** State is one SQLite file, `~/.tsukumo/state.db`. Tokens are in the Keychain or a mode-600 `.env`, never in the checkout.
+- **One file.** State is one SQLite file, `~/.tsukumo/state.db`, with a few backups in `~/.tsukumo/backups`, made before an update changes its format. Tokens are in the Keychain or a mode-600 `.env`, never in the checkout.
 - **Only the router holds tokens.** The assistant, your other sessions and the model never see them. The assistant folder ships with deny rules for the token file, the database and the router socket.
 - **Small scopes.** The app asks for user scopes to read your conversations and post as you. No admin scopes, no bot user. Tsukumo only ever edits or deletes its own posts.
 - **Chat text is untrusted.** Every message reaches the model fenced and labelled as possibly malicious.
