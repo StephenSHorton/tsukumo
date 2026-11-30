@@ -49,7 +49,7 @@ const TOOLS_LINE =
   'To answer: mcp__tsukumo__send_as_me with platform, conversation and reply_to from the ref. If it needs no reply (thanks, 👍, small talk), call skip_message. To answer later, defer_message (up to 720 minutes). If another session is doing the work it asks about, ask_session it (list_sessions first), or answer from the repo or PR yourself.'
 
 const DRAFT_LINE =
-  "Tier draft: anything you send with send_as_me goes into the person's own Slack message box as a draft, not posted; they send it. Write it as they would. Once placed it is theirs and can't be changed from here; Slack keeps one draft per conversation and thread."
+  "Tier draft: anything you send with send_as_me goes into the person's own Slack message box as a draft, not posted; they send it. Draft only when someone is waiting on an answer from the person and you can give the real answer from facts you have. Acknowledgements, thanks, FYIs and status reports get no draft: skip_message, or notify_person if the person should know. A question only the person can decide (commitments, dates, yes or no to taking something on): notify_person with the question; never put a yes or no in their mouth unless they already said it. Write a draft as they would. Once placed it is theirs and can't be changed from here; Slack keeps one draft per conversation and thread."
 // `ignore` never wakes; a delivered ignored item wakes at draft (A17), so it gets the draft line.
 const TIER_LINES: Readonly<Record<Tier, string>> = {
   auto:

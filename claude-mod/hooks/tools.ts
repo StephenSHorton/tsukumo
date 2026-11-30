@@ -54,6 +54,7 @@ export const TOOLS: readonly ToolSpec[] = [
     name: 'send_as_me',
     description:
       "Post as the person, through their speak-for-me gate: it is posted, put in the person's own Slack message box as a draft for them to send, or refused, and the result's `why` says which. " +
+      'In tier draft, call it only when someone is waiting on an answer from the person and you can give the real answer from facts you have. Acknowledgements, thanks, FYIs and status reports get no draft: skip_message, or notify_person if the person should know. A question only the person can decide (commitments, dates, yes or no to taking something on): notify_person with the question; never put a yes or no in their mouth unless they already said it. ' +
       "Once a draft is placed in Slack it is the person's: Tsukumo forgets it and can't change, withdraw or see it again. " +
       "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. A second answer to a message you already drafted for is refused as duplicate. draft_not_placed means nothing reached Slack. " +
       'Set needs_approval: true (with a reason) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they have not said before, or whenever unsure. ' +
@@ -74,7 +75,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'skip_message',
-    description: 'No reply needed (thanks, a thumbs up, small talk): marks the message handled.',
+    description: 'No reply needed (thanks, a thumbs up, small talk, an FYI or status report): marks the message handled.',
     inputSchema: schema({ ref: REF, note: str('Why, for the person') }, ['ref']),
   },
   {
@@ -84,7 +85,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'notify_person',
-    description: "Tell the person about a message without replying: a one-line summary and what, if anything, they should do.",
+    description: "Tell the person about a message without replying: a one-line summary and what, if anything, they should do. Use it for a question only they can decide: give the question.",
     inputSchema: schema({ ref: REF, summary: str('One line') }, ['ref', 'summary']),
   },
   {
