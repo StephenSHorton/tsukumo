@@ -61,7 +61,7 @@ describe('meta', () => {
     repo.meta.set('k', 'v1')
     repo.meta.set('k', 'v2')
     expect(repo.meta.get('k')).toBe('v2')
-    expect(repo.meta.get('schema_version')).toBe('4')
+    expect(repo.meta.get('schema_version')).toBe('5')
   })
 })
 

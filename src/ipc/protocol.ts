@@ -51,6 +51,23 @@ export interface DraftView {
   error?: string
 }
 
+/**
+ * A draft just placed (15.5 Notices): where it is and a link that opens Slack
+ * there. Information only. Names are chat text: they are drawn, never given to
+ * the model, and never part of `url`.
+ */
+export interface DraftNotice {
+  id: string
+  /** Who it answers, when known. */
+  person?: string
+  /** The conversation's display name. */
+  conversation: string
+  /** Built from validated ids only; absent where the platform has no link. */
+  url?: string
+  /** When Slack took it. */
+  at: number
+}
+
 /** Most specific wins: sender > conversation > kind > default (15.2). */
 export type PolicyScope =
   | { kind: 'sender'; platform: Platform; workspace: string; userId: string }
@@ -75,6 +92,8 @@ export interface RouterStatus {
   /** Messages found older than catchupHours, not woken (7.5). */
   beyondLookback: number
   pendingDrafts: number; staleDrafts: number
+  /** Drafts just placed and not yet seen, oldest first (15.5 Notices). */
+  draftNotices: DraftNotice[]
   warnings: string[]
 }
 
@@ -116,6 +135,8 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'list_drafts'; state?: DraftState }
   /** Person only; a failed draft leaves the list (15.4). Any other state is refused. */
   | { op: 'dismiss_draft'; id: string }
+  /** Person only; takes a notice of a placed draft off, and changes nothing else (15.5 Notices). */
+  | { op: 'clear_draft_notice'; id: string }
   /** Person only. */
   | { op: 'designate_assistant'; takeOver?: boolean }
   /** Person only. */
@@ -148,7 +169,7 @@ export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
 
 /** Ops refused without a valid PersonOp (9.3). */
 export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
-  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'dismiss_draft', 'set_policy', 'set_setting',
+  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'dismiss_draft', 'clear_draft_notice', 'set_policy', 'set_setting',
 ])
 
 export type OpResult<K extends OpName = OpName> =
@@ -166,6 +187,7 @@ export interface OpResultMap {
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
   dismiss_draft: DraftView
+  clear_draft_notice: Record<string, never>
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }

@@ -96,6 +96,7 @@ export const OP_SCHEMAS: OpSchemas = {
   notify_person: op('notify_person', { ref: ref('message'), summary: note.min(1) }),
   list_drafts: op('list_drafts', { state: draftState.optional() }),
   dismiss_draft: op('dismiss_draft', { id: z.string().min(1).max(TEXT_CAPS.short) }),
+  clear_draft_notice: op('clear_draft_notice', { id: z.string().min(1).max(TEXT_CAPS.short) }),
   designate_assistant: op('designate_assistant', { takeOver: z.boolean().optional() }),
   release_assistant: op('release_assistant', {}),
   set_paused: op('set_paused', { paused: z.boolean() }),

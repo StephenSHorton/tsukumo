@@ -7,10 +7,11 @@
 
 import { randomUUID } from 'node:crypto'
 import type { Adapter, DraftPlacement } from '../adapters/adapter.ts'
-import type { DraftState, DraftView, RouterToAssistant, TurnOrigin } from '../ipc/protocol.ts'
+import type { DraftNotice, DraftState, DraftView, RouterToAssistant, TurnOrigin } from '../ipc/protocol.ts'
 import type { DraftFields, DraftRow, Repo, StoredMessage } from '../store/repo-api.ts'
 import { randomBase32, UNRESOLVED_STATES, type Inbox } from './inbox.ts'
 import { workspaceOf } from './refs.ts'
+import { draftLink } from './slack-links.ts'
 import type { ChatMessage, Conversation, Platform } from './types.ts'
 
 /** 'd_' + 8 Crockford base32 chars (5.4). */
@@ -26,6 +27,9 @@ export const RETRY_MS: readonly number[] = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * 
 export function isStale(createdAt: number, now: number, staleHours: number): boolean {
   return now - createdAt >= staleHours * HOUR_MS
 }
+
+/** Notices shown at most; older ones stay recorded until cleared or pruned. */
+const NOTICES_MAX = 50
 
 /** The wait after `attempts` placement attempts (at least one). */
 export function retryDelay(attempts: number): number {
@@ -221,6 +225,7 @@ export class DraftDesk {
    */
   personPosted(msg: ChatMessage): void {
     const thread = inThread(msg) ? msg.thread! : null
+    this.clearNoticesAt(msg, thread)
     for (const d of this.io.repo.drafts.pendingAt(msg.conversation, thread)) {
       if (msg.at <= d.createdAt) continue
       if (d.delivery === 'blocked_existing_draft' && !d.maybePlaced) {
@@ -304,6 +309,46 @@ export class DraftDesk {
     return toDraftView(d, conversation, replyTo, this.io.now(), this.io.repo.settings.get('draftStaleHours'))
   }
 
+  /** 15.5 Notices: what the person is told of drafts just placed, oldest first. Building them reads nothing from Slack. */
+  notices(): DraftNotice[] {
+    return this.io.repo.draftNotices.list().slice(-NOTICES_MAX).map(({ draft, at }) => {
+      const view = this.view(draft)
+      const url = draftLink(draft.conversation, draft.thread, this.io.adapterFor(draft.conversation)?.account.teamUrl)
+      return {
+        id: draft.id,
+        ...(view.replyTo !== undefined && !view.replyTo.fromSelf && { person: view.replyTo.authorName }),
+        conversation: view.conversation.name,
+        ...(url !== undefined && { url }),
+        at,
+      }
+    })
+  }
+
+  /** The person opened or dismissed a notice. The draft itself is not touched (U12). */
+  clearNotice(id: string): boolean {
+    return this.io.repo.draftNotices.remove(id)
+  }
+
+  /** Records a notice. It is only information, so a failure never changes the placement. */
+  private notice(d: DraftRow): void {
+    try {
+      this.io.repo.draftNotices.add(d.id, d.placedAt ?? this.io.now())
+    } catch (err) {
+      this.io.log('warn', 'draft notice not recorded', { draft: d.id, err })
+    }
+  }
+
+  /** The person posted where a draft was placed: they have been there, so its notice goes. A post from before the placement (a replay) changes nothing. */
+  private clearNoticesAt(msg: ChatMessage, thread: string | null): void {
+    try {
+      for (const { draft, at } of this.io.repo.draftNotices.list()) {
+        if (draft.conversation === msg.conversation && draft.thread === thread && msg.at > at) this.clearNotice(draft.id)
+      }
+    } catch (err) {
+      this.io.log('warn', 'draft notices not cleared', { err })
+    }
+  }
+
   private sourceGone(ref: string): boolean {
     return this.io.repo.messages.get(ref)?.deleted === true || this.io.repo.inbox.get(ref)?.state === 'withdrawn'
   }
@@ -318,6 +363,7 @@ export class DraftDesk {
   /** Slack took it: final, the person's now; the item it answers is answered as a direct post would answer it (U12). */
   private placed(d: DraftRow, fields: Pick<DraftFields, 'slackDraftId' | 'placedAt' | 'deliveryError'>): DraftRow | null {
     const done = this.end(d, 'placed', { delivery: 'placed', ...fields })
+    if (done) this.notice(done)
     if (done && d.replyTo !== null) this.answer(d.replyTo)
     return done
   }

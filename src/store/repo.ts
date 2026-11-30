@@ -495,6 +495,14 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         ).map(toDraft),
     },
 
+    draftNotices: {
+      add: (draftId, at) => void exec('INSERT OR IGNORE INTO draft_notices (draft_id, at) VALUES (?, ?)', draftId, at),
+      remove: (draftId) => exec('DELETE FROM draft_notices WHERE draft_id = ?', draftId) === 1,
+      list: () =>
+        all('SELECT d.*, n.at AS notice_at FROM draft_notices n JOIN drafts d ON d.id = n.draft_id ORDER BY n.at, d.id')
+          .map((r) => ({ draft: toDraft(r), at: num(r.notice_at!) })),
+    },
+
     policy: {
       list: () => all('SELECT * FROM policy ORDER BY scope_kind, platform, workspace, key').map(toPolicy),
       set: (row) => {

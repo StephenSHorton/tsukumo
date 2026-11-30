@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { rmSync } from 'node:fs'
 import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
-import { WAKE_ID_RE, type TurnOrigin } from '../ipc/protocol.ts'
+import { WAKE_ID_RE, type RouterStatus, type RouterToAssistant, type TurnOrigin } from '../ipc/protocol.ts'
 import { CATCHUP_READ_LIMIT, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
@@ -372,6 +372,82 @@ describe('attach, detach and take-over (4.3)', () => {
       .toContain('1 messages were being handled when the assistant stopped')
   })
 
+  test('4.3 Role hold: after a router restart, a session in another folder cannot take the role before its holder is back', async () => {
+    const dir = h.dir
+    h.attach()
+    await h.engine.stop()
+    h.repo.close()
+    h = harness({ dir })
+    await h.start()
+    await h.data({ op: 'register_session', sessionId: 'sess-folder', cwd: '/tmp/assistant' })
+    expect(() => h.attach('sess-folder')).toThrow('assistant_attached')
+    h.attach()
+    expect(h.repo.sessions.assistant()!.sessionId).toBe(ASSISTANT)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('4.3 Role hold: a session in another folder gets the role once the holder has been away 2 minutes', async () => {
+    const close = h.attach()
+    await h.data({ op: 'register_session', sessionId: 'sess-folder', cwd: '/tmp/assistant' })
+    close()
+    await h.advance(119_000)
+    expect(() => h.attach('sess-folder')).toThrow('assistant_attached')
+    await h.advance(1_000)
+    h.attach('sess-folder')
+    expect(h.repo.sessions.assistant()!.sessionId).toBe('sess-folder')
+  })
+
+  test('4.3 Role hold: a restarted session in the same folder takes over at once', async () => {
+    const close = h.attach()
+    await h.register('sess-again')
+    close()
+    h.attach('sess-again')
+    expect(h.repo.sessions.assistant()!.sessionId).toBe('sess-again')
+  })
+
+  test('4.3 Role hold: between a hand-over and the new session attaching, the old one cannot attach again, even from the same folder', async () => {
+    h.attach()
+    await h.live(msg(DM, 1))
+    await h.register('sess-two')
+    await h.data({ op: 'designate_assistant', sessionId: 'sess-two', person: PERSON, takeOver: true })
+    expect(() => h.attach()).toThrow('assistant_attached')
+    expect(h.repo.sessions.assistant()!.sessionId).toBe('sess-two')
+    h.events.length = 0
+    h.attach('sess-two')
+    await h.engine.idle()
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
+  })
+
+  test('4.3: a hand-over while the old link is away holds too; a message meanwhile goes to the new session only, once', async () => {
+    const old: RouterToAssistant[] = []
+    const close = h.engine.attach(ASSISTANT, (e) => void old.push(e))
+    close()
+    await h.register('sess-two')
+    await h.data({ op: 'designate_assistant', sessionId: 'sess-two', person: PERSON, takeOver: true })
+    await h.live(msg(DM, 1))
+    expect(() => h.engine.attach(ASSISTANT, (e) => void old.push(e))).toThrow('assistant_attached')
+    h.attach('sess-two')
+    await h.engine.idle()
+    expect(old.filter((e) => e.type === 'wake')).toEqual([])
+    expect(h.wakes()).toHaveLength(1)
+  })
+
+  test('5.3: the assistant is sent the status when it attaches and after each change, and nothing when nothing changed', async () => {
+    h.attach()
+    const statuses = (): RouterStatus[] => h.events.flatMap((e) => (e.type === 'status' ? [e.status] : []))
+    expect(statuses().at(-1)).toMatchObject({ assistant: { sessionId: ASSISTANT }, paused: false })
+    const before = statuses().length
+    await h.op({ op: 'ping', sessionId: ASSISTANT })
+    expect(statuses()).toHaveLength(before)
+    await h.data({ op: 'set_paused', sessionId: ASSISTANT, person: PERSON, paused: true })
+    expect(statuses().at(-1)).toMatchObject({ paused: true })
+    await h.live(msg(DM, 1))
+    expect(statuses().at(-1)!.inbox.queued).toBe(1)
+    h.adapter.emit({ type: 'connection', state: 'down', detail: 'socket closed' })
+    await h.engine.idle()
+    expect(statuses().at(-1)!.accounts[0]).toMatchObject({ state: 'down' })
+  })
+
   test('a second session cannot attach while one is attached', () => {
     h.attach()
     expect(() => h.attach('sess-two')).toThrow('assistant_attached')
@@ -483,6 +559,88 @@ describe('send_as_me through the gate (15.6)', () => {
     expect(draft.clientMsgId).toBe(h.adapter.draftCalls[0]!.clientMsgId)
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
     expect(h.events.filter((e) => e.type === 'draft' && e.draft.id === draft.id).at(-1)).toMatchObject({ draft: { state: 'placed', delivery: 'placed' } })
+  })
+
+  describe('15.5 Notices', () => {
+    const notices = async () => (await h.data({ op: 'status', sessionId: ASSISTANT })).draftNotices
+    const place = async (n: number, c = DM): Promise<string> => {
+      await h.live(msg(c, n, c === CHAN ? { mentions: [SELF], text: `<@${SELF}> message ${n}` } : {}))
+      const r = await send({ conversation: c, replyTo: ref(c, n), turnOrigin: { kind: 'other' } })
+      expect(h.repo.drafts.get(r.draftId!)!.state).toBe('placed')
+      return r.draftId!
+    }
+    /** The person types in `c` `after` seconds after now. */
+    const personAt = (c: string, after: number, over: Parameters<typeof msg>[2] = {}) => {
+      const n = (h.clock.t + after * 1000) / 1000 - 1_700_000_000
+      return h.live(msg(c, n, { ...fromSelf, at: h.clock.t + after * 1000, ...over }))
+    }
+
+    test('a placed draft has one, naming who it answers and where, with a link; a draft not placed has none', async () => {
+      const id = await place(1)
+      expect(await notices()).toEqual([{
+        id, person: 'Alice', conversation: 'DM with Alice', url: 'slack://channel?team=T0123ABCD&id=D0456EFGH', at: h.clock.t,
+      }])
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      await h.live(msg(GDM, 2))
+      const r = await send({ conversation: GDM, replyTo: ref(GDM, 2), turnOrigin: { kind: 'other' } })
+      expect(h.repo.drafts.get(r.draftId!)!.delivery).toBe('blocked_existing_draft')
+      expect((await notices()).map((n) => n.id)).toEqual([id])
+    })
+
+    test('the person posting there clears it; a post elsewhere, in another thread, of ours, or from before the placement does not', async () => {
+      const id = await place(1)
+      const inChannel = await place(2, CHAN)
+      expect(h.repo.drafts.get(inChannel)!.thread).toBe(ref(CHAN, 2))
+      // Placed in the same instant, so their order is by id.
+      const ids = async () => (await notices()).map((n) => n.id).sort((a) => (a === id ? -1 : 1))
+      await personAt(DM, -5)
+      await personAt(CHAN, 5)
+      await personAt(GDM, 6)
+      expect(await ids()).toEqual([id, inChannel])
+      await h.data({ op: 'send_as_me', sessionId: ASSISTANT, platform: 'slack', conversation: DM, text: 'agent post', turnOrigin: { kind: 'person' } })
+      expect(await ids()).toEqual([id, inChannel])
+      await personAt(DM, 7)
+      expect(await ids()).toEqual([inChannel])
+      await personAt(CHAN, 8, { thread: ref(CHAN, 2) })
+      expect(await ids()).toEqual([])
+      expect(h.repo.drafts.get(id)!.state).toBe('placed')
+    })
+
+    test('the person clears one; it changes no draft, item or call, and needs the person', async () => {
+      const id = await place(1)
+      const before = h.repo.drafts.get(id)
+      const inbox = h.repo.inbox.get(ref(DM, 1))
+      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, id })).toMatchObject({ ok: false, error: 'person_only' })
+      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, person: PERSON, id })).toEqual({ ok: true, data: {} })
+      expect(await notices()).toEqual([])
+      expect(h.repo.drafts.get(id)).toEqual(before)
+      expect(h.repo.inbox.get(ref(DM, 1))).toEqual(inbox)
+      expect(h.adapter.draftCalls).toHaveLength(1)
+      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, person: PERSON, id })).toMatchObject({ ok: false, error: 'unknown_notice' })
+    })
+
+    test('a notice that cannot be recorded does not stop the placement', async () => {
+      h.repo.draftNotices.add = () => { throw new Error('disk full') }
+      const id = await place(1)
+      expect(h.repo.drafts.get(id)!.state).toBe('placed')
+      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
+      expect(h.logs).toContain('warn draft notice not recorded')
+    })
+
+    test('it outlives a router restart and goes after 7 days', async () => {
+      const dir = h.dir
+      const id = await place(1)
+      await h.engine.stop()
+      h.repo.close()
+      h = harness({ dir })
+      await h.start()
+      expect((await notices()).map((n) => n.id)).toEqual([id])
+      h.repo.prune(h.clock.t + 7 * 86_400_000)
+      expect(await notices()).toHaveLength(1)
+      h.repo.prune(h.clock.t + 7 * 86_400_000 + 1)
+      expect(await notices()).toEqual([])
+      rmSync(dir, { recursive: true, force: true })
+    })
   })
 
   test('a turn of origin other only drafts, even in auto scope (U4)', async () => {

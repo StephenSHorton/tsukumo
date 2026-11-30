@@ -32,7 +32,7 @@ describe('openDb / migrate', () => {
     expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
     const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
     expect(tables.map((t) => t.name)).toEqual([
-      'accounts', 'agent_posts', 'conversations', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
+      'accounts', 'agent_posts', 'conversations', 'draft_notices', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
       'seen_events', 'sessions', 'settings', 'threads', 'wakes',
     ])
   })

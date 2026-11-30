@@ -17,6 +17,7 @@ export const RETENTION = {
   wakesMs: 30 * DAY,
   agentPostsMs: 45 * DAY,
   draftsDecidedMs: 30 * DAY,
+  draftNoticesMs: 7 * DAY,
   threadsMs: 30 * DAY,
   toolsSessionsMs: 7 * DAY,
 } as const
@@ -154,6 +155,7 @@ export function prune(db: Database, now: number): Record<string, number> {
     run('wakes', 'DELETE FROM wakes WHERE updated_at < ?', now - RETENTION.wakesMs)
     run('agent_posts', 'DELETE FROM agent_posts WHERE started_at < ?', now - RETENTION.agentPostsMs)
     run('drafts', "DELETE FROM drafts WHERE state <> 'pending' AND updated_at < ?", now - RETENTION.draftsDecidedMs)
+    run('draft_notices', 'DELETE FROM draft_notices WHERE at < ? OR draft_id NOT IN (SELECT id FROM drafts)', now - RETENTION.draftNoticesMs)
     run('threads', 'DELETE FROM threads WHERE last_reply_at < ?', now - RETENTION.threadsMs)
     run('sessions', "DELETE FROM sessions WHERE role = 'tools' AND last_seen < ?", now - RETENTION.toolsSessionsMs)
   })()

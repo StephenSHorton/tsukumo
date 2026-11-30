@@ -23,6 +23,8 @@ export interface Account {
   selfUserId: string
   /** Conversation ref of the person's self-DM (Slack only). */
   selfDm?: string
+  /** The workspace's own address (Slack's auth.test), for permalinks; not stored. */
+  teamUrl?: string
 }
 
 export interface Conversation {

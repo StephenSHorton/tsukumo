@@ -12,13 +12,13 @@ import {
   PERSON_OPS, type OpName, type OpRequest, type OpRequestOf, type OpResult,
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
-import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
+import type { DraftRow, InboxRow, Repo, SessionRow, WakeRow } from '../store/repo-api.ts'
 import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup, markBeforeConnect } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide } from './gate.ts'
 import { Inbox, OPEN_STATES, randomBase32, UNRESOLVED_STATES } from './inbox.ts'
-import { type DetachGrace, nextDueAt, runDueTimers } from './inbox-timers.ts'
+import { type DetachGrace, nextDueAt, runDueTimers, TIMER_MS } from './inbox-timers.ts'
 import { resolveTier } from './policy.ts'
 import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type {
@@ -76,7 +76,7 @@ interface FailedStart { detail: string; attempts: number; retryAt: number | null
 const START_RETRY_MS = { first: 1_000, max: 60_000 } as const
 
 interface AccountState { state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number } }
-interface Attached { sessionId: string; sink: (e: RouterToAssistant) => void; attachedAt: number }
+interface Attached { sessionId: string; sink: (e: RouterToAssistant) => void; attachedAt: number; lastStatus: string }
 /** What a send needs to know about the message it answers. */
 interface Source { ref: string; thread: string | null; authorId: string; deleted: boolean }
 /** Where a post goes. thread null = top level. */
@@ -152,6 +152,10 @@ class CoreEngineImpl implements CoreEngine {
   /** Workspace → what its last catch-up could not do (7.5 step 10). */
   private readonly catchupFailures = new Map<string, string>()
   private assistant: Attached | null = null
+  /** Until when the role is kept for the session that holds it while its link is away (4.3 Role hold). */
+  private roleHold: { sessionId: string; until: number; designated: boolean } | null = null
+  /** A status push is already on its way (5.3). */
+  private statusDue = false
   /** Session id → its detach grace (4.3). */
   private readonly detached = new Map<string, DetachGrace>()
   /** After `ack_wake dropped`: no wake until `assistant_ready` (7.3). */
@@ -212,6 +216,8 @@ class CoreEngineImpl implements CoreEngine {
     // A crash mid-post leaves rows `posting`; they go through the lookup (7.4).
     for (const p of this.repo.agentPosts.listByState('posting')) this.repo.agentPosts.markUnknown(p.id)
     // Sessions from before the restart get the detach grace from now (4.3).
+    const holder = this.repo.sessions.assistant()
+    if (holder) this.holdRole(holder.sessionId, false)
     for (const w of this.repo.wakes.listByState(['sent', 'started'])) this.detached.set(w.sessionId, { at: this.now(), reattached: false })
 
     for (const [ws, snapshot] of this.snapshots) {
@@ -778,6 +784,7 @@ class CoreEngineImpl implements CoreEngine {
     if (this.assistant && this.assistant.sessionId !== sessionId) throw new Error('assistant_attached')
     const holder = this.repo.sessions.assistant()
     if (holder && holder.sessionId !== sessionId) {
+      if (this.isHeldAgainst(holder, sessionId)) throw new Error('assistant_attached')
       this.inbox.revoke(holder.sessionId)
       this.repo.sessions.setRole(holder.sessionId, 'tools', null)
       this.detached.delete(holder.sessionId)
@@ -791,8 +798,10 @@ class CoreEngineImpl implements CoreEngine {
     if (grace) this.detached.set(sessionId, { ...grace, reattached: true })
     // A drop's wait belongs to the stream that saw it; a new attach starts clean (7.3).
     this.waitingReady = false
-    const entry: Attached = { sessionId, sink, attachedAt: this.now() }
+    const entry: Attached = { sessionId, sink, attachedAt: this.now(), lastStatus: '' }
     this.assistant = entry
+    this.roleHold = null
+    this.pushStatus()
 
     if (this.stranded > 0) {
       this.emit({ type: 'warning', text: `${this.stranded} messages were being handled when the assistant stopped` })
@@ -822,8 +831,48 @@ class CoreEngineImpl implements CoreEngine {
       this.repo.sessions.setRole(sessionId, 'tools', null)
     } else {
       this.detached.set(sessionId, { at: this.now(), reattached: false })
+      this.holdRole(sessionId, false)
     }
     this.scheduleTimers()
+  }
+
+  /**
+   * 4.3 Role hold: the role stays with its session while its link is briefly
+   * away (a router restart, a dropped stream, a hand-over whose new session is
+   * still attaching), so a session that only starts in the assistant folder
+   * cannot take back a role the person gave to another one.
+   */
+  private holdRole(sessionId: string, designated: boolean): void {
+    this.roleHold = { sessionId, until: this.now() + TIMER_MS.detachGrace, designated }
+  }
+
+  /** A restarted session in the holder's own folder takes over at once, unless the person just named the holder. */
+  private isHeldAgainst(holder: SessionRow, sessionId: string): boolean {
+    const hold = this.roleHold
+    if (hold?.sessionId !== holder.sessionId || hold.until <= this.now()) return false
+    return hold.designated || this.repo.sessions.get(sessionId)?.cwd !== holder.cwd
+  }
+
+  // ------------------------------------------------------------------ status push
+
+  /** Something may have changed: the assistant's stream gets the status, once per burst and only when it differs. */
+  private statusChanged(): void {
+    if (this.statusDue || !this.assistant) return
+    this.statusDue = true
+    this.track(Promise.resolve().then(() => {
+      this.statusDue = false
+      if (!this.stopped) this.pushStatus()
+    }))
+  }
+
+  private pushStatus(): void {
+    const a = this.assistant
+    if (!a) return
+    const status = this.status()
+    const text = JSON.stringify(status)
+    if (text === a.lastStatus) return
+    a.lastStatus = text
+    this.emit({ type: 'status', status })
   }
 
   // ------------------------------------------------------------------ timers
@@ -840,7 +889,9 @@ class CoreEngineImpl implements CoreEngine {
     this.scheduleTimers()
   }
 
+  /** Runs after every event, op and timer, so a status push hangs off it too. */
   private scheduleTimers(): void {
+    this.statusChanged()
     this.cancelTimer?.()
     this.cancelTimer = null
     if (this.stopped) return
@@ -1248,6 +1299,8 @@ class CoreEngineImpl implements CoreEngine {
         const gone = this.desk.dismiss(req.id)
         return gone ? ok<'dismiss_draft'>(this.desk.view(gone)) : fail('not_failed', d.state)
       }
+      case 'clear_draft_notice':
+        return this.desk.clearNotice(req.id) ? ok<'clear_draft_notice'>({}) : fail('unknown_notice')
       case 'designate_assistant':
         return this.designate(req.sessionId, req.takeOver ?? false)
       case 'release_assistant': {
@@ -1322,6 +1375,7 @@ class CoreEngineImpl implements CoreEngine {
       this.repo.sessions.setRole(prev.sessionId, 'tools', null)
       this.detached.delete(prev.sessionId)
       role = 'assistant'
+      this.holdRole(req.sessionId, false)
     }
     this.repo.sessions.upsert({
       sessionId: req.sessionId, role, cwd: req.cwd, label: req.label ?? existing?.label ?? null,
@@ -1347,6 +1401,7 @@ class CoreEngineImpl implements CoreEngine {
     }
     if (!this.repo.sessions.get(sessionId)) return fail('unknown_session', 'register the session first')
     this.repo.sessions.setRole(sessionId, 'assistant', this.repo.sessions.get(sessionId)!.attachedAt)
+    if (this.assistant?.sessionId !== sessionId) this.holdRole(sessionId, true)
     return ok<'designate_assistant'>({ sessionId, ...(previous !== undefined && { previous }) })
   }
 
@@ -1506,6 +1561,7 @@ class CoreEngineImpl implements CoreEngine {
       beyondLookback: this.beyondLookback,
       pendingDrafts: pending.length,
       staleDrafts: pending.filter((d) => isStale(d.createdAt, now, staleHours)).length,
+      draftNotices: this.desk.notices(),
       warnings: [...this.warnings, ...this.notStartedWarnings(), ...[...this.catchupFailures].map(([ws, what]) => `catch-up of ${ws}: ${what}`)],
     }
   }

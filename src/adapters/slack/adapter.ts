@@ -3,6 +3,7 @@
 import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend } from '../adapter.ts'
 import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
 import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
+import { slackTeamUrl } from '../../core/slack-links.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
 import { POST_METADATA_TYPE, catchUpRaw, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
 import { Directory, type ConversationInfo } from './directory.ts'
@@ -90,12 +91,14 @@ export class SlackAdapter implements Adapter {
     const selfDmChannel = await openSelfDm(this.web, this.o.userToken, selfUserId)
     this.directory.selfDm = selfDmChannel
     const workspace = `slack:${teamId}`
+    const teamUrl = slackTeamUrl(auth.url)
     const account: Account = {
       platform: 'slack',
       workspace,
       workspaceName: String(auth.team ?? teamId),
       selfUserId,
       selfDm: formatRef({ kind: 'conversation', platform: 'slack', workspaceId: teamId, conversationId: selfDmChannel }),
+      ...(teamUrl !== undefined && { teamUrl }),
     }
     const socket = new SocketModeClient({
       openUrl: async () => String((await this.web.call('apps.connections.open', this.o.appToken)).url),

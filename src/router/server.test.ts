@@ -193,6 +193,7 @@ describe('person-op secret (9.3, A7, G4)', () => {
       { op: 'set_paused', paused: false },
       { op: 'inbox_action', ref, action: 'dismiss' },
       { op: 'dismiss_draft', id: 'd_FAILED01' },
+      { op: 'clear_draft_notice', id: 'd_PLACED01' },
       { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
       { op: 'set_setting', key: 'draftStaleHours', value: 5 },
     ]

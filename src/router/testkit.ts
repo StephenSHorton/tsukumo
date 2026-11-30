@@ -19,7 +19,7 @@ export function emptyStatus(version: string, startedAt: number): RouterStatus {
   return {
     version, pid: process.pid, startedAt, accounts: [], assistant: null, paused: false,
     inbox: Object.fromEntries(INBOX_STATES.map((s) => [s, 0])) as Record<InboxState, number>,
-    overdue: 0, beyondLookback: 0, pendingDrafts: 0, staleDrafts: 0, warnings: [],
+    overdue: 0, beyondLookback: 0, pendingDrafts: 0, staleDrafts: 0, draftNotices: [], warnings: [],
   }
 }
 

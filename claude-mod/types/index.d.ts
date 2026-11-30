@@ -15,6 +15,7 @@ export interface Account {
   workspaceName: string
   selfUserId: string
   selfDm?: string
+  teamUrl?: string
 }
 
 export interface Conversation {
@@ -74,6 +75,15 @@ export interface DraftView {
   error?: string
 }
 
+/** A draft just placed (15.5 Notices). Information only; its names are drawn, never given to the model. */
+export interface DraftNotice {
+  id: string
+  person?: string
+  conversation: string
+  url?: string
+  at: number
+}
+
 export type PolicyScope =
   | { kind: 'sender'; platform: Platform; workspace: string; userId: string }
   | { kind: 'conversation'; ref: string }
@@ -95,6 +105,7 @@ export interface RouterStatus {
   overdue: number
   beyondLookback: number
   pendingDrafts: number; staleDrafts: number
+  draftNotices: DraftNotice[]
   warnings: string[]
 }
 
@@ -125,6 +136,7 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'notify_person'; ref: string; summary: string }
   | { op: 'list_drafts'; state?: DraftState }
   | { op: 'dismiss_draft'; id: string }
+  | { op: 'clear_draft_notice'; id: string }
   | { op: 'designate_assistant'; takeOver?: boolean }
   | { op: 'release_assistant' }
   | { op: 'set_paused'; paused: boolean }
@@ -162,6 +174,7 @@ export interface OpResultMap {
   notify_person: { state: InboxState }
   list_drafts: DraftView[]
   dismiss_draft: DraftView
+  clear_draft_notice: Record<string, never>
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }

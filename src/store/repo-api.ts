@@ -327,6 +327,15 @@ export interface Repo {
     pendingAt(conversation: string, thread: string | null): DraftRow[]
   }
 
+  /** Drafts just placed, until the person has seen them (15.5 Notices). Information only: nothing else reads it. */
+  draftNotices: {
+    add(draftId: string, at: number): void
+    /** False when there was none. */
+    remove(draftId: string): boolean
+    /** Oldest first, with the placed draft each is about. */
+    list(): Array<{ draft: DraftRow; at: number }>
+  }
+
   policy: {
     list(): PolicyRow[]
     /** Inserts or replaces the rule for its scope. */
