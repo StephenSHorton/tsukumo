@@ -8,6 +8,7 @@ import {
 import { SlackAdapter } from './adapter.ts'
 import { LANE_MAX } from './lanes.ts'
 import { MEMBER_TTL_MS, NOT_MEMBER_RECHECK_MS } from './membership.ts'
+import { RateLimiter } from './rate.ts'
 
 const OPEN = 'C0777OPEN'
 const conv = (c: string) => `slack:${TEAM}/${c}`
@@ -266,6 +267,90 @@ describe('members only (6.2)', () => {
     for (let i = 0; i < 200; i++) await settle()
     expect(x.ctx.of('message')).toHaveLength(LANE_MAX)
     expect(x.ctx.events.findIndex((e) => e.type === 'gap')).toBe(x.ctx.events.findIndex((e) => e.type === 'message') - 1)
+  })
+
+  test('a full lane the person turns out not to be in asks for nothing', async () => {
+    const x = await started((a) => a.on('conversations.info', info(() => false)))
+    x.say(OPEN, 1)
+    await settle()
+    for (let i = 0; i <= LANE_MAX; i++) x.say(OPEN, 2, { ts: `1700001${String(i).padStart(3, '0')}.000100` })
+    recheck(x)
+    for (let i = 0; i < 100; i++) await settle()
+    expect(x.ctx.of('gap')).toEqual([])
+    expect(x.texts()).toEqual([])
+  })
+
+  test('an op that learns the person is in releases the lane, and a message right after it stays behind the held ones', async () => {
+    let member = false
+    const x = await started((a) => a.on('conversations.info', info(() => member)))
+    x.say(OPEN, 1)
+    await settle()
+    x.say(OPEN, 2)
+    x.say(OPEN, 3)
+    await settle()
+    member = true
+    x.clock.t += 10
+    expect(await x.adapter.isMember(conv(OPEN))).toBe(true)
+    x.say(OPEN, 4)
+    await settle()
+    expect(x.texts()).toEqual(['m2', 'm3', 'm4'])
+  })
+
+  test('a lane waits for the events that arrived before it', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    const x = await started((a) => a.on('conversations.info', info(() => true)).on('users.info', async (p) => {
+      if (p.user === 'U0333SLOW') await gate
+      return { ok: true, user: { name: p.user } }
+    }))
+    x.say(DM, 1, { channel_type: 'im', user: 'U0333SLOW' })
+    x.say(OPEN, 2)
+    await settle()
+    expect(x.texts()).toEqual([])
+    release()
+    await settle()
+    expect(x.texts()).toEqual(['m1', 'm2'])
+  })
+
+  test('a "yes" asked for before the person left is not kept', async () => {
+    let member = true
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    const x = await started((a) => a.on('conversations.info', async (p) => {
+      const answer = member
+      await gate
+      return { ok: true, channel: { id: p.channel, is_member: answer } }
+    }))
+    x.say(OPEN, 1)
+    await settle()
+    x.clock.t += 10
+    x.say(OPEN, 2, { subtype: 'channel_leave', user: SELF })
+    member = false
+    release()
+    await settle()
+    expect(x.texts()).toEqual(['m1'])
+    x.say(OPEN, 3)
+    await settle()
+    expect(x.texts()).toEqual(['m1'])
+  })
+
+  test('a listing asked for before a newer "no" does not overrule it', async () => {
+    const x = await started((a) => a.on('conversations.info', info(() => false)))
+    x.api.on('users.conversations', async () => {
+      x.clock.t += 10
+      x.say(OPEN, 1)
+      await settle()
+      return { ok: true, channels: [{ id: OPEN, name: 'open' }] }
+    })
+    await x.adapter.listConversations()
+    x.say(OPEN, 2)
+    await settle()
+    expect(x.texts()).toEqual([])
+  })
+
+  test('membership lookups have their own rate bucket, so catch-up reads never delay them', () => {
+    const limiter = new RateLimiter(new FakeClock())
+    expect(limiter.bucket('conversations.info')).not.toBe(limiter.bucket('conversations.history'))
   })
 
   test('stop leaves what waits for an answer to catch-up, and a late answer emits nothing', async () => {

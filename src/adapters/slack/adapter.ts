@@ -232,7 +232,10 @@ export class SlackAdapter implements Adapter {
   /** 6.2 Members only: a fresh answer from memory, else conversations.info now. */
   async isMember(conversation: string): Promise<boolean> {
     const channel = this.channelOf(conversation)
-    return channel.startsWith('D') || this.membership.isMember(channel) || this.membership.ask(channel)
+    if (channel.startsWith('D') || this.membership.isMember(channel)) return true
+    const member = await this.membership.ask(channel)
+    if (member) this.lanes.wake([channel])
+    return member
   }
 
   /** 6.2 Names: names for these conversations, a DM's other person resolved now (cached). */

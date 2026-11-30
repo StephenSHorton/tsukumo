@@ -1856,6 +1856,48 @@ describe('catch-up (7.5)', () => {
     expect(trusted(again.x)).toBe(false)
   })
 
+  test('7.5 step 3, canary: neither a deleted message nor one stored after the snapshot is one', async () => {
+    const adapter = new (class extends Recording {
+      override async start(ctx: Parameters<FakeAdapter['start']>[0]): Promise<void> {
+        await super.start(ctx)
+        this.emit({ type: 'message', eventId: 'live-9000', msg: msg(GDM, 9_000), via: 'live' })
+      }
+    })(account)
+    const x = fresh(adapter)
+    storeLive(x, 1)
+    stored(x, GDM, 5_000, { conversationKind: 'group_dm' })
+    stored(x, CHAN, 5_500)
+    x.repo.messages.markDeleted(ref(CHAN, 5_500))
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    const search = adapter.changedSince!
+    adapter.changedSince = async (since) => {
+      const r = await search(since)
+      await Bun.sleep(5)
+      return r
+    }
+    await x.start()
+    expect(x.repo.messages.get(ref(GDM, 9_000))!.via).toBe('live')
+    expect(trusted(x)).toBe(true)
+  })
+
+  test('7.5 step 6: a read owed during a run in a conversation neither search names keeps its marker', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch((_since, n) => {
+      if (n === 2) adapter.emit({ type: 'owed', conversation: CHAN, at: at(6_000) })
+      return new Map([[GDM, ts(5_000)]])
+    })
+    const search = adapter.changedSince!
+    adapter.changedSince = async (since) => {
+      const r = await search(since)
+      await Bun.sleep(1)
+      return r
+    }
+    await x.start()
+    expect(adapter.historyOf).not.toContain(CHAN)
+    expect(JSON.parse(x.repo.meta.get(`catchup.owed:${WS}`)!)).toEqual([CHAN])
+    expect(Object.keys(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!))).toEqual([CHAN])
+  })
+
   test('6.1 members only: old rows, watermarks, threads, owed reads and waiting items of an unjoined conversation plan no read', async () => {
     const { x, adapter } = searchSetup()
     // Its watermark is far newer than any member conversation's: GDM still counts as active at the stop.
