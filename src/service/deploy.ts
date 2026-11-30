@@ -5,16 +5,18 @@
 
 import { Database } from 'bun:sqlite'
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync,
-  symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync,
+  renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { ensureHome, probeStatus, routerPaths, type RouterPaths } from '../ipc/client.ts'
 import { lockEffects } from '../router/main.ts'
 import type { Logger } from '../router/log.ts'
 import { takeOver } from '../router/takeover.ts'
-import { BACKUP_RE, fileTime, schemaVersion } from '../store/db.ts'
+import { BACKUP_RE, fileTime, schemaVersion, soundAt } from '../store/db.ts'
 import { appPaths, type AppPaths } from './app.ts'
+import { ASSISTANT_FILES, templateMatches } from './assistant-files.ts'
 import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
 
 export const KEEP_VERSIONS = 3
@@ -33,6 +35,8 @@ export interface DeployEffects {
   say: (text: string) => void
   now: () => number
   sleep: (ms: number) => Promise<void>
+  /** The person asked deploy to stop (Ctrl-C, a closed terminal): it rolls back and ends. */
+  interrupted?: () => boolean
 }
 
 export interface DeployTarget {
@@ -91,15 +95,32 @@ function checkPlistOwner(c: Ctx): void {
   }
 }
 
-/** state.db's schema, or null with no file. */
+/** state.db's schema, or null with no file. Never writes beside it. */
 export function dbSchema(home: string): number | null {
   const path = join(home, 'state.db')
   if (!existsSync(path)) return null
-  const db = new Database(path, { readonly: true })
+  const read = (name: string): number => {
+    const db = new Database(name, { readonly: true })
+    try {
+      return schemaVersion(db)
+    } finally {
+      db.close()
+    }
+  }
   try {
-    return schemaVersion(db)
-  } finally {
-    db.close()
+    return read(path)
+  } catch (err) {
+    // SQLite opens a WAL-mode file read-only only with its side files there. With none (a clean
+    // close, a copy put back) the file is whole by itself; `immutable` reads just that.
+    const wal = `${path}-wal`
+    try {
+      if (!existsSync(wal) || statSync(wal).size === 0) return read(`${pathToFileURL(path).href}?immutable=1`)
+    } catch {
+      // not a database at all: reported below
+    }
+    const why = err instanceof Error ? err.message : String(err)
+    throw new DeployError(`${path} cannot be read (${why}), so its schema is not known and nothing was done. `
+      + `If it is damaged, move it aside and copy the newest sound file from ${appPaths(home).backups} in its place, then run bun run deploy again`)
   }
 }
 
@@ -110,6 +131,43 @@ async function schemaOf(c: Ctx, sha: string): Promise<number> {
 }
 
 interface Plan { sha: string; ref: string; schema: number; schemaBefore: number | null; previous: string | null }
+
+/** What a rollback goes back to. Written before anything live changes, removed when the deploy or its rollback is done. */
+interface Journal {
+  sha: string
+  previous: string | null
+  schemaBefore: number | null
+  started: number
+  /** The plist there was, or null. */
+  plist: string | null
+}
+
+function readJournal(c: Ctx): Journal | null {
+  try {
+    const j = JSON.parse(readFileSync(c.app.journal, 'utf8')) as Journal
+    return SHA.test(j.sha) && typeof j.started === 'number' ? j : null
+  } catch {
+    return null
+  }
+}
+
+function readPlist(c: Ctx): string | null {
+  return existsSync(c.plist) ? readFileSync(c.plist, 'utf8') : null
+}
+
+/**
+ * The point a failure of this deploy goes back to. An earlier deploy that was
+ * cut off, or whose rollback failed, did not prove its version: unless that
+ * runs now, its own starting point still counts, not what it left behind.
+ */
+async function baseline(c: Ctx, p: Plan): Promise<Journal> {
+  const left = readJournal(c)
+  if (left && !(await steady(c, left.sha))) {
+    c.fx.say(`An earlier deploy of ${left.sha.slice(0, SHORT)} did not finish; if this one fails, ${left.previous ? `${left.previous.slice(0, SHORT)} is what comes back` : 'the service is removed'}`)
+    return { ...left, sha: p.sha }
+  }
+  return { sha: p.sha, previous: p.previous, schemaBefore: p.schemaBefore, started: c.fx.now(), plist: readPlist(c) }
+}
 
 async function makePlan(c: Ctx): Promise<Plan> {
   if (c.t.platform !== 'darwin') throw new DeployError('the service is a macOS LaunchAgent; deploy needs macOS')
@@ -204,10 +262,14 @@ function writeAtomic(path: string, text: string): void {
 
 const loaded = async (c: Ctx): Promise<boolean> => (await c.fx.launchctl(['print', serviceTarget(c.t.uid)])).code === 0
 
+function plistText(c: Ctx): string {
+  const { home, userHome, bun, tokenStore } = c.t
+  return plistFor({ home, userHome, bun, errLog: c.paths.err, ...(tokenStore ? { tokenStore } : {}) })
+}
+
 function writeService(c: Ctx): void {
   mkdirSync(c.t.agents, { recursive: true })
-  const { home, userHome, bun, tokenStore } = c.t
-  writeAtomic(c.plist, plistFor({ home, userHome, bun, errLog: c.paths.err, ...(tokenStore ? { tokenStore } : {}) }))
+  writeAtomic(c.plist, plistText(c))
   writeAtomic(c.app.marker, JSON.stringify({ label: SERVICE_LABEL }) + '\n')
 }
 
@@ -247,17 +309,20 @@ async function servicePid(c: Ctx, sha: string): Promise<number | null> {
 }
 
 /** The service answers as this copy, and still does, with the same pid, a moment later. */
-async function verify(c: Ctx, sha: string): Promise<boolean> {
+async function verify(c: Ctx, sha: string, giveUp: () => boolean = () => false): Promise<boolean> {
   const until = c.fx.now() + (c.o.verifyMs ?? 90_000)
-  while (c.fx.now() < until) {
-    const pid = await servicePid(c, sha)
-    if (pid !== null) {
-      await c.fx.sleep(c.o.settleMs ?? 3_000)
-      if ((await servicePid(c, sha)) === pid) return true
-    }
+  while (c.fx.now() < until && !giveUp()) {
+    if (await steady(c, sha)) return true
     await c.fx.sleep(c.o.pollMs ?? 200)
   }
   return false
+}
+
+async function steady(c: Ctx, sha: string): Promise<boolean> {
+  const pid = await servicePid(c, sha)
+  if (pid === null) return false
+  await c.fx.sleep(c.o.settleMs ?? 3_000)
+  return (await servicePid(c, sha)) === pid
 }
 
 // ---------- rollback ----------
@@ -273,32 +338,43 @@ function newestBackup(c: Ctx, from: number, since: number): string | null {
   return mine.sort().at(-1) ?? null
 }
 
-/** Puts this deploy's backup in place of a migrated state.db, which is set aside, never deleted. */
-function restore(c: Ctx, backup: string, schemaBefore: number): string {
-  const db = join(c.t.home, 'state.db')
-  const from = join(c.app.backups, backup)
-  const check = new Database(from, { readonly: true })
-  try {
-    const ok = check.query<{ quick_check: string }, []>('PRAGMA quick_check').get()?.quick_check === 'ok'
-    if (!ok || schemaVersion(check) !== schemaBefore) throw new DeployError(`the backup ${from} is not sound`)
-  } finally {
-    check.close()
-  }
+/**
+ * Puts this deploy's backup in place of a migrated state.db, which is set aside,
+ * never deleted. Cut off at any point, the migrated database is whole under one
+ * of its two names, and the next deploy does this again (the journal).
+ */
+export function restore(home: string, backup: string, schemaBefore: number, now: number): string {
+  const { backups } = appPaths(home)
+  const db = join(home, 'state.db')
+  const from = join(backups, backup)
+  if (!soundAt(from, schemaBefore)) throw new DeployError(`the backup ${from} is not sound; state.db was left as it is and the service is not loaded`)
   const tmp = `${db}.restoring`
   copyFileSync(from, tmp)
   chmodSync(tmp, 0o600)
-  const aside = join(c.app.backups, `state-rolled-back-${fileTime(c.fx.now())}.db`)
+  const fd = openSync(tmp, 'r')
+  fsyncSync(fd)
+  closeSync(fd)
+  // Into the file itself, so one rename swaps all of it. A WAL that cannot be folded in is set aside with it.
+  try {
+    const old = new Database(db, { create: false, readwrite: true })
+    old.query('PRAGMA wal_checkpoint(TRUNCATE)').all()
+    old.close()
+  } catch {
+    // too damaged to open: kept as it is
+  }
+  const aside = join(backups, `state-rolled-back-${fileTime(now)}.db`)
+  linkSync(db, aside)
   // A WAL left beside the restored file would be replayed into it.
-  for (const tail of ['-wal', '-shm', '']) if (existsSync(db + tail)) renameSync(db + tail, aside + tail)
+  if (existsSync(`${db}-wal`)) renameSync(`${db}-wal`, `${aside}-wal`)
+  rmSync(`${db}-shm`, { force: true })
   renameSync(tmp, db)
   return aside
 }
 
-async function rollback(c: Ctx, p: Plan, started: number, why: string): Promise<void> {
+/** Rollback up to loading the previous copy. Throws with the service unloaded; the caller keeps it from coming back. */
+async function putBack(c: Ctx, j: Journal): Promise<void> {
   const { say } = c.fx
-  say(`Deploy of ${p.sha.slice(0, SHORT)} failed: ${why}`)
-  say(p.previous ? `Rolling back to ${p.previous.slice(0, SHORT)}` : 'Nothing was deployed before; removing the service')
-  flip(c, p.previous)
+  flip(c, j.previous)
   await unload(c)
   // No router may start while the database is looked at: deploy holds the lock itself.
   const lock = await takeOver({
@@ -307,27 +383,51 @@ async function rollback(c: Ctx, p: Plan, started: number, why: string): Promise<
   })
   if (!lock) throw new DeployError('a router would not stop, so the database was not checked; the service is not loaded. Stop it, then run bun run deploy again')
   try {
-    const schemaNow = dbSchema(c.t.home)
-    if (p.schemaBefore !== null && schemaNow !== null && schemaNow > p.schemaBefore) {
-      const backup = newestBackup(c, p.schemaBefore, started)
+    let schemaNow = dbSchema(c.t.home)
+    if (j.schemaBefore !== null && schemaNow !== null && schemaNow > j.schemaBefore) {
+      const backup = newestBackup(c, j.schemaBefore, j.started)
       if (!backup) {
         throw new DeployError(`state.db is at schema ${schemaNow} and there is no backup from this deploy, so the previous version could not open it. `
-          + `state.db was left as it is and the service is not loaded; a copy that knows schema ${schemaNow} can open it`)
+          + `state.db was left as it is and the service is not loaded; deploy a commit that knows schema ${schemaNow}`)
       }
-      const aside = restore(c, backup, p.schemaBefore)
+      const aside = restore(c.t.home, backup, j.schemaBefore, c.fx.now())
       say(`Restored ${backup}. The migrated database, with anything recorded since, is kept at ${aside}`)
+      schemaNow = j.schemaBefore
     }
+    const knows = j.previous ? readDeployed(c, j.previous)?.schema : undefined
+    if (j.previous && (knows === undefined || (schemaNow !== null && schemaNow > knows))) {
+      throw new DeployError(`${j.previous.slice(0, SHORT)} ${knows === undefined ? 'is not installed any more' : `knows schema ${knows} and state.db is at ${schemaNow}`}, so it cannot run. `
+        + `state.db was left as it is and the service is not loaded; deploy a commit that knows schema ${schemaNow ?? 0}`)
+    }
+    // The bun path, or the token store, may be what broke.
+    if (j.plist !== null) writeAtomic(c.plist, j.plist)
   } finally {
     lock.release()
   }
-  if (!p.previous) {
+}
+
+async function rollback(c: Ctx, j: Journal, why: string): Promise<void> {
+  const { say } = c.fx
+  say(`Deploy of ${j.sha.slice(0, SHORT)} failed: ${why}`)
+  say(j.previous ? `Rolling back to ${j.previous.slice(0, SHORT)}` : 'Nothing was deployed before; removing the service')
+  try {
+    await putBack(c, j)
+  } catch (err) {
+    // Without a plist launchd does not start at the next login what cannot run. The journal stays: the next deploy knows where this one began.
+    if (j.previous) rmSync(c.plist, { force: true })
+    else removeService(c)
+    throw err
+  }
+  if (!j.previous) {
     removeService(c)
-    say('Routers start on demand again.')
+    rmSync(c.app.journal, { force: true })
+    say('No copy is installed now. A development copy does not run the router on the default home, so none runs there until bun run deploy succeeds.')
     return
   }
   await load(c)
-  if (!(await verify(c, p.previous))) throw new DeployError(`${p.previous.slice(0, SHORT)} did not answer after the rollback; see ${c.paths.log} and ${c.paths.err}`)
-  say(`${p.previous.slice(0, SHORT)} is running again.`)
+  if (!(await verify(c, j.previous))) throw new DeployError(`${j.previous.slice(0, SHORT)} did not answer after the rollback; see ${c.paths.log} and ${c.paths.err}`)
+  rmSync(c.app.journal, { force: true })
+  say(`${j.previous.slice(0, SHORT)} is running again.`)
 }
 
 // ---------- prune ----------
@@ -381,11 +481,24 @@ function lockDeploy(c: Ctx): () => void {
   throw new DeployError('another deploy is running')
 }
 
+/** The person may have edited these, so they are never written over: deploy only says that the copy's templates differ (10.4). */
+function warnAssistant(c: Ctx, p: Plan): void {
+  const copy = join(c.app.app, p.sha)
+  for (const f of ASSISTANT_FILES) {
+    const mine = join(c.t.home, 'assistant', f.file)
+    const template = join(copy, f.template)
+    if (!existsSync(mine) || !existsSync(template)) continue
+    if (templateMatches(readFileSync(template, 'utf8'), readFileSync(mine, 'utf8'), c.t.home)) continue
+    c.fx.say(`${mine} differs from this version's ${f.template}. The assistant follows your file; compare it with ${template} and take over what you want.`)
+  }
+}
+
 /** True when the new version runs; false when it failed and was rolled back. Throws DeployError otherwise. */
 export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOptions = {}): Promise<boolean> {
   const c = context(t, fx, o)
   let p = await makePlan(c)
   const short = p.sha.slice(0, SHORT)
+  if (readJournal(c)) fx.say(`An earlier deploy did not finish (${c.app.journal}); a failure of this one goes back to where that one began`)
   const migrates = p.schemaBefore !== null && p.schema > p.schemaBefore
   fx.say(`Deploy ${short} (${p.ref}) to ${c.app.app}; live now: ${p.previous?.slice(0, SHORT) ?? 'nothing deployed'}`)
   if (migrates) fx.say(`state.db goes from schema ${p.schemaBefore} to ${p.schema}; the router backs it up to ${c.app.backups} first`)
@@ -404,25 +517,34 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
     // What another deploy changed until we had the lock.
     p = await makePlan(c)
     await install(c, p)
-    const started = fx.now()
+    if (fx.interrupted?.()) throw new DeployError('interrupted; nothing live was changed')
+    const j = await baseline(c, p)
+    const samePlist = j.plist === plistText(c)
+    writeAtomic(c.app.journal, JSON.stringify(j) + '\n')
     let failure: string | null = null
     try {
       writeService(c)
       await unload(c)
       flip(c, p.sha)
       await load(c)
-      if (!(await verify(c, p.sha))) failure = `the router did not answer as ${short}; see ${c.paths.log} and ${c.paths.err}`
+      if (!(await verify(c, p.sha, fx.interrupted))) {
+        failure = fx.interrupted?.() ? 'interrupted' : `the router did not answer as ${short}; see ${c.paths.log} and ${c.paths.err}`
+      }
     } catch (err) {
       failure = err instanceof Error ? err.message : String(err)
     }
     if (failure !== null) {
-      if (p.previous === p.sha) {
+      if (j.previous === p.sha && samePlist) {
+        rmSync(c.app.journal, { force: true })
         throw new DeployError(`${failure}. ${short} was already the live version, so there is nothing to roll back to; it stays installed`)
       }
-      await rollback(c, p, started, failure)
+      await rollback(c, j, failure)
+      for (const path of prune(t.home, j.previous)) fx.say(`Removed ${path}`)
       return false
     }
-    for (const path of prune(t.home, p.previous)) fx.say(`Removed ${path}`)
+    rmSync(c.app.journal, { force: true })
+    for (const path of prune(t.home, j.previous)) fx.say(`Removed ${path}`)
+    warnAssistant(c, p)
     fx.say([
       `${short} is running as ${SERVICE_LABEL}.`,
       'Claude Code loads the plugin from (set it in ~/.claude/settings.json yourself; deploy does not edit it):',
@@ -451,8 +573,9 @@ export async function uninstall(t: DeployTarget, fx: DeployEffects, o: DeployOpt
     // Marker and plist last: while launchd still has the service, clients must not spawn beside it.
     await unload(c)
     removeService(c)
+    rmSync(c.app.journal, { force: true })
   } finally {
     unlock()
   }
-  fx.say('Service removed. Routers start on demand; the copies, state.db and the backups stay.')
+  fx.say('Service removed. The installed copy starts a router on demand (a development copy does not, on the default home); the copies, state.db and the backups stay.')
 }

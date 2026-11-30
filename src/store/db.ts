@@ -2,7 +2,7 @@
 // The router is the only process that opens it.
 
 import { Database } from 'bun:sqlite'
-import { chmodSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts'
 
@@ -29,6 +29,8 @@ export interface OpenDbOptions {
   now?: () => number
   /** Names the build in a backup's file name (5.4). */
   buildLabel?: string
+  /** Injected in tests: spoils the copy before it is checked. */
+  afterCopy?: (file: string) => void
 }
 
 /** A pre-migration backup's file name (5.4): sortable by time, with the schemas it lies between. */
@@ -39,6 +41,9 @@ export function fileTime(at: number): string {
   return new Date(at).toISOString().replace(/[-:.]/g, '')
 }
 
+/** Backups of one migration by one build that are kept: a router that crash-loops while migrating makes one per try. */
+const KEEP_SAME_BACKUPS = 2
+
 /**
  * Copies the database, WAL included, next to it in `backups/` before a newer
  * schema is applied (5.4). Throws when the copy is not a sound database.
@@ -46,19 +51,35 @@ export function fileTime(at: number): string {
 function backUp(db: Database, path: string, from: number, opts: OpenDbOptions): void {
   const dir = join(dirname(path), 'backups')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const target = join(dir, `state-${fileTime((opts.now ?? Date.now)())}-s${from}-to-s${SCHEMA_VERSION}-${opts.buildLabel ?? 'dev'}.db`)
+  const tail = `-s${from}-to-s${SCHEMA_VERSION}-${opts.buildLabel ?? 'dev'}.db`
+  const target = join(dir, `state-${fileTime((opts.now ?? Date.now)())}${tail}`)
+  // A start that died while copying left its half copy; the lock is ours, so none is being written.
+  for (const n of readdirSync(dir)) if (n.endsWith('.db.tmp')) rmSync(join(dir, n), { force: true })
   const tmp = `${target}.tmp`
-  rmSync(tmp, { force: true })
-  db.query('VACUUM INTO ?').run(tmp)
-  chmodSync(tmp, 0o600)
-  const copy = new Database(tmp, { readonly: true })
   try {
-    const check = copy.query<{ quick_check: string }, []>('PRAGMA quick_check').get()
-    if (check?.quick_check !== 'ok' || schemaVersion(copy) !== from) throw new Error('the backup of state.db is not sound; not migrating')
+    db.query('VACUUM INTO ?').run(tmp)
+    chmodSync(tmp, 0o600)
+    opts.afterCopy?.(tmp)
+    if (!soundAt(tmp, from)) throw new Error('the backup of state.db is not sound; not migrating')
+    renameSync(tmp, target)
   } finally {
-    copy.close()
+    rmSync(tmp, { force: true })
   }
-  renameSync(tmp, target)
+  const same = readdirSync(dir).filter((n) => BACKUP_RE.test(n) && n.endsWith(tail)).sort()
+  for (const n of same.slice(0, -KEEP_SAME_BACKUPS)) rmSync(join(dir, n), { force: true })
+}
+
+/** Whether a closed copy of the database opens, passes SQLite's check and has this schema. */
+export function soundAt(file: string, schema: number): boolean {
+  let db: Database | null = null
+  try {
+    db = new Database(file, { readonly: true })
+    return db.query<{ quick_check: string }, []>('PRAGMA quick_check').get()?.quick_check === 'ok' && schemaVersion(db) === schema
+  } catch {
+    return false
+  } finally {
+    db?.close()
+  }
 }
 
 /**

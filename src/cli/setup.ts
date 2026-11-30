@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
+import { ASSISTANT_FILES, fillTemplate } from '../service/assistant-files.ts'
 
 /** Slack caps an app's display name at 35 characters; "'s AI" takes 5. */
 const MAX_NAME_LENGTH = 30
@@ -173,27 +174,20 @@ export function writeKeychainTokens(run: RunCommand, teamId: string, tokens: Sla
 
 // ---------- assistant folder ----------
 
-function fillTemplate(text: string, values: Record<string, string>): string {
-  return text.replace(/\{\{([A-Z_]+)\}\}/g, (whole, key: string) => values[key] ?? whole)
-}
-
 /** Writes CLAUDE.md and .claude/settings.json from the templates; files already there are kept. */
 export function installAssistant(tsukumoHome: string, checkout: string, name: string): { written: string[]; kept: string[] } {
   const assistantDir = join(tsukumoHome, 'assistant')
   const values = { NAME: name.replace(/\s+/g, ' ').trim(), TSUKUMO_HOME: tsukumoHome }
-  const files: Array<[string, string]> = [
-    [join(checkout, 'templates/assistant/CLAUDE.md'), join(assistantDir, 'CLAUDE.md')],
-    [join(checkout, 'templates/assistant/settings.json'), join(assistantDir, '.claude/settings.json')],
-  ]
   const written: string[] = []
   const kept: string[] = []
   mkdirSync(join(assistantDir, '.claude'), { recursive: true })
-  for (const [from, to] of files) {
+  for (const f of ASSISTANT_FILES) {
+    const to = join(assistantDir, f.file)
     if (existsSync(to)) {
       kept.push(to)
       continue
     }
-    writeFileSync(to, fillTemplate(readFileSync(from, 'utf8'), values))
+    writeFileSync(to, fillTemplate(readFileSync(join(checkout, f.template), 'utf8'), values))
     written.push(to)
   }
   return { written, kept }

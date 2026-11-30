@@ -17,6 +17,8 @@ export interface AppPaths {
   app: string
   current: string
   deployLock: string
+  /** A deploy that has not finished, and what it must be able to go back to (10.4). */
+  journal: string
   backups: string
   /** Present while the service is installed (4.6). */
   marker: string
@@ -28,6 +30,7 @@ export function appPaths(home: string): AppPaths {
     app,
     current: join(app, 'current'),
     deployLock: join(app, 'deploy.lock'),
+    journal: join(app, 'deploying.json'),
     backups: join(home, 'backups'),
     marker: join(home, 'service.json'),
   }

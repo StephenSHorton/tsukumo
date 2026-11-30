@@ -19,6 +19,9 @@ describe('plist (4.6)', () => {
     expect(p).toContain('<key>KeepAlive</key><true/>')
     expect(p).toContain('<key>ThrottleInterval</key><integer>10</integer>')
     expect(p).toContain('<key>Umask</key><integer>63</integer>')
+    // Longer than a graceful stop, so launchd does not kill one half way; stdout would grow without bound.
+    expect(p).toContain('<key>ExitTimeOut</key><integer>20</integer>')
+    expect(p).toContain('<key>StandardOutPath</key><string>/dev/null</string>')
     const args = [...p.matchAll(/^ {4}<string>(.*)<\/string>$/gm)].map((m) => m[1]!)
     expect(args).toEqual(['/opt/bun', '--no-env-file', '/h/app/current/src/router/main.ts', '--service'])
     expect(p).toContain('<key>HOME</key><string>/Users/x</string>')

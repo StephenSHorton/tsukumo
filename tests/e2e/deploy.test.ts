@@ -3,20 +3,23 @@
 // plist's environment and restarts it, as launchd does (design v2, 10.4, A26).
 // No network, no launchd, no Keychain (env token store, no .env).
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
+import * as fs from 'node:fs'
 import {
   cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { deployArgs, watchSignals } from '../../src/cli/deploy.ts'
+import { installAssistant } from '../../src/cli/setup.ts'
 import { probeStatus } from '../../src/ipc/client.ts'
 import { pidExists } from '../../src/router/singleton.ts'
 import { killQuiet } from '../../src/router/takeover.ts'
 import { tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 import { appPaths } from '../../src/service/app.ts'
-import { dbSchema, deploy, DeployError, prune, uninstall, type DeployEffects, type DeployOptions, type DeployTarget } from '../../src/service/deploy.ts'
+import { dbSchema, deploy, DeployError, prune, restore, uninstall, type DeployEffects, type DeployOptions, type DeployTarget } from '../../src/service/deploy.ts'
 import { serviceInstalled } from '../../src/service/launchd.ts'
-import { openDb } from '../../src/store/db.ts'
+import { fileTime, openDb } from '../../src/store/db.ts'
 import { SCHEMA_VERSION } from '../../src/store/schema.ts'
 
 const ROOT = join(import.meta.dir, '..', '..')
@@ -175,7 +178,7 @@ beforeEach(() => {
   dir = tempHome()
   repo = join(dir.home, 'repo')
   mkdirSync(repo)
-  for (const f of ['src', 'package.json', 'bun.lock', 'tsconfig.json']) {
+  for (const f of ['src', 'templates', 'package.json', 'bun.lock', 'tsconfig.json']) {
     cpSync(join(ROOT, f), join(repo, f), { recursive: true, filter: (p) => !p.endsWith('.test.ts') })
   }
   sh('git', 'init', '-q')
@@ -321,6 +324,205 @@ describe('deploy (10.4)', () => {
     expect(launchd.isLoaded).toBe(false)
     expect(dbSchema(t.home)).toBe(SCHEMA_VERSION + 1)
     expect(existsSync(t.paths.lock)).toBe(false)
+    // The next login starts nothing that cannot run; clients are still told to deploy.
+    expect(readdirSync(target.agents)).toEqual([])
+    expect(serviceInstalled(t.home)).toBe(true)
+    expect(existsSync(app().journal)).toBe(true)
+  }, 40_000)
+
+  test('a failed first deploy whose database cannot be read leaves no service for the next login', async () => {
+    seedDb()
+    edit('src/router/main.ts', 'async function main(): Promise<void> {', `async function main(): Promise<void> {
+  ;(await import('node:fs')).writeFileSync(tsukumoHome() + '/state.db', 'junk'.repeat(300))
+  process.exit(1)`)
+    commit()
+    await expect(go({ verifyMs: 1_000 })).rejects.toThrow(/cannot be read.*move it aside/)
+    expect(readdirSync(target.agents)).toEqual([])
+    expect(serviceInstalled(t.home)).toBe(false)
+    expect(launchd.isLoaded).toBe(false)
+  }, 30_000)
+
+  test('a previous copy that does not know the database is not loaded: it says so instead of looping', async () => {
+    seedDb()
+    const good = sh('git', 'rev-parse', 'HEAD')
+    expect(await go()).toBe(true)
+    // Another copy migrated since, so the copy before would refuse the database.
+    const record = join(app().app, good, 'deployed.json')
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), schema: SCHEMA_VERSION - 1 }))
+    breakAfterOpen()
+    commit()
+    await expect(go({ verifyMs: 1_500 })).rejects.toThrow(`knows schema ${SCHEMA_VERSION - 1} and state.db is at ${SCHEMA_VERSION}`)
+    expect(launchd.isLoaded).toBe(false)
+    expect(readdirSync(target.agents)).toEqual([])
+    expect(dbSchema(t.home)).toBe(SCHEMA_VERSION)
+  }, 40_000)
+
+  test('rollback puts the old plist back, also for the same commit', async () => {
+    expect(await go()).toBe(true)
+    const good = current()
+    const plist = join(target.agents, 'dev.tsukumo.router.plist')
+    const old = `${readFileSync(plist, 'utf8')}<!-- old -->\n`
+    writeFileSync(plist, old)
+    const bun = target.bun
+    target.bun = '/usr/bin/false'
+    const real = fx()
+    const noInstall: DeployEffects = { ...real, run: (argv, cwd) => real.run(argv[0] === '/usr/bin/false' ? [bun, ...argv.slice(1)] : argv, cwd) }
+    expect(await deploy(target, noInstall, { ...FAST, verifyMs: 800 })).toBe(false)
+    expect(readFileSync(plist, 'utf8')).toBe(old)
+    expect(await probeStatus(t.paths.sock)).toMatchObject({ sha: good, service: true })
+    commit()
+    expect(await deploy(target, noInstall, { ...FAST, verifyMs: 800 })).toBe(false)
+    expect(readFileSync(plist, 'utf8')).toBe(old)
+    expect(await probeStatus(t.paths.sock)).toMatchObject({ sha: good, service: true })
+  }, 40_000)
+
+  test('a deploy that died mid-way: the next one that fails goes back to before the first, database included', async () => {
+    seedDb()
+    const good = sh('git', 'rev-parse', 'HEAD')
+    expect(await go()).toBe(true)
+    addMigration()
+    breakAfterOpen()
+    const bad = commit()
+    const real = fx()
+    let died!: () => void
+    const dead = new Promise<void>((r) => (died = r))
+    let flipped = false
+    // Dies while waiting for the new version: neither verified nor rolled back.
+    void deploy(target, {
+      ...real,
+      sleep: async (ms) => {
+        flipped ||= current() === bad
+        if (!flipped || dbSchema(t.home) !== SCHEMA_VERSION + 1) return Bun.sleep(ms)
+        died()
+        return new Promise(() => {})
+      },
+    }, FAST)
+    await dead
+    expect(current()).toBe(bad)
+    expect(JSON.parse(readFileSync(app().journal, 'utf8'))).toMatchObject({ sha: bad, previous: good, schemaBefore: SCHEMA_VERSION })
+    writeFileSync(app().deployLock, '999999')
+    writeFileSync(join(repo, 'note.txt'), 'x')
+    commit()
+    said = []
+    expect(await go({ dryRun: true })).toBe(true)
+    expect(output()).toContain('did not finish')
+    expect(await go({ verifyMs: 2_000 })).toBe(false)
+    expect(current()).toBe(good)
+    expect(await probeStatus(t.paths.sock)).toMatchObject({ sha: good, service: true })
+    expect(dbSchema(t.home)).toBe(SCHEMA_VERSION)
+    expect(rows(join(t.home, 'state.db'))).toEqual([{ key: 'mark', value: 'before' }])
+    expect(existsSync(app().journal)).toBe(false)
+  }, 60_000)
+
+  test('a deploy that died after its version came up is the starting point of the next', async () => {
+    seedDb()
+    expect(await go()).toBe(true)
+    addMigration()
+    const second = commit()
+    const real = fx()
+    let died!: () => void
+    const dead = new Promise<void>((r) => (died = r))
+    void deploy(target, {
+      ...real,
+      sleep: async (ms) => {
+        if (current() !== second || (await probeStatus(t.paths.sock))?.sha !== second) return Bun.sleep(ms)
+        died()
+        return new Promise(() => {})
+      },
+    }, FAST)
+    await dead
+    writeFileSync(app().deployLock, '999999')
+    edit('src/router/main.ts', 'async function main(): Promise<void> {', 'async function main(): Promise<void> {\n  process.exit(1)')
+    commit()
+    expect(await go({ verifyMs: 1_500 })).toBe(false)
+    expect(current()).toBe(second)
+    expect(dbSchema(t.home)).toBe(SCHEMA_VERSION + 1)
+  }, 60_000)
+
+  test('asked to stop: before anything live it just ends; while waiting it rolls back', async () => {
+    const good = sh('git', 'rev-parse', 'HEAD')
+    expect(await go()).toBe(true)
+    edit('src/router/main.ts', 'async function main(): Promise<void> {', 'async function main(): Promise<void> {\n  process.exit(1)')
+    commit()
+    const calls = launchd.calls.length
+    await expect(deploy(target, { ...fx(), interrupted: () => true }, FAST)).rejects.toThrow('nothing live was changed')
+    expect(launchd.calls.length).toBe(calls)
+    const started = Date.now()
+    let after = 0
+    const real = fx()
+    const p = deploy(target, { ...real, interrupted: () => current() !== good && after++ > 0 }, { ...FAST, verifyMs: 60_000, settleMs: 10 })
+    expect(await p).toBe(false)
+    expect(Date.now() - started).toBeLessThan(20_000)
+    expect(output()).toContain('interrupted')
+    expect(current()).toBe(good)
+    expect(await probeStatus(t.paths.sock)).toMatchObject({ sha: good, service: true })
+  }, 40_000)
+
+  test('a successful deploy prunes, and leaves no journal', async () => {
+    mkdirSync(app().backups, { recursive: true })
+    const old = [1, 2, 3, 4, 5, 6].map((n) => `state-2020010${n}T000000000Z-s1-to-s2-abc1234.db`)
+    for (const n of old) writeFileSync(join(app().backups, n), '')
+    expect(await go()).toBe(true)
+    expect(readdirSync(app().backups).sort()).toEqual(old.slice(1))
+    expect(existsSync(app().journal)).toBe(false)
+    // A failed one too: failures are when backups pile up.
+    writeFileSync(join(app().backups, 'state-20200107T000000000Z-s1-to-s2-abc1234.db'), '')
+    edit('src/router/main.ts', 'async function main(): Promise<void> {', 'async function main(): Promise<void> {\n  process.exit(1)')
+    commit()
+    expect(await go({ verifyMs: 800 })).toBe(false)
+    expect(readdirSync(app().backups).length).toBe(5)
+  }, 40_000)
+
+  test('the build names the backup; what another deploy changed while this one waited for the lock counts', async () => {
+    seedDb()
+    expect(await go()).toBe(true)
+    addMigration()
+    const sha = commit()
+    const real = fx()
+    let first = true
+    // Between the first plan and the lock, someone makes the tree dirty.
+    const racing: DeployEffects = {
+      ...real,
+      say: (s) => {
+        real.say(s)
+        if (first) writeFileSync(join(repo, 'late.txt'), 'x')
+        first = false
+      },
+    }
+    await expect(deploy(target, racing, FAST)).rejects.toThrow('uncommitted changes')
+    rmSync(join(repo, 'late.txt'))
+    expect(await go()).toBe(true)
+    expect(readdirSync(app().backups)[0]).toEndWith(`-${sha.slice(0, 7)}.db`)
+  }, 40_000)
+
+  test('current is swapped by a rename: it is never missing', async () => {
+    expect(await go()).toBe(true)
+    commit()
+    const calls: string[] = []
+    const rm = spyOn(fs, 'rmSync')
+    const rename = spyOn(fs, 'renameSync')
+    try {
+      expect(await go()).toBe(true)
+      calls.push(...rm.mock.calls.map((c) => String(c[0])).filter((p) => p === app().current))
+      expect(rename.mock.calls.some((c) => c[1] === app().current)).toBe(true)
+    } finally {
+      rm.mockRestore()
+      rename.mockRestore()
+    }
+    expect(calls).toEqual([])
+  }, 40_000)
+
+  test('a person\'s assistant files that differ from the new templates are named, never written', async () => {
+    installAssistant(t.home, ROOT, 'Sam Example')
+    expect(await go()).toBe(true)
+    expect(output()).not.toContain('differs from')
+    const mine = join(t.home, 'assistant/CLAUDE.md')
+    writeFileSync(mine, 'my own rules\n')
+    said = []
+    expect(await go()).toBe(true)
+    expect(output()).toContain(`${mine} differs from this version's templates/assistant/CLAUDE.md`)
+    expect(output()).not.toContain('settings.json differs')
+    expect(readFileSync(mine, 'utf8')).toBe('my own rules\n')
   }, 40_000)
 
   test('a failed first deploy leaves no service behind', async () => {
@@ -331,6 +533,8 @@ describe('deploy (10.4)', () => {
     expect(serviceInstalled(t.home)).toBe(false)
     expect(launchd.isLoaded).toBe(false)
     expect(readdirSync(target.agents)).toEqual([])
+    expect(output()).toContain('none runs there until bun run deploy succeeds')
+    expect(output()).not.toContain('on demand')
   }, 30_000)
 
   test('a router that answers as another sha is not taken for the new one', async () => {
@@ -453,7 +657,9 @@ describe('uninstall and the running service (4.6, 10.4)', () => {
   test('uninstall unloads and removes the agent and the marker, keeps copies and state', async () => {
     seedDb()
     expect(await go()).toBe(true)
+    writeFileSync(app().journal, '{}')
     await uninstall(target, fx(), FAST)
+    expect(existsSync(app().journal)).toBe(false)
     expect(await probeStatus(t.paths.sock)).toBeNull()
     expect(launchd.isLoaded).toBe(false)
     expect(readdirSync(target.agents)).toEqual([])
@@ -490,4 +696,103 @@ test('prune keeps current, the copy before it, the newest up to 3, the newest 5 
   prune(t.home, shas[1]!)
   expect(readdirSync(a.app).sort()).toEqual([shas[0]!, shas[1]!, shas[4]!, 'current'].sort())
   expect(readdirSync(a.backups).sort()).toEqual([...backups.slice(2), aside].sort())
+})
+
+describe('state.db without a router (10.4)', () => {
+  const db = () => join(t.home, 'state.db')
+
+  test('a WAL-mode file with no side files is read, and nothing is made beside it', () => {
+    seedDb()
+    for (const tail of ['-wal', '-shm']) rmSync(db() + tail, { force: true })
+    const before = snapshot(t.home)
+    expect(dbSchema(t.home)).toBe(SCHEMA_VERSION)
+    expect(snapshot(t.home)).toEqual(before)
+  })
+
+  test('a file that is not a database is an error with steps, not a stack trace', () => {
+    writeFileSync(db(), 'junk'.repeat(300))
+    expect(() => dbSchema(t.home)).toThrow(DeployError)
+    expect(() => dbSchema(t.home)).toThrow(/move it aside/)
+  })
+
+  const NAME = 'state-20260101T000000000Z-s1-to-s2-abc1234.db'
+  const AT = Date.parse('2026-01-02T00:00:00Z')
+
+  /** A migrated database whose rows are still in its WAL, and a backup at today's schema. */
+  function migrated(): Database {
+    if (!existsSync(db())) seedDb()
+    mkdirSync(app().backups, { recursive: true })
+    const b = new Database(db())
+    b.query('VACUUM INTO ?').run(join(app().backups, NAME))
+    b.exec("INSERT INTO meta (key, value) VALUES ('mark2', 'migrated')")
+    return b
+  }
+
+  test('restore keeps the WAL with the file set aside, and does not replay it into the backup', () => {
+    // A reader from before the migrated row keeps that row from being folded into the file.
+    seedDb()
+    const reader = new Database(db())
+    reader.exec('BEGIN')
+    reader.query('SELECT count(*) FROM meta').get()
+    const open = migrated()
+    expect(fs.statSync(`${db()}-wal`).size).toBeGreaterThan(0)
+    const aside = restore(t.home, NAME, SCHEMA_VERSION, AT)
+    open.close()
+    reader.close()
+    expect(aside).toBe(join(app().backups, `state-rolled-back-${fileTime(AT)}.db`))
+    expect(rows(db())).toEqual([{ key: 'mark', value: 'before' }])
+    expect(rows(aside)).toEqual([{ key: 'mark', value: 'before' }, { key: 'mark2', value: 'migrated' }])
+  })
+
+  test('cut off just before the swap, the migrated database is whole and in place', () => {
+    migrated().close()
+    const rename = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(from).endsWith('.restoring')) throw new Error('power cut')
+      fs.linkSync(from, to)
+      fs.unlinkSync(from)
+    })
+    try {
+      expect(() => restore(t.home, NAME, SCHEMA_VERSION, AT)).toThrow('power cut')
+    } finally {
+      rename.mockRestore()
+    }
+    expect(rows(db())).toEqual([{ key: 'mark', value: 'before' }, { key: 'mark2', value: 'migrated' }])
+    restore(t.home, NAME, SCHEMA_VERSION, AT + 1)
+    expect(rows(db())).toEqual([{ key: 'mark', value: 'before' }])
+  })
+
+  test('a backup that is damaged or of another schema is refused, the database untouched', () => {
+    migrated().close()
+    expect(() => restore(t.home, NAME, SCHEMA_VERSION + 1, AT)).toThrow('not sound')
+    const file = join(app().backups, NAME)
+    const bytes = readFileSync(file)
+    bytes.fill(0xff, 4096, bytes.length - 100)
+    writeFileSync(file, bytes)
+    expect(() => restore(t.home, NAME, SCHEMA_VERSION, AT)).toThrow('not sound')
+    writeFileSync(file, 'junk')
+    expect(() => restore(t.home, NAME, SCHEMA_VERSION, AT)).toThrow(DeployError)
+    expect(rows(db())).toHaveLength(2)
+  })
+})
+
+describe('the command line', () => {
+  test('a dirty tree needs the flag, a dry run is only a dry run when asked for, unknown options are refused', () => {
+    expect(deployArgs([])).toEqual({ help: false, uninstall: false, allowDirty: false, dryRun: false })
+    expect(deployArgs(['--ref', 'v1', '--allow-dirty', '--dry-run'])).toEqual({ help: false, uninstall: false, allowDirty: true, dryRun: true, ref: 'v1' })
+    expect(deployArgs(['--uninstall']).uninstall).toBe(true)
+    expect(() => deployArgs(['--allow-drity'])).toThrow()
+  })
+
+  test('each of the three stop signals asks deploy to stop, once', () => {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      const handlers = new Map<string, () => void>()
+      const lines: string[] = []
+      const interrupted = watchSignals((s, f) => handlers.set(s, f), (s) => lines.push(s))
+      expect(interrupted()).toBe(false)
+      handlers.get(signal)!()
+      handlers.get(signal)!()
+      expect(interrupted()).toBe(true)
+      expect(lines).toHaveLength(1)
+    }
+  })
 })

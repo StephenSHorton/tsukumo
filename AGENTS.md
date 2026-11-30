@@ -7,7 +7,7 @@ Notes for coding agents working in this repo. Human docs: [README.md](README.md)
 - `src/core/`: the platform-agnostic core. Contracts (`types.ts`, `refs.ts`, `engine-api.ts`) plus classify, policy, the gate, drafts, inbox, catch-up and the wake prompt. Pure where it can be; tested against in-memory SQLite and `src/adapters/fake.ts`.
 - `src/store/`: the one SQLite file (`bun:sqlite`), migrations and the `Repo`.
 - `src/adapters/`: one adapter per platform behind `adapter.ts`. Slack first (Socket Mode, user token, no bot); Discord in M3.
-- `src/router/`: one router per machine, always on: a LaunchAgent runs it (`--service`), or it starts on demand where no service is installed. Holds the tokens, the adapters, the gate and the IPC socket (`~/.tsukumo/router.sock`, HTTP over a unix socket).
+- `src/router/`: one router per machine, always on: a LaunchAgent runs it (`--service`), or it starts on demand where no service is installed (on the live home only from an installed copy, design 10.4). Holds the tokens, the adapters, the gate and the IPC socket (`~/.tsukumo/router.sock`, HTTP over a unix socket).
 - `src/cli/`: `attach.ts` (the assistant's event stream), `call.ts` (one op per tool call), `setup.ts` (`bun run setup`), `deploy.ts` (`bun run deploy`).
 - `src/service/`: the LaunchAgent, the installed copies and the live-home guard, deploy and rollback (design 4.6, 10.4). Every effect injected.
 - `src/ipc/protocol.ts`: the ops and events between the router and the mod.

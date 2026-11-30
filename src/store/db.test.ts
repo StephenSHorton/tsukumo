@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { BACKUP_RE, migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
@@ -289,6 +289,40 @@ describe('backup before a newer schema (5.4, 10.4)', () => {
     db.close()
     db = openDb(path)
     expect(backups()).toEqual([])
+  })
+
+  test('an unsound copy stops the migration and leaves nothing half made', () => {
+    const { old, file } = older()
+    const spoil = (copy: string): void => writeFileSync(copy, 'junk')
+    expect(() => openDb(file, { now: () => NOW, buildLabel: LABEL, afterCopy: spoil })).toThrow('not sound')
+    const wrongSchema = (copy: string): void => {
+      const c = new Database(copy)
+      c.exec("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+      c.close()
+    }
+    expect(() => openDb(file, { now: () => NOW, buildLabel: LABEL, afterCopy: wrongSchema })).toThrow('not sound')
+    expect(backups()).toEqual([])
+    expect(schemaVersion(old)).toBe(SCHEMA_VERSION - 1)
+    old.close()
+  })
+
+  test('a start that keeps failing keeps two copies of that migration, and half copies left behind go', () => {
+    const { old, file } = older()
+    const other = 'state-20200101T000000000Z-s1-to-s2-abc1234.db'
+    mkdirSync(join(dirname(file), 'backups'))
+    writeFileSync(join(dirname(file), 'backups', other), '')
+    writeFileSync(join(dirname(file), 'backups', 'state-x.db.tmp'), 'half')
+    for (let i = 0; i < 4; i++) {
+      old.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(SCHEMA_VERSION - 1))
+      try {
+        openDb(file, { now: () => NOW + i, buildLabel: LABEL }).close()
+      } catch {
+        // the migration is already there: the second try fails, as a crash loop does
+      }
+    }
+    old.close()
+    const tail = `Z-s${SCHEMA_VERSION - 1}-to-s${SCHEMA_VERSION}-${LABEL}.db`
+    expect(backups().sort()).toEqual([other, `state-20270115T080000002${tail}`, `state-20270115T080000003${tail}`])
   })
 
   test('no backup, no migration', () => {
