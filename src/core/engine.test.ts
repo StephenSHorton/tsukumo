@@ -2222,7 +2222,7 @@ describe('catch-up (7.5)', () => {
     expect(x.repo.inbox.get(ref(DM, 3_000))?.state).toBe('queued')
   })
 
-  test('7.5 step 3: a DM or group DM active in the last week is read although search does not name it (a message without text); a quieter one and a channel are not', async () => {
+  test('7.5 step 3: a DM or group DM active in the last week is read although search does not name it (a message without text); a channel is not', async () => {
     const adapter = new Recording(account)
     const x = fresh(adapter)
     storeLive(x, -600_000)
@@ -2350,8 +2350,11 @@ describe('catch-up (7.5)', () => {
   })
 
   test('7.5 step 6a: a router killed after it connected and before catch-up began leaves its markers and bound', async () => {
+    let looking: () => void = () => {}
+    const lookup = new Promise<void>((r) => { looking = r })
     const adapter = new (class extends Recording {
       override async findOwnPost(): Promise<null> {
+        looking()
         return new Promise(() => {})
       }
     })(account)
@@ -2363,7 +2366,7 @@ describe('catch-up (7.5)', () => {
       draftId: null, allowDup: false, partOf: null, startedAt: T0 - 1,
     }, 0)
     await x.engine.start()
-    await Bun.sleep(10)
+    await lookup
     expect(adapter.historyOf).toEqual([])
     // Heard live, then killed: the watermark and the last event have moved past what was missed.
     x.repo.messages.upsertWithWatermark({ msg: msg(GDM, 9_900), author: 'other', via: 'live', conversation: conv(GDM), dedupeKey: 'g9900' })
@@ -2371,7 +2374,6 @@ describe('catch-up (7.5)', () => {
     expect(JSON.parse(x.repo.meta.get(`catchup.pending:${WS}`)!)[GDM]).toBe(ts(5_000))
     expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe(String(at(5_000) - MARGIN))
     const dir = x.dir
-    x.repo.close()
     const next = new Recording(account)
     const y = harness({ dir, adapter: next })
     h = y
@@ -2381,6 +2383,7 @@ describe('catch-up (7.5)', () => {
     await y.start()
     expect(next.searches[0]).toBe(at(5_000) - MARGIN)
     expect(y.repo.messages.get(ref(GDM, 5_500))?.via).toBe('catchup')
+    x.repo.close()
   })
 
   test('7.5 step 6: a tracked thread whose replies could not be read is read by the next run, although search names nothing there', async () => {
