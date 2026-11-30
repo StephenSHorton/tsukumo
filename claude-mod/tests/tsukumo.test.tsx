@@ -328,6 +328,25 @@ describe('the assistant link', () => {
     expect(await bandTexts($)).toEqual([])
   })
 
+  test('refused while the role was held for an absent session: the folder session attaches once nobody has it', async ($, on) => {
+    let assistant: RouterStatus['assistant'] = { sessionId: 'sess-lead', attachedAt: 0 }
+    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant }) })
+    await start($, ASSISTANT_DIR)
+    await w.clock.advance(60_000)
+    expect(w.spawns).toHaveLength(1)
+    assistant = null
+    await w.clock.advance(30_000)
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('refused elsewhere, it does not try again by itself', async ($, on) => {
+    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant: null }) })
+    await start($)
+    await commandAs($, 'assistant here', 'composer')
+    await w.clock.advance(120_000)
+    expect(w.spawns).toHaveLength(1)
+  })
+
   test('detached by a take-over: exit 4 is not respawned; the person is told once, and the band shows nothing', async ($, on) => {
     const w = world(on, {
       attach: { chunks: [line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] }), line({ type: 'detached', why: 'taken_over' })], code: 4 },
@@ -1378,20 +1397,23 @@ describe('a hand-over (7.3)', () => {
   async function inWakeTurn($: Engine, on: On) {
     let more!: (s: string) => void
     const later = new Promise<string>(r => (more = r))
+    const session = mock.session(on, {})
     const w = world(on, { attach: { chunks: [HELLO, later], code: 4 } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     await $.turn.start({ text: wakeText(), turnId: 't1' })
     await w.clock.settle()
-    return { w, more: (s: string) => more(s) }
+    return { w, session, more: (s: string) => more(s) }
   }
   const wakeText = () => `[tsukumo wake ${WAKE}] slack`
 
   test('a turn that is only a wake ends when the role moves', async ($, on) => {
-    const { w, more } = await inWakeTurn($, on)
+    const { w, more, session } = await inWakeTurn($, on)
     more(taken)
     await w.clock.settle()
     expect(w.aborted).toEqual(['t1'])
+    // Its text stays in the conversation, so the model is told it is not this session's any more.
+    expect(session.appended().filter(r => JSON.stringify(r.message).includes('do not answer its messages from here'))).toHaveLength(1)
   })
 
   test('one the person typed into goes on', async ($, on) => {

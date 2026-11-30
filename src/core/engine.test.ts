@@ -487,6 +487,23 @@ describe('attach, detach and take-over (4.3)', () => {
     expect(posted.status).toBe('queued_draft')
   })
 
+  test('a hand-over never posts twice: an answer from the old session, even in a person turn, makes the new one\'s a duplicate', async () => {
+    h.attach()
+    await h.live(msg(DM, 1))
+    await h.start_()
+    await h.register('sess-two')
+    await h.data({ op: 'designate_assistant', sessionId: 'sess-two', person: PERSON, takeOver: true })
+    h.events.length = 0
+    h.attach('sess-two')
+    await h.engine.idle()
+    const origin = await h.start_(undefined, 'sess-two')
+    await setPolicyAuto()
+    await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
+    const second = await h.data({ op: 'send_as_me', sessionId: 'sess-two', platform: 'slack', conversation: DM, text: 'reply', replyTo: ref(DM, 1), turnOrigin: origin })
+    expect(second.status).toBe('refused')
+    expect(h.adapter.posts).toHaveLength(1)
+  })
+
   test('a drop waits for assistant_ready only on the stream that saw it; a new attach starts clean', async () => {
     h.attach()
     await h.live(msg(DM, 1))
@@ -638,6 +655,12 @@ describe('send_as_me through the gate (15.6)', () => {
       expect(h.repo.drafts.get(id)!.state).toBe('placed')
       expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
       expect(h.logs).toContain('warn draft notice not recorded')
+    })
+
+    test('notices that cannot be read stop neither status nor an attach', async () => {
+      h.repo.draftNotices.list = () => { throw new Error('disk error') }
+      expect(await notices()).toEqual([])
+      h.attach()
     })
 
     test('it outlives a router restart and goes after 7 days', async () => {

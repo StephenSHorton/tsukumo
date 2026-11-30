@@ -38,6 +38,7 @@ const ACK_TRIES = 5
 const ACK_RETRY_MS = 3_000
 /** A prompt waits this long at most for the re-registration after /clear (8.4 Role instructions). */
 const CONTEXT_WAIT_MS = 3_000
+const MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The wake whose turn was just ended is handled elsewhere: do not answer its messages from here.'
 
 const linkAtom = atom({ plugin: 'tsukumo', key: 'link' } as const, { state: 'off' as const })
 const statusAtom = atom({ plugin: 'tsukumo', key: 'status' } as const, null)
@@ -448,14 +449,20 @@ async function appendWake($: EngineInterface, wake: QueuedWake) {
 async function abortHandedOver($: EngineInterface) {
   await originReady
   const turn = await read($, turnAtom)
-  if (turn?.origin.kind === 'wake' && !turn.isJoined && runningTurn === turn.turnId) await $.turn.abort({ turnId: turn.turnId })
+  if (turn?.origin.kind === 'wake' && !turn.isJoined && runningTurn === turn.turnId) await endWakeTurn($, turn.turnId)
+}
+
+/** Aborts it, and says so to the model: the wake's text stays in this conversation, and its messages are someone else's now. */
+async function endWakeTurn($: EngineInterface, turnId: string) {
+  await $.turn.abort({ turnId })
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: MOVED_TEXT }] } })
 }
 
 /** A wake that was on its way into a turn when the role left: ended before the model sees it. */
 async function abortIfNotOurs($: EngineInterface, text: string, turnId: string) {
   if (!wakeIdIn(text) || previous || (await read($, isAssistantAtom))) return
   if ((await read($, promptsAtom)).some(p => p.text === text)) return
-  await $.turn.abort({ turnId })
+  await endWakeTurn($, turnId)
 }
 
 // ---- Turn origin (8.4) ----
@@ -739,6 +746,13 @@ async function checkStatus($: EngineInterface) {
   }
 }
 
+/** Refused at start because the role was held for a session that was away (4.3 Role hold): once nobody has it, the folder's session tries again. */
+async function attachIfFree($: EngineInterface, status: RouterStatus) {
+  if (status.assistant || wantAttach || (await read($, linkAtom)).state !== 'refused' || !(await isInAssistantDir($))) return
+  wantAttach = true
+  startAttach($)
+}
+
 async function askStatus($: EngineInterface): Promise<RouterStatus | 'down' | 'unknown'> {
   const base = (await $.env.get('TSUKUMO_HOME')) || expandHome('~/.tsukumo', (await $.env.get('HOME')) ?? '')
   try {
@@ -762,6 +776,7 @@ async function onAnswer($: EngineInterface, answer: RouterStatus | 'down') {
     await update($, troubleAtom, () => ({ text, at }))
   }
   if (answer === 'down') return
+  await attachIfFree($, answer)
   const isNew = JSON.stringify(await read($, statusAtom)) !== JSON.stringify(answer)
   if (!isNew) return
   await update($, statusAtom, () => answer)
@@ -899,11 +914,14 @@ async function begin($: EngineInterface, cwd: string) {
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
   $.clock.every(WATCHDOG_EVERY_MS, () => void watch($))
   const isAssistant = await registerSession($)
-  const { assistantDir } = await paths($)
-  if (isAssistant || cwd.replace(/\/+$/, '') === assistantDir.replace(/\/+$/, '')) {
+  if (isAssistant || (await isInAssistantDir($))) {
     wantAttach = true
     startAttach($)
   }
+}
+
+async function isInAssistantDir($: EngineInterface): Promise<boolean> {
+  return sessionCwd.replace(/\/+$/, '') === (await paths($)).assistantDir.replace(/\/+$/, '')
 }
 
 async function onSessionEnd($: EngineInterface, sessionId: string, reason: string) {

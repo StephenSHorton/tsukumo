@@ -311,6 +311,16 @@ export class DraftDesk {
 
   /** 15.5 Notices: what the person is told of drafts just placed, oldest first. Building them reads nothing from Slack. */
   notices(): DraftNotice[] {
+    try {
+      return this.readNotices()
+    } catch (err) {
+      // Status is read on every attach: a notice must never stop one.
+      this.io.log('warn', 'draft notices not read', { err })
+      return []
+    }
+  }
+
+  private readNotices(): DraftNotice[] {
     return this.io.repo.draftNotices.list().slice(-NOTICES_MAX).map(({ draft, at }) => {
       const view = this.view(draft)
       const url = draftLink(draft.conversation, draft.thread, this.io.adapterFor(draft.conversation)?.account.teamUrl)
