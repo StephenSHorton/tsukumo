@@ -56,7 +56,7 @@ export const TOOLS: readonly ToolSpec[] = [
       "Post as the person, through their speak-for-me gate: it is posted, put in the person's own Slack message box as a draft for them to send, or refused, and the result's `why` says which. " +
       'In tier draft, call it only when someone is waiting on an answer from the person and you can give the real answer from facts you have. Acknowledgements, thanks, FYIs and status reports get no draft: skip_message, or notify_person if the person should know. A question only the person can decide (commitments, dates, yes or no to taking something on): notify_person with the question; never put a yes or no in their mouth unless they already said it. ' +
       "Once a draft is placed in Slack it is the person's: Tsukumo forgets it and can't change, withdraw or see it again. " +
-      "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. A second answer to a message you already drafted for is refused as duplicate. draft_not_placed means nothing reached Slack. " +
+      "Slack keeps one draft per conversation and thread: if one is already there (theirs or an earlier one), yours waits and goes in after they next send there. A second answer to a message you already drafted for is refused as duplicate. In a turn the person typed a post goes out at once, so to replace a draft they deleted pass allow_duplicate and needs_approval: true: that makes a new draft; allow_duplicate alone posts it. draft_not_placed means nothing reached Slack. " +
       'Set needs_approval: true (with a reason) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they have not said before, or whenever unsure. ' +
       'Answer a wake with platform, conversation and reply_to from its ref.',
     inputSchema: schema(
@@ -68,7 +68,7 @@ export const TOOLS: readonly ToolSpec[] = [
         text: str('The message, written as the person would write it'),
         needs_approval: { type: 'boolean', description: "Make it a draft in the person's Slack message box" },
         reason: str('Why it needs approval'),
-        allow_duplicate: { type: 'boolean', description: 'Post a second answer to the same message (only in a turn the person typed)' },
+        allow_duplicate: { type: 'boolean', description: 'Let a second answer to the same message through (only in a turn the person typed, where it posts at once; with needs_approval: true it is a draft)' },
       },
       ['platform', 'conversation', 'text'],
     ),

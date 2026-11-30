@@ -1405,7 +1405,7 @@ class CoreEngineImpl implements CoreEngine {
     const moved =
       req.action === 'deliver' ? this.inbox.move(req.ref, ['ignored'], 'queued', { tier: 'draft' })
       : req.action === 'wake_again' ? this.inbox.move(req.ref, ['unanswered', 'skipped', 'notified'], 'queued')
-      : this.inbox.move(req.ref, ['queued', 'delivered', 'appended', 'unanswered', 'deferred'], 'skipped')
+      : this.inbox.move(req.ref, ['queued', 'delivered', 'appended', 'unanswered', 'deferred', 'notified'], 'skipped')
     if (!moved) return fail('not_actionable', item.state)
     if (req.action === 'dismiss') this.withdrawFromBatch(moved.before)
     this.pump()

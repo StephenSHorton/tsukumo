@@ -1,6 +1,6 @@
 // The pane's inbox (design v2, 8.5, M1 part): in the assistant, the messages
-// its wakes carried, one row each; an open row shows the whole message and a
-// Dismiss. No op lists the inbox, so another session shows the router's counts.
+// its wakes carried, one row each, and those notify_person was called for until
+// dismissed; an open row shows the whole message and a Dismiss. No op lists the inbox, so another session shows the router's counts.
 
 import type { InboxRow, RouterStatus } from '../../types'
 import { age, plainSlack, tierColor } from '../look'
@@ -26,6 +26,7 @@ const STATE_WORD: Record<InboxRow['state'], string> = {
   delivered: 'waiting for its turn',
   started: 'being handled',
   appended: "waiting: say 'go'",
+  notified: 'for you',
 }
 
 /** The router's counts in words, for a session that is not the assistant. */
@@ -65,13 +66,14 @@ export function inboxSection(ui: Ui, model: InboxModel, act: InboxActions) {
                   conversation: row.conversation,
                   chip: { text: row.tier, color: tierColor(row.tier) },
                   age: age(model.now - row.at),
-                  text: row.text,
+                  text: row.summary ?? row.text,
                   columns: model.columns,
                   onToggle: () => act.toggle(key),
                 })}
                 {isOpen ? (
                   <Box key={`open-${key}`} flexDirection="column" paddingLeft={2}>
                     {quoted(ui, key, plainSlack(row.text))}
+                    {row.summary !== undefined ? <Text wrap="wrap">{row.summary}</Text> : null}
                     <Text dimColor>{`${row.reason.replace(/_/g, ' ')} · ${STATE_WORD[row.state]}`}</Text>
                     <Box gap={1}>
                       <Button key={`dismiss-${row.ref}`} label="Dismiss" onPress={() => act.dismiss(row.ref)} />

@@ -6,7 +6,7 @@ import { draftsText, parseCommand, statusText, USAGE } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
-import { enqueueWake, withdrawFrom } from '../hooks/submit'
+import { enqueueWake, notifyText, rowsFrom, rowsNotified, withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText, TOOLS } from '../hooks/tools'
 import type { DraftView, OpResult, RouterStatus, RouterToAssistant } from '../types'
 
@@ -84,7 +84,7 @@ type Setup = {
   /** Holds call.ts for a request until it resolves (a slow router start). */
   hold?: (req: Request) => Promise<void> | undefined
   /** The attach child's stdout, chunk by chunk; then it waits for `hold` and exits with `code`. */
-  attach?: { chunks: string[]; hold?: Promise<void>; code?: number }
+  attach?: { chunks: Array<string | Promise<string>>; hold?: Promise<void>; code?: number }
 }
 
 /** The engine beneath the plugin, with a fake router behind call.ts. */
@@ -121,7 +121,7 @@ function world(on: On, setup: Setup = {}) {
   })
   on('process.spawn', async function* (_, e) {
     spawns.push({ argv: e.argv, env: e.env, cwd: e.cwd })
-    for (const text of setup.attach?.chunks ?? []) yield { stream: 'stdout' as const, text }
+    for (const text of setup.attach?.chunks ?? []) yield { stream: 'stdout' as const, text: await text }
     await setup.attach?.hold
     return { value: { code: setup.attach?.code ?? 0, signal: null } } as never
   })
@@ -797,6 +797,80 @@ describe('the pane and the band', () => {
       await ui.unmount()
     })
   }
+
+  const held = (...later: Promise<string>[]) => ({ chunks: [line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] }), line(wakeEvent()), ...later], hold: new Promise<void>(() => {}) })
+  const notify = ($: Engine) => $.tool.run({ tool: 'mcp__tsukumo__notify_person', ref: MSG, summary: 'Alex asks if Thursday works for the deploy, or whether it should wait until the notes are done on Friday' } as never)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`notify_person notifies the person, and the row stays with the summary past the turn until dismissed (${surface})`, async ($, on) => {
+      const w = world(on, { attach: held() })
+      const told: string[] = []
+      on('ui.notify', (_, e) => {
+        told.push(e.text)
+        return { value: { isSent: true } } as never
+      })
+      await start($, ASSISTANT_DIR)
+      await w.clock.settle()
+      await $.turn.start({ text: `[tsukumo wake ${WAKE}] slack`, turnId: 't1' })
+      await notify($)
+      expect(told).toEqual(['Alex in DM with Alex: Alex asks if Thursday works for the deploy, or whether it should wait until the notes are done on Friday'])
+      expect(w.toasts).toEqual([])
+      await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+      const ui = await $.ui.mount({ ...PANE, surface } as never)
+      await ui.press({ key: `row-i-${MSG}` })
+      expect(await ui.find({ type: 'Text', text: 'Alex asks if Thursday works for the deploy, or whether it should wait until the notes are done on Friday' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'dm · for you' })).toBeDefined()
+      await ui.press({ key: `dismiss-${MSG}` })
+      expect(w.ops('inbox_action')).toEqual([expect.objectContaining({ ref: MSG, action: 'dismiss' })])
+      expect(await ui.find({ type: 'Button', key: `row-i-${MSG}` })).toBeUndefined()
+      await ui.unmount()
+    })
+  }
+
+  test('notify_person with no notification surface toasts; one the router refused tells nobody and changes no row', async ($, on) => {
+    let refuses = true
+    const w = world(on, { attach: held(), answer: req => (req.op === 'notify_person' && refuses ? { ok: false, error: 'not_actionable' } : undefined) })
+    on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await notify($)
+    expect(w.toasts).toEqual([])
+    refuses = false
+    await notify($)
+    expect(w.toasts).toEqual(['Alex in DM with Alex: Alex asks if Thursday works for the deploy, or whether it should wait until the notes are done on Friday'])
+  })
+
+  test('a withdrawn event for a message the person was told of leaves its row; Dismiss takes it off even when its item has moved on', async ($, on) => {
+    let release: (text: string) => void = () => {}
+    const gone = new Promise<string>(resolve => { release = resolve })
+    let why = 'timeout'
+    const w = world(on, { attach: held(gone), answer: req => (req.op === 'inbox_action' ? { ok: false, error: why } as never : undefined) })
+    on('ui.notify', () => ({ value: { isSent: true } }) as never)
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await notify($)
+    release(line({ type: 'withdrawn', refs: [MSG], why: 'person_replied' }))
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    await ui.press({ key: `row-i-${MSG}` })
+    await ui.press({ key: `dismiss-${MSG}` })
+    expect(w.toasts).toEqual(['Not dismissed: timeout'])
+    why = 'not_actionable'
+    await ui.press({ key: `dismiss-${MSG}` })
+    expect(w.toasts).toHaveLength(1)
+    expect(await ui.find({ type: 'Button', key: `row-i-${MSG}` })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('the told-of rows: the last 50', () => {
+    const [row] = rowsFrom(wakeEvent() as never)
+    const rows = rowsNotified([], row!, 'one line')
+    expect(rows).toEqual([{ ...row!, wakeId: '', state: 'notified', summary: 'one line' }])
+    let many = rows
+    for (let i = 0; i < 60; i++) many = rowsNotified(many, { ...row!, ref: `${MSG}${i}` }, 's')
+    expect(many).toHaveLength(50)
+    expect(notifyText(undefined, 'one\nline')).toBe('one line')
+  })
 
   test('the band shows the mark, Slack up and the draft count', async ($, on) => {
     world(on)

@@ -241,7 +241,9 @@ export class DraftDesk {
   /**
    * The person dismisses a failed draft (15.4): it becomes `withdrawn`, and
    * its warning goes unless another failed draft has the same one. The item
-   * it answers is left as it is. Null when it is not a failed draft.
+   * it answers goes with it unless another draft of ours answers it: nothing
+   * else shows it, and it would count as overdue. Null when it is not a
+   * failed draft.
    */
   dismiss(id: string): DraftRow | null {
     const d = this.get(id)
@@ -251,6 +253,9 @@ export class DraftDesk {
     const text = this.refusals.get(id)
     this.refusals.delete(id)
     if (text !== undefined && ![...this.refusals.values()].includes(text)) this.io.unwarn(text)
+    const ref = done.replyTo
+    const others = ref === null ? [] : this.io.repo.drafts.byReplyTo(ref)
+    if (ref !== null && !others.some((o) => o.state !== 'withdrawn')) this.io.inbox.move(ref, ['unanswered'], 'skipped')
     this.changed(done)
     return done
   }

@@ -73,7 +73,7 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `get_messages`, `get_message` | any | History or one message, text fenced |
 | `send_as_me` | any | Post through the gate: `posted`, `queued_draft` or `refused`, with a plain `why` |
 | `skip_message`, `defer_message` | assistant, or a turn you typed | No reply needed / answer later (up to 12 h) |
-| `notify_person` | same | A one-line summary for you, no reply |
+| `notify_person` | same | A one-line summary for you, no reply: a notification, and its inbox row stays until you dismiss it |
 | `list_drafts` | any | See drafts, history included (read only: no tool sends, changes, withdraws or dismisses one) |
 | `list_sessions`, `ask_session` | assistant asks | Ask another session on this machine |
 | `tsukumo_status` | any | Router, accounts, counts, warnings |

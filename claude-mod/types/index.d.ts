@@ -199,7 +199,9 @@ export type InboxRow = {
   reason: WakeReason
   text: string
   at: number
-  state: 'delivered' | 'started' | 'appended'
+  state: 'delivered' | 'started' | 'appended' | 'notified'
+  /** What notify_person told the person (state 'notified'). */
+  summary?: string
 }
 
 /** A prompt the person typed (or ran headless: `sdk`), kept until the turn it starts is seen (8.4). */

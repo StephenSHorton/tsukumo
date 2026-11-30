@@ -1496,18 +1496,37 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
       return (await send({ conversation: c, replyTo: ref(c, n), turnOrigin: { kind: 'other' } })).draftId!
     }
 
-    test('it becomes withdrawn by the person, its warning goes, the assistant hears of it, and its item is left alone', async () => {
+    test('it becomes withdrawn by the person, its warning goes, the assistant hears of it, and its item is no longer waiting', async () => {
       h.attach()
       const id = await failed(DM, 1)
       expect(h.repo.drafts.get(id)).toMatchObject({ state: 'failed' })
       expect(await refusedWarnings()).toHaveLength(1)
-      const item = h.repo.inbox.get(ref(DM, 1))!.state
+      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('unanswered')
       expect(await dismiss(id)).toMatchObject({ ok: true, data: { id, state: 'withdrawn' } })
       expect(h.repo.drafts.get(id)).toMatchObject({ state: 'withdrawn', decidedBy: 'person', deliveryError: 'drafts.create: invalid_blocks' })
       expect(h.events.filter((e) => e.type === 'draft').at(-1)).toMatchObject({ draft: { id, state: 'withdrawn' } })
       expect(await refusedWarnings()).toEqual([])
-      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe(item)
+      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('skipped')
       expect(await dismiss(id)).toMatchObject({ ok: false, error: 'not_failed' })
+    })
+
+    test('an item another draft of ours answers, or that has moved on, is left alone', async () => {
+      const others = [...(['failed', 'pending', 'placed'] as const).entries()]
+      for (const [n, state] of others) {
+        const id = await failed(DM, n + 1)
+        stored(`d_OTHER${n}`, { state, replyTo: ref(DM, n + 1) })
+        await dismiss(id)
+        expect(h.repo.inbox.get(ref(DM, n + 1))!.state).toBe('unanswered')
+      }
+      const gone = await failed(DM, 8)
+      stored('d_OTHER8', { state: 'withdrawn', replyTo: ref(DM, 8) })
+      await dismiss(gone)
+      expect(h.repo.inbox.get(ref(DM, 8))!.state).toBe('skipped')
+      const moved = await failed(CHAN, 9)
+      const item = h.repo.inbox.get(ref(CHAN, 9))!
+      h.repo.inbox.cas(item.ref, item.state, item.updatedAt, 'answered')
+      await dismiss(moved)
+      expect(h.repo.inbox.get(ref(CHAN, 9))!.state).toBe('answered')
     })
 
     test('a warning another failed draft shares stays until that one is dismissed too', async () => {
@@ -1572,6 +1591,14 @@ describe('inbox ops (7.6, 8.5)', () => {
     await h.advance(720 * 60_000)
     expect(h.events).toContainEqual({ type: 'remind', ref: ref(DM, 1), why: 'defer_due' })
     expect(h.wakes().at(-1)!.prompt).toContain('you deferred this at')
+  })
+
+  test('an item the person was told of is dismissed by the person', async () => {
+    await h.live(msg(DM, 1))
+    await h.start_()
+    await h.data({ op: 'notify_person', sessionId: ASSISTANT, ref: ref(DM, 1), summary: 'asks for notes' })
+    expect(await h.op({ op: 'inbox_action', sessionId: ASSISTANT, ref: ref(DM, 1), action: 'dismiss' })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: ref(DM, 1), action: 'dismiss' })).toEqual({ state: 'skipped' })
   })
 
   test('A17: Deliver an ignored item → wakes once at tier draft; the rule still holds', async () => {

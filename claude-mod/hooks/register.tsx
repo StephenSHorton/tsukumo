@@ -7,7 +7,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
 
 import type {
-  DraftView, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterToAssistant, TurnOrigin, TurnRecord,
+  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterToAssistant, TurnOrigin, TurnRecord,
 } from '../types'
 import {
   type Command, draftsText, parseCommand, PLATFORMS, policyText, RULE_KINDS, SETUP_TEXT, statusText, USAGE,
@@ -18,7 +18,7 @@ import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rem
 import { band } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
 import type { Ui } from './pane/row'
-import { appendedToast, enqueueWake, queuedFrom, rowsFrom, withdrawFrom } from './submit'
+import { appendedToast, enqueueWake, notifyText, queuedFrom, rowsFrom, rowsNotified, withdrawFrom } from './submit'
 import { buildOp, type OpBody, resultText, TOOL_PREFIX_RE, TOOLS } from './tools'
 
 /** Mirrors ATTACH_EXIT in src/ipc/protocol.ts (4.4): anything else means respawn. */
@@ -284,7 +284,7 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
       const gone = new Set(ev.refs)
       // A wake left empty is not submitted; the router expired it when it emptied (7.3).
       await update($, queueAtom, q => withdrawFrom(q, ev.refs))
-      await update($, inboxAtom, list => list.filter(r => !gone.has(r.ref)))
+      await update($, inboxAtom, list => list.filter(r => r.state === 'notified' || !gone.has(r.ref)))
       return
     }
     case 'draft':
@@ -322,7 +322,11 @@ async function onDraft($: EngineInterface, draft: DraftView) {
   await update($, draftsAtom, list => [...list.filter(d => d.id !== draft.id), draft])
   if (draft.state !== 'placed' || before?.state === 'placed') return
   const who = draft.replyTo ? `reply to ${draft.replyTo.authorName}` : 'new post'
-  const text = `Draft ${who} in ${draft.conversation.name}, in your Slack message box: ${oneLine(draft.text, 80)}`
+  await tellPerson($, `Draft ${who} in ${draft.conversation.name}, in your Slack message box: ${oneLine(draft.text, 80)}`)
+}
+
+/** A notification, or a toast where there is no surface for one (15.5). */
+async function tellPerson($: EngineInterface, text: string) {
   try {
     const sent = await $.ui.notify(text, { title: 'Tsukumo' })
     if (sent.isSent) return
@@ -482,7 +486,18 @@ async function runTool($: EngineInterface, name: string, input: Readonly<Record<
   if (!built.ok) return JSON.stringify({ error: built.error })
   const agentId = typeof input.agentId === 'string' ? input.agentId : undefined
   const turnOrigin = await currentOrigin($, agentId, caller)
-  return resultText(built.body.op, await op($, built.body as Extract<OpBody, { op: OpName }>, { turnOrigin }))
+  const { body } = built
+  // Before the call: a message not yet handled leaves the inbox rows as the router moves it.
+  const row = body.op === 'notify_person' ? (await read($, inboxAtom)).find(r => r.ref === body.ref) : undefined
+  const result = await op($, body as Extract<OpBody, { op: OpName }>, { turnOrigin })
+  if (body.op === 'notify_person' && result.ok) await onNotified($, row, body.summary)
+  return resultText(body.op, result)
+}
+
+/** notify_person (8.3): the person hears of it, and the message's row stays until they dismiss it. */
+async function onNotified($: EngineInterface, row: InboxRow | undefined, summary: string) {
+  if (row) await update($, inboxAtom, list => rowsNotified(list, row, summary))
+  await tellPerson($, notifyText(row, summary))
 }
 
 // ---- /tsukumo (8.5) ----
@@ -614,8 +629,11 @@ async function paneDismiss($: EngineInterface, ref: string) {
   const person = await personOp($, 'pane')
   if (!person) return
   const r = await op($, { op: 'inbox_action', ref, action: 'dismiss' }, { person })
-  if (r.ok) await update($, inboxAtom, list => list.filter(row => row.ref !== ref))
-  else $.ui.toast(`Not dismissed: ${r.error}`)
+  // A told-of row outlives its item: one that moved on since, or was pruned, has nothing left to dismiss.
+  const isOver = !r.ok && (r.error === 'not_actionable' || r.error === 'not_in_inbox')
+  if (r.ok || isOver) await update($, inboxAtom, list => list.filter(row => row.ref !== ref || (isOver && row.state !== 'notified')))
+  if (r.ok) return
+  if (!isOver || (await read($, inboxAtom)).some(row => row.ref === ref)) $.ui.toast(`Not dismissed: ${r.error}`)
 }
 
 /** Dismisses a failed draft (15.4); null, or why not. The refresh drops its warning too. */

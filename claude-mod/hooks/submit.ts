@@ -3,6 +3,7 @@
 // each wake's prompt unchanged, one at a time, and never cuts a running turn.
 
 import type { InboxRow, QueuedWake, RouterToAssistant } from '../types'
+import { oneLine } from './look'
 
 type WakeEvent = Extract<RouterToAssistant, { type: 'wake' }>
 
@@ -24,6 +25,20 @@ export function rowsFrom(ev: WakeEvent): InboxRow[] {
     at: i.msg.at,
     state: 'delivered' as const,
   }))
+}
+
+const NOTIFIED_MAX = 50
+
+/** The rows after notify_person: the item's row stays until dismissed, whatever ends its wake. */
+export function rowsNotified(rows: readonly InboxRow[], row: InboxRow, summary: string): InboxRow[] {
+  const others = rows.filter(r => r.ref !== row.ref)
+  const kept = new Set(others.filter(r => r.state === 'notified').slice(1 - NOTIFIED_MAX))
+  return [...others.filter(r => r.state !== 'notified' || kept.has(r)), { ...row, wakeId: '', state: 'notified', summary }]
+}
+
+/** What the person is told: who and where when the mod knows, and the summary. */
+export function notifyText(row: InboxRow | undefined, summary: string): string {
+  return row ? `${oneLine(row.from, 40)} in ${oneLine(row.conversation, 40)}: ${oneLine(summary, 200)}` : oneLine(summary, 200)
 }
 
 /**
