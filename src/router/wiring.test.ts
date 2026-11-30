@@ -238,5 +238,12 @@ describe('watchForWorkspaces (4.3 No tokens yet)', () => {
     s.appToken = 'made-up'
     await Bun.sleep(60)
     expect(more).toBe(0)
+    // Stopped while a read is under way.
+    const slow: TokenStore = { ...tokens, slackTeams: async () => (await Bun.sleep(50), s.teams) }
+    const stopSlow = await watchForWorkspaces({ ...opts, store: slow, loaded: 0 })
+    await Bun.sleep(30)
+    stopSlow()
+    await Bun.sleep(100)
+    expect(more).toBe(0)
   })
 })

@@ -240,15 +240,20 @@ async function load(c: Ctx): Promise<void> {
   }
 }
 
+/** The pid of the service router running this commit, or null when something else or nothing answers. */
+async function servicePid(c: Ctx, sha: string): Promise<number | null> {
+  const s = await probeStatus(c.paths.sock)
+  return s?.sha === sha && s.service ? s.pid : null
+}
+
 /** The service answers as this copy, and still does, with the same pid, a moment later. */
 async function verify(c: Ctx, sha: string): Promise<boolean> {
   const until = c.fx.now() + (c.o.verifyMs ?? 90_000)
   while (c.fx.now() < until) {
-    const first = await probeStatus(c.paths.sock)
-    if (first?.sha === sha && first.service) {
+    const pid = await servicePid(c, sha)
+    if (pid !== null) {
       await c.fx.sleep(c.o.settleMs ?? 3_000)
-      const again = await probeStatus(c.paths.sock)
-      if (again?.sha === sha && again.service && again.pid === first.pid) return true
+      if ((await servicePid(c, sha)) === pid) return true
     }
     await c.fx.sleep(c.o.pollMs ?? 200)
   }

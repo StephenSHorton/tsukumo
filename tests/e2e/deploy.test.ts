@@ -328,6 +328,12 @@ describe('deploy (10.4)', () => {
     expect(await go({ verifyMs: 2_000 })).toBe(false)
   }, 30_000)
 
+  test('a router that is not the service is not taken for it', async () => {
+    edit('src/router/main.ts', '    service: opts.service ?? false,\n    startedAt', '    service: false,\n    startedAt')
+    commit()
+    expect(await go({ verifyMs: 2_000 })).toBe(false)
+  }, 30_000)
+
   test('a router that answers once and dies is not taken as running', async () => {
     edit('src/router/main.ts', "  log('info', 'router started'", "  setTimeout(() => process.exit(1), 250)\n  log('info', 'router started'")
     commit()
