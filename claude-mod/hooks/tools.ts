@@ -75,7 +75,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'skip_message',
-    description: 'No reply needed (thanks, a thumbs up, small talk, an FYI or status report): marks the message handled.',
+    description: 'No reply needed (thanks, a thumbs up, small talk): marks the message handled.',
     inputSchema: schema({ ref: REF, note: str('Why, for the person') }, ['ref']),
   },
   {
@@ -85,7 +85,7 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'notify_person',
-    description: "Tell the person about a message without replying: a one-line summary and what, if anything, they should do. Use it for a question only they can decide: give the question.",
+    description: "Tell the person about a message without replying: a one-line summary and what, if anything, they should do.",
     inputSchema: schema({ ref: REF, summary: str('One line') }, ['ref', 'summary']),
   },
   {
