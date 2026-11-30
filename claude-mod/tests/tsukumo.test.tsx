@@ -339,6 +339,14 @@ describe('the assistant link', () => {
     expect(w.spawns).toHaveLength(2)
   })
 
+  test('a folder session the role was moved away from never takes it back by itself, even when nobody has it', async ($, on) => {
+    const hello = line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] })
+    const w = world(on, { attach: { chunks: [hello, line({ type: 'detached', why: 'taken_over' })], code: 4 }, socket: () => ({ ...QUIET, assistant: null }) })
+    await start($, ASSISTANT_DIR)
+    await w.clock.advance(120_000)
+    expect(w.spawns).toHaveLength(1)
+  })
+
   test('refused elsewhere, it does not try again by itself', async ($, on) => {
     const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant: null }) })
     await start($)
