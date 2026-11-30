@@ -418,6 +418,19 @@ describe('attach, detach and take-over (4.3)', () => {
     expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
   })
 
+  test('4.3 Role hold: the role carried over by /clear is held until the new id attaches', async () => {
+    const close = h.attach()
+    const { secret } = await h.data({ op: 'register_session', sessionId: ASSISTANT, cwd: '/tmp/x' })
+    close()
+    await h.advance(119_000)
+    await h.data({ op: 'register_session', sessionId: 'sess-cleared', cwd: '/tmp/x', previous: { sessionId: ASSISTANT, secret } })
+    await h.data({ op: 'register_session', sessionId: 'sess-folder', cwd: '/tmp/assistant' })
+    await h.advance(60_000)
+    expect(() => h.attach('sess-folder')).toThrow('assistant_attached')
+    h.attach('sess-cleared')
+    expect(h.repo.sessions.assistant()!.sessionId).toBe('sess-cleared')
+  })
+
   test('4.3: a hand-over while the old link is away holds too; a message meanwhile goes to the new session only, once', async () => {
     const old: RouterToAssistant[] = []
     const close = h.engine.attach(ASSISTANT, (e) => void old.push(e))

@@ -3,6 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
 import { draftsText, parseCommand, statusText, USAGE } from '../hooks/commands'
+import { holdsFile } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { isSlackLink } from '../hooks/notices'
@@ -1150,8 +1151,11 @@ describe('drafts just placed (U15)', () => {
     await w.clock.settle()
     const b = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
     expect(await b.find({ type: 'Text', text: '2 drafts' })).toBeDefined()
+    const listed = w.ops('list_drafts').length
     await b.press({ key: 'drafts-open' })
     await b.unmount()
+    await w.clock.settle()
+    expect(w.ops('list_drafts')).toHaveLength(listed + 1)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
     expect(await ui.find({ type: 'Text', text: 'Draft for Alex' })).toBeDefined()
     await ui.press({ key: `notice-${THREAD_NOTICE.id}` })
@@ -1277,6 +1281,8 @@ describe("the role's instructions (U16)", () => {
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     const same = { path: ROLE, kind: 'project' as const, content: 'loaded' }
+    expect(holdsFile([same], { path: ROLE, kind: 'local', content: 'other' })).toBe(true)
+    expect(holdsFile([OWN], { path: ROLE, kind: 'local', content: 'other' })).toBe(false)
     expect(await contextOf($, [same])).toEqual([same])
     const linked = { path: '/private/x/CLAUDE.md', kind: 'project' as const, content: files[ROLE]!.trim() }
     expect(await contextOf($, [linked])).toEqual([linked])
@@ -1310,8 +1316,10 @@ describe("the role's instructions (U16)", () => {
     await w.clock.settle()
     await $.session.end({ reason: 'clear', sessionId: SESSION, resume: {} } as never)
     id = 'sess-0002'
-    expect(await contextOf($)).toHaveLength(2)
+    // The prompt's context and its turn's start ask at the same time; one registration serves both.
+    const context = contextOf($)
     await $.turn.start({ text: 'hello', turnId: 't1' })
+    expect(await context).toHaveLength(2)
     await w.clock.settle()
     expect(w.ops('register_session').map(r => r.sessionId)).toEqual([SESSION, 'sess-0002'])
   })
@@ -1392,6 +1400,26 @@ describe('a hand-over (7.3)', () => {
     more(taken)
     await w.clock.settle()
     expect(w.aborted).toEqual([])
+  })
+
+  test('one the router refuses because the role left while it was asked ends too', async ($, on) => {
+    let more!: (s: string) => void
+    let answered!: () => void
+    const later = new Promise<string>(r => (more = r))
+    const asked = new Promise<void>(r => (answered = r))
+    const w = world(on, {
+      attach: { chunks: [HELLO, later], code: 4 },
+      hold: r => (r.op === 'ack_wake' ? asked : undefined),
+      answer: r => (r.op === 'ack_wake' ? { ok: true, data: { accepted: false, origin: { kind: 'other' } } } : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.turn.start({ text: wakeText(), turnId: 't1' })
+    more(taken)
+    await w.clock.settle()
+    answered()
+    await w.clock.settle()
+    expect(w.aborted).toEqual(['t1'])
   })
 
   test("a turn of the session's own work goes on", async ($, on) => {
