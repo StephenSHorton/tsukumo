@@ -329,7 +329,8 @@ export class SlackAdapter implements Adapter {
     this.noteOwnMembership(event)
     const gated = this.gatedChannel(event)
     if (gated !== null) this.lanes.add(gated, payload, this.queue)
-    else this.queue = this.queue.then(() => this.handleSafely(payload, null))
+    // Known joined as it arrives: that answer holds while it waits its turn, so the queue never asks.
+    else this.queue = this.queue.then(() => this.handleSafely(payload, true))
   }
 
   /**
@@ -339,7 +340,10 @@ export class SlackAdapter implements Adapter {
    */
   private gatedChannel(event: RawEvent): string | null {
     const plan = planEvent(event)
-    if (plan.type === 'ignore' || kindFromEvent(plan.channel, event.channel_type, this.directory.selfDm) !== 'channel') return null
+    if (plan.type === 'ignore') return null
+    // No channel_type (null): it may be a public channel, so it is asked too.
+    const kind = kindFromEvent(plan.channel, event.channel_type, this.directory.selfDm)
+    if (kind !== null && kind !== 'channel') return null
     if (this.lanes.has(plan.channel)) return plan.channel
     return plan.type === 'delete' || this.membership.isMember(plan.channel) ? null : plan.channel
   }
@@ -352,7 +356,7 @@ export class SlackAdapter implements Adapter {
     this.lanes.wake([event.channel])
   }
 
-  private async handleSafely(payload: Record<string, unknown>, member: boolean | null): Promise<void> {
+  private async handleSafely(payload: Record<string, unknown>, member: boolean): Promise<void> {
     try {
       await this.handle(this.started(), payload, member)
     } catch (err) {
@@ -382,8 +386,8 @@ export class SlackAdapter implements Adapter {
     return at > 0 ? at * 1000 : this.clock.now()
   }
 
-  /** `member`: what a lane learned about a public channel; null when nothing was asked. */
-  private async handle(s: Started, payload: Record<string, unknown>, member: boolean | null): Promise<void> {
+  /** `member`: whether the person is in the event's conversation (6.2 Members only). */
+  private async handle(s: Started, payload: Record<string, unknown>, member: boolean): Promise<void> {
     if (payload.type === 'app_rate_limited') {
       // Slack's per-app event cap: events from that minute on were dropped (6.2 Reconnect).
       const minute = Number(payload.minute_rate_limited ?? 0)
@@ -402,11 +406,11 @@ export class SlackAdapter implements Adapter {
       }
       case 'message':
       case 'edit': {
-        const kind = await this.kindOf(plan.channel, plan.raw.channel_type)
-        if (kind === 'channel' && !(member ?? (this.membership.isMember(plan.channel) || (await this.membership.ask(plan.channel))))) {
+        if (!member) {
           s.ctx.log('debug', 'slack event ignored: not a member of the channel')
           return
         }
+        const kind = await this.kindOf(plan.channel, plan.raw.channel_type)
         const ev = messageEvent(plan, {
           teamId: s.teamId,
           selfUserId: s.selfUserId,

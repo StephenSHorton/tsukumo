@@ -115,7 +115,10 @@ export interface Adapter {
    * Throws when it cannot say for sure (an error, a 429, too many pages).
    */
   changedSince?(since: number): Promise<Map<string, string>>
-  /** `oldest` is a message id (ts or snowflake), exclusive. */
+  /**
+   * `oldest` is a message id (ts or snowflake), exclusive. `limit` counts the
+   * messages yielded: fewer means there are no more, whatever was left out on the way.
+   */
   history(conversation: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage>
   /** `thread` is the root ref; yields the root and its replies. */
   replies(thread: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage>

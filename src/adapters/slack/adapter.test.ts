@@ -107,7 +107,7 @@ describe('live events → NormalizedEvent', () => {
     expect(api.count('conversations.info')).toBe(1)
   })
 
-  test('events are emitted in arrival order even when a lookup is slow', async () => {
+  test('an event with no channel_type waits for its lookup in its own lane; a DM behind it is not held up', async () => {
     let release: () => void = () => {}
     const gate = new Promise<void>((r) => { release = r })
     const { farm, ctx } = await started((a) => a.on('conversations.info', async () => {
@@ -117,11 +117,11 @@ describe('live events → NormalizedEvent', () => {
     farm.last().deliver(fixture('private-no-channel-type'))
     farm.last().deliver(fixture('dm-message'))
     await settle()
-    expect(ctx.of('message')).toHaveLength(0)
+    expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([conv(DM)])
     expect(farm.last().sent).toHaveLength(2) // both acked while the lookup waits
     release()
     await settle()
-    expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([conv(PRIVATE), conv(DM)])
+    expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([conv(DM), conv(PRIVATE)])
   })
 
   test('reaction_added (still sent by an app installed from an older manifest) is acked and ignored (U11)', async () => {
@@ -144,11 +144,15 @@ describe('live events → NormalizedEvent', () => {
   })
 
   test('an event whose handling fails asks for catch-up from its time', async () => {
-    const { farm, ctx } = await started((a) => a.on('conversations.info', slackError('fatal_error')))
-    farm.last().deliver(fixture('private-no-channel-type'))
+    const { farm, ctx } = await started()
+    const emit = ctx.emit.bind(ctx)
+    ctx.emit = (ev) => {
+      if (ev.type === 'message') throw new Error('disk I/O error')
+      emit(ev)
+    }
+    farm.last().deliver(fixture('dm-message'))
     await settle()
-    expect(ctx.of('message')).toHaveLength(0)
-    expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `slack:${TEAM}`, since: 1700000200000, why: 'reconnect' }])
+    expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `slack:${TEAM}`, since: 1700000000000, why: 'reconnect' }])
   })
 
   test('app_rate_limited → gap for the limited window', async () => {
@@ -390,6 +394,21 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(await adapter.findOwnPost(conv(CHANNEL), undefined, 'p_ANY', 1700001000000)).toBeNull()
   })
 
+  test('a read is full or the last: system lines are left out before the cut', async () => {
+    const line = (n: number, over: object = {}) => ({ ts: `17000002${String(n).padStart(2, '0')}.000000`, user: OTHER, text: `m${n}`, ...over })
+    const page = [line(1), line(2, { subtype: 'channel_join' }), line(3), line(4, { ts: 'bad' }), line(5), line(6)]
+    const root = '1700000100.000000'
+    const inThread = [line(0, { ts: root, thread_ts: root }), ...page.map((m) => ({ ...m, thread_ts: root }))]
+    const { adapter } = await started((a) => a
+      .on('conversations.history', (p) => ({ ok: true, messages: page.filter((m) => m.ts > (p.oldest ?? '')) }))
+      .on('conversations.replies', (p) => ({ ok: true, messages: inThread.filter((m) => m.ts > (p.oldest ?? '')) })))
+    const texts = async (it: AsyncIterable<ChatMessage>) => (await collect(it)).map((m) => m.text)
+    expect(await texts(adapter.history(conv(CHANNEL), { oldest: '1700000100.000000', limit: 3 }))).toEqual(['m1', 'm3', 'm5'])
+    expect(await texts(adapter.history(conv(CHANNEL), { oldest: '1700000205.000000', limit: 3 }))).toEqual(['m6'])
+    expect(await texts(adapter.history(conv(CHANNEL), { limit: 4 }))).toEqual(['m1', 'm3', 'm5', 'm6'])
+    expect(await texts(adapter.replies(msgRef(CHANNEL, root), { oldest: root, limit: 3 }))).toEqual(['m1', 'm3', 'm5'])
+  })
+
   test('catchUp cut at limit keeps no reply newer than the last top-level message read', async () => {
     const { adapter } = await started((a) => a
       .on('conversations.history', { ok: true, messages: [
@@ -484,6 +503,19 @@ describe('changedSince: search.messages for catch-up (7.5 step 3)', () => {
     expect(api.count('search.messages')).toBe(2)
     const { adapter: busy } = await started((a) => a.on('search.messages', (p) => full(Number(p.page))))
     expect(await busy.changedSince(SINCE).catch((e: Error) => e.message)).toContain('more than 20 pages')
+  })
+
+  test('a page shorter than asked for is not the last when Slack says there are more', async () => {
+    const one = (fixture('search-messages').messages as { matches: Record<string, unknown>[] }).matches[1]!
+    const { adapter, api } = await started((a) => a.on('search.messages', (p) => ({
+      ok: true,
+      messages: {
+        paging: { count: 100, page: Number(p.page), pages: 2 },
+        matches: [p.page === '1' ? { ...one, ts: '1700000400.000100' } : { ...one, channel: { id: PRIVATE }, ts: '1700000360.000000' }],
+      },
+    })))
+    expect([...(await adapter.changedSince(SINCE)).keys()]).toEqual([conv(CHANNEL), conv(PRIVATE)])
+    expect(api.count('search.messages')).toBe(2)
   })
 
   test('Slack refusing search throws, so catch-up falls back to every conversation', async () => {

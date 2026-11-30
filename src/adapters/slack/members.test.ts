@@ -388,6 +388,53 @@ describe('members only (6.2)', () => {
     expect(await x.adapter.isMember(conv(OPEN)).catch((e: unknown) => e)).toBeInstanceOf(Error)
   })
 
+  test('a "yes" that was fresh when a message came still holds when its turn comes late', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    for (const channelType of ['channel', undefined]) {
+      const x = await started((a) => a.on('conversations.info', slackError('fatal_error')).on('users.info', async (p) => {
+        if (p.user === 'U0333SLOW') await gate
+        return { ok: true, user: { name: p.user } }
+      }))
+      x.say(DM, 1, { channel_type: 'im', user: 'U0333SLOW' })
+      x.say(CHANNEL, 2, { channel_type: channelType })
+      x.clock.t += MEMBER_TTL_MS
+      release()
+      await settle()
+      expect(x.texts()).toEqual(['m1', 'm2'])
+      expect(x.api.count('conversations.info')).toBe(0)
+      expect(x.ctx.of('gap')).toEqual([])
+    }
+  })
+
+  test('a lookup that fails for an event with no channel_type loses nothing and holds nobody else up', async () => {
+    let fails = true
+    const x = await started((a) => a.on('conversations.info', (p) => (fails ? slackError('fatal_error') : info(() => true)(p))))
+    x.say(OPEN, 1, { channel_type: undefined })
+    x.say(DM, 2, { channel_type: 'im' })
+    await settle()
+    expect(x.texts()).toEqual(['m2'])
+    expect(x.ctx.of('gap')).toEqual([])
+    expect(x.ctx.of('owed').map((e) => e.conversation)).toEqual([conv(OPEN)])
+    fails = false
+    x.scheduler.runNext()
+    await settle()
+    expect(x.texts()).toEqual(['m2', 'm1'])
+  })
+
+  test('a lookup that keeps failing is tried ever more rarely, up to a minute', async () => {
+    const x = await started((a) => a.on('conversations.info', slackError('fatal_error')))
+    x.say(OPEN, 1)
+    await settle()
+    const waits: number[] = []
+    for (let i = 0; i < 8; i++) {
+      waits.push(x.scheduler.pending().filter((t) => t.ms <= 60_000 && t.ms % 1_000 === 0).at(-1)!.ms)
+      x.scheduler.pending().find((t) => t.ms === waits.at(-1))!.fn()
+      await settle()
+    }
+    expect(waits).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000])
+  })
+
   test('a message without channel_type in an unjoined public channel is dropped too', async () => {
     const x = await started((a) => a.on('conversations.info', info(() => false)))
     x.say(OPEN, 1, { channel_type: undefined })

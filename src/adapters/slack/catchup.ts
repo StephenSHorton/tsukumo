@@ -2,7 +2,7 @@
 // Raw Slack messages here; the adapter normalizes them.
 
 import type { RawChannel } from './directory.ts'
-import type { RawMessage } from './normalize.ts'
+import { isReadable, type RawMessage } from './normalize.ts'
 import { Invalid } from '../adapter.ts'
 import { SlackApiError, type SlackWeb } from './web.ts'
 
@@ -31,13 +31,16 @@ const byTs = (a: RawMessage, b: RawMessage) => ((a.ts ?? '') < (b.ts ?? '') ? -1
 /**
  * Top-level messages (and thread broadcasts) of a conversation, oldest first.
  * With `oldest` (exclusive): the first `limit` after it, so a caller can page
- * forward from the last one. Without: the newest `limit`.
+ * forward from the last one. Without: the newest `limit`. System lines are
+ * left out before the cut: a full page then always comes back full, and a
+ * caller does not take one short by a join line for the last.
  */
 export async function historyRaw(web: SlackWeb, token: string, channel: string, opts: { oldest?: string; limit: number }): Promise<RawMessage[]> {
   const params = { channel, oldest: opts.oldest, limit: Math.min(opts.limit, PAGE), include_all_metadata: true }
   // Slack pages newest first, so reading forward from `oldest` needs every page.
   const enough = (n: number) => opts.oldest === undefined && n >= opts.limit
-  const all = (await readPages(web, token, 'conversations.history', params, enough, (p) => p.messages ?? [])) as RawMessage[]
+  const pick = (p: Page) => (p.messages ?? []).filter(isReadable)
+  const all = (await readPages(web, token, 'conversations.history', params, enough, pick)) as RawMessage[]
   all.sort(byTs)
   return opts.oldest === undefined ? all.slice(-opts.limit) : all.slice(0, opts.limit)
 }
@@ -51,7 +54,7 @@ export async function repliesRaw(web: SlackWeb, token: string, channel: string, 
   const after = opts.oldest
   // Counted after the `oldest` filter: the root can come back whatever `oldest` says, and a
   // caller paging forward must not take a full page with it for a short one.
-  const pick = (p: Page) => (p.messages ?? []).filter((m) => after === undefined || (m.ts ?? '') > after)
+  const pick = (p: Page) => (p.messages ?? []).filter((m) => isReadable(m) && (after === undefined || (m.ts ?? '') > after))
   let kept: RawMessage[]
   try {
     kept = (await readPages(web, token, 'conversations.replies', params, (n) => n >= opts.limit, pick)) as RawMessage[]
@@ -111,7 +114,9 @@ export async function changedSinceRaw(web: SlackWeb, token: string, since: numbe
       const seen = out.get(m.channel.id)
       if (seen === undefined || Number(m.ts) > Number(seen)) out.set(m.channel.id, m.ts)
     }
-    if (matches.length < SEARCH_PAGE || page >= (res.messages?.paging?.pages ?? page)) return out
+    // Slack may return a page shorter than `count` with more behind it: its own page count decides.
+    const pages = res.messages?.paging?.pages
+    if (pages === undefined ? matches.length < SEARCH_PAGE : page >= pages) return out
   }
   throw new Invalid(`search.messages: more than ${SEARCH_MAX_PAGES} pages since ${new Date(since).toISOString()}`)
 }

@@ -13,7 +13,7 @@ import {
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
 import type { DraftRow, InboxRow, Repo, WakeRow } from '../store/repo-api.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup, markBeforeConnect } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide } from './gate.ts'
@@ -213,6 +213,11 @@ class CoreEngineImpl implements CoreEngine {
     for (const p of this.repo.agentPosts.listByState('posting')) this.repo.agentPosts.markUnknown(p.id)
     // Sessions from before the restart get the detach grace from now (4.3).
     for (const w of this.repo.wakes.listByState(['sent', 'started'])) this.detached.set(w.sessionId, { at: this.now(), reattached: false })
+
+    for (const [ws, snapshot] of this.snapshots) {
+      const platform = this.repo.accounts.get(ws)!.platform
+      markBeforeConnect(this.repo, platform, ws, snapshot, this.now())
+    }
 
     for (const adapter of this.pending) await this.startAdapter(adapter)
     this.scheduleTimers()
@@ -854,12 +859,13 @@ class CoreEngineImpl implements CoreEngine {
   }
 
   /**
-   * 6.1 Members only: whether the person is in a conversation now. A DM, group
-   * DM or private channel always counts; a public one is the adapter's answer.
+   * 6.1 Members only: whether the person is in a conversation now. A DM always
+   * counts. Anything else is the adapter's answer, whatever kind is stored: a
+   * private channel may have been made public, and the person may have left it.
    */
   private async membership(ref: string): Promise<'member' | 'not_member' | 'unknown'> {
     const row = this.conversationRow(ref)
-    if (row && row.kind !== 'channel') return 'member'
+    if (row && (row.kind === 'dm' || row.kind === 'self_dm')) return 'member'
     const adapter = this.adapterFor(ref)
     if (!adapter) return 'unknown'
     if (!adapter.isMember) return 'member'
@@ -1187,6 +1193,7 @@ class CoreEngineImpl implements CoreEngine {
           }
         }).then(() => !failed)
       },
+      deleted: (ref) => this.enqueue(() => this.onDelete(ref)),
       progress: (ws, done, total) => this.accountState.set(ws, { ...(this.accountState.get(ws) ?? { state: 'connecting' }), catchup: { done, total } }),
       failed: (ws, what) => void (what === null ? this.catchupFailures.delete(ws) : this.catchupFailures.set(ws, what)),
       stopped: () => this.stopped,

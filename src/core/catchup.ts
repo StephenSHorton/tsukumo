@@ -119,6 +119,8 @@ export interface CatchupIO {
    * `answered` stores it without waking. False when it could not be stored.
    */
   ingest(adapter: Adapter, msg: ChatMessage, answered: boolean): Promise<boolean>
+  /** A stored message that no longer exists: handled as its delete event would be. */
+  deleted(ref: string): Promise<void>
   progress(workspace: string, done: number, total: number): void
   /** What this run could not do, for /tsukumo status (7.5 step 10); null once a run starts. */
   failed(workspace: string, what: string | null): void
@@ -174,9 +176,17 @@ function clearPending(repo: Repo, platform: Platform, workspace: string, convers
  */
 type Outcome<T> = { outcome: 'done'; value: T } | { outcome: 'gone' | 'failed' | 'stopped' | 'auth' }
 
-/** One call, retried until it succeeds or the router stops (7.5 step 10: a 429 pauses, never skips). */
-async function untilDone<T>(io: CatchupIO, what: string, call: () => Promise<T>): Promise<Outcome<T>> {
+/** A question whose unclear answer has a safe way out is asked this often; then that way is taken (7.5 step 10). */
+const UNCLEAR_TRIES = 5
+
+/**
+ * One call, retried until it succeeds or the router stops (7.5 step 10: a 429
+ * pauses, never skips, and offline waits). `unclearTries` bounds the tries of
+ * one that keeps failing unclearly, so it cannot hold up the rest for ever.
+ */
+async function untilDone<T>(io: CatchupIO, what: string, call: () => Promise<T>, unclearTries = Infinity): Promise<Outcome<T>> {
   let backoff: number = READ_RETRY_MS.first
+  let unclear = 0
   for (;;) {
     if (io.stopped()) return { outcome: 'stopped' }
     try {
@@ -185,7 +195,8 @@ async function untilDone<T>(io: CatchupIO, what: string, call: () => Promise<T>)
       if (err instanceof CatchupStopped) return { outcome: 'stopped' }
       if (err instanceof AuthRevoked) return { outcome: 'auth' }
       if (err instanceof NotInConversation) return { outcome: 'gone' }
-      if (!(err instanceof RateLimited || err instanceof TransientBeforeSend || err instanceof Unknown)) {
+      const given = err instanceof Unknown && ++unclear >= unclearTries
+      if (given || !(err instanceof RateLimited || err instanceof TransientBeforeSend || err instanceof Unknown)) {
         io.log('warn', 'catch-up call failed; its span is kept for the next run', { what, err })
         return { outcome: 'failed' }
       }
@@ -197,6 +208,23 @@ async function untilDone<T>(io: CatchupIO, what: string, call: () => Promise<T>)
   }
 }
 
+/**
+ * 7.5 steps 1 and 6a, before the adapter connects: live messages move
+ * watermarks and the last event from then on, so a router stopped before
+ * runCatchup gets to it still leaves where to read and search from.
+ */
+export function markBeforeConnect(repo: Repo, platform: Platform, workspace: string, snapshot: ReadonlyMap<string, string>, now: number): void {
+  const leftover = hasLeftover(repo, workspace)
+  seedPending(repo, platform, workspace, snapshot)
+  searchFrom(repo, platform, workspace, snapshot, now - repo.settings.get('catchupHours') * HOUR_MS, leftover)
+}
+
+/** Markers, other than owed reads, left with no search bound kept: an older build's run, or overlapping ones. */
+function hasLeftover(repo: Repo, workspace: string): boolean {
+  const owed = new Set(readOwed(repo, workspace))
+  return Object.keys(readPending(repo, workspace)).some((c) => !owed.has(c))
+}
+
 /** 7.5, M1 part: reads by plan, each message through the normal pipeline with via 'catchup'. */
 export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: ReadonlyMap<string, string>): Promise<void> {
   const ws = adapter.account.workspace
@@ -206,9 +234,8 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   // Before the first await: a draft check running beside catch-up may withdraw these (7.5 step 3).
   const always = waitingConversations(io.repo, ws)
   io.failed(ws, null)
-  // Markers left with no bound kept (a run of an older build, overlapping runs): search from the floor.
-  const owedBefore = new Set(readOwed(io.repo, ws))
-  const leftover = Object.keys(readPending(io.repo, ws)).some((c) => !owedBefore.has(c))
+  // With no bound kept, what an earlier run left unread is searched for from the floor.
+  const leftover = hasLeftover(io.repo, ws)
   const from = seedPending(io.repo, platform, ws, snapshot)
   const since = searchFrom(io.repo, platform, ws, snapshot, now - lookbackMs, leftover)
   const listed = await untilDone(io, 'listConversations', () => adapter.listConversations())
@@ -237,9 +264,16 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const listedRefs = new Set(conversations.map((c) => c.ref))
   const mine = new Map([...snapshot].filter(([c]) => listedRefs.has(c)))
   const searchedAt = io.now()
-  const changed = starts.size === 0 ? null : await changedSince(io, adapter, since, mine)
+  const searched = starts.size === 0 ? { changed: null } : await changedSince(io, adapter, since, mine)
+  if (searched === 'ended') return
+  const { changed } = searched
   const activeSince = activeAtStopFrom(platform, mine)
-  const first = changed === null ? full : full.filter((r) => r.kind === 'replies' || pick(platform, r.conversation, starts, changed, always, mine, activeSince))
+  const dms = new Set(conversations.filter((c) => c.kind === 'dm' || c.kind === 'group_dm').map((c) => c.ref))
+  const picked = (c: string): boolean => {
+    const from = dms.has(c) ? activeSince - DM_QUIET_MS : activeSince
+    return changed === null || pick(platform, c, starts, changed, always, mine, from)
+  }
+  const first = full.filter((r) => r.kind === 'replies' || picked(r.conversation))
   const run = new CatchupRun(io, adapter, starts)
   const ended = await run.reads(first)
   if (ended) return
@@ -248,11 +282,13 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   // Only from shortly before the first search: older messages were indexed by then, and it named them.
   await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
   if (io.stopped()) return
-  const again = await changedSince(io, adapter, Math.max(since, searchedAt - SEARCH_MARGIN_MS), mine)
+  const last = await changedSince(io, adapter, Math.max(since, searchedAt - SEARCH_MARGIN_MS), mine)
+  if (last === 'ended') return
+  const again = last.changed
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
   const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
   if (await run.reads(late)) return
-  // Neither search names the rest: nothing changed there since its start.
+  // Neither search names the rest, and no message without text is expected there (14.1).
   const owedNow = new Set(readOwed(io.repo, ws))
   for (const r of unread) if (!late.includes(r) && !owedNow.has(r.conversation)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
   finished(io, run, ws, again === null ? 'search, then full listing' : 'search', now)
@@ -345,6 +381,11 @@ export const SEARCH_SETTLE_MS = 5 * 60_000
 /** A conversation whose watermark is this close to the newest one was active when the router stopped (7.5 step 3). */
 const ACTIVE_AT_STOP_MS = 10 * 60_000
 /**
+ * A DM or group DM active this long before that is read too: there a message
+ * without text (a screenshot) waits for the person, and search may not name it (14.1).
+ */
+const DM_QUIET_MS = 7 * 24 * HOUR_MS
+/**
  * Searches reach this far before the moment they must cover (the stop, or
  * the first search): at least SEARCH_SETTLE_MS of index lag plus clock skew
  * between the router and Slack (7.5 step 3).
@@ -372,26 +413,43 @@ export function messageIdMs(platform: Platform, id: string): number {
  */
 async function changedSince(
   io: CatchupIO, adapter: Adapter, since: number, mine: ReadonlyMap<string, string>,
-): Promise<Map<string, string> | null> {
-  if (!adapter.changedSince) return null
+): Promise<{ changed: Map<string, string> | null } | 'ended'> {
+  if (!adapter.changedSince) return { changed: null }
+  const ws = adapter.account.workspace
   const platform = adapter.platform
-  const fallback = (why: string, data: object): null => {
-    io.log('warn', `catch-up search ${why}; reading every listed conversation`, { workspace: adapter.account.workspace, ...data })
-    return null
+  const fallback = (why: string, data: object = {}): { changed: null } => {
+    io.log('warn', `catch-up search ${why}; reading every listed conversation`, { workspace: ws, ...data })
+    return { changed: null }
   }
-  let changed: Map<string, string>
-  try {
-    changed = await adapter.changedSince(since)
-  } catch (err) {
-    return fallback('failed', { err })
-  }
-  const canary = canaryOf(io.repo, mine, since, io.now() - SEARCH_SETTLE_MS)
-  if (canary !== null) {
+  const search = await untilDone(io, 'search', () => adapter.changedSince!(since), UNCLEAR_TRIES)
+  if (search.outcome === 'stopped') return 'ended'
+  if (search.outcome === 'auth') return refused(io, ws)
+  if (search.outcome !== 'done') return fallback('failed')
+  const changed = search.value
+  for (let tries = 0; tries < CANARY_TRIES; tries++) {
+    const canary = canaryOf(io.repo, mine, since, io.now() - SEARCH_SETTLE_MS)
+    if (canary === null) return { changed }
     const seen = changed.get(canary.conversation)
-    if (seen === undefined || compareMessageIds(platform, seen, canary.id) < 0) return fallback('missed a stored message', { conversation: canary.conversation })
+    if (seen !== undefined && compareMessageIds(platform, seen, canary.id) >= 0) return { changed }
+    // Deleted while the router was down, it is nothing search could name; the next newest is asked for then.
+    const there = await untilDone(io, 'canary', () => adapter.getMessage(canary.ref), UNCLEAR_TRIES)
+    if (there.outcome === 'stopped') return 'ended'
+    if (there.outcome === 'auth') return refused(io, ws)
+    if (there.outcome !== 'done' || there.value !== null) return fallback('missed a stored message', { conversation: canary.conversation })
+    await io.deleted(canary.ref)
   }
-  return changed
+  return fallback('missed a stored message')
 }
+
+/** A refused token ends the run; its markers and search bound stay. */
+function refused(io: CatchupIO, workspace: string): 'ended' {
+  io.log('error', 'catch-up stopped: the token was refused', { workspace })
+  io.failed(workspace, 'stopped: the token was refused')
+  return 'ended'
+}
+
+/** Canaries found deleted before the search is not trusted: more than this many newest messages gone is not a tidy-up. */
+const CANARY_TRIES = 5
 
 /**
  * The newest stored message after `since`, old enough to be indexed, in a
@@ -402,12 +460,12 @@ async function changedSince(
  * the canary is short, not empty news, so it is not trusted (an `after:`
  * query misread, a scope cut).
  */
-function canaryOf(repo: Repo, mine: ReadonlyMap<string, string>, since: number, indexedBy: number): { conversation: string; id: string } | null {
+function canaryOf(repo: Repo, mine: ReadonlyMap<string, string>, since: number, indexedBy: number): { ref: string; conversation: string; id: string } | null {
   if (indexedBy < since) return null
   for (const m of repo.messages.searchable([...mine.keys()], since + 1, indexedBy)) {
     const parts = parseRef(m.ref, 'message')
     if (parts === null) continue
-    if (compareMessageIds(parts.platform, parts.messageId, mine.get(m.conversation)!) <= 0) return { conversation: m.conversation, id: parts.messageId }
+    if (compareMessageIds(parts.platform, parts.messageId, mine.get(m.conversation)!) <= 0) return { ref: m.ref, conversation: m.conversation, id: parts.messageId }
   }
   return null
 }
@@ -465,16 +523,12 @@ class CatchupRun {
       if (!this.owedAtStart.has(read.conversation)) this.owedAtStart.set(read.conversation, owes(io.repo, read.conversation))
       const r = await untilDone(io, read.kind, () => runRead(io, adapter, read))
       if (r.outcome === 'stopped') return true
-      if (r.outcome === 'auth') {
-        io.log('error', 'catch-up stopped: the token was refused', { workspace: ws })
-        io.failed(ws, 'stopped: the token was refused')
-        return true
-      }
+      if (r.outcome === 'auth') return refused(io, ws) === 'ended'
       if (read.kind === 'history') this.historyRead.add(read.conversation)
       if (r.outcome === 'done') this.readIn.add(read.conversation)
       if (r.outcome === 'failed') {
         this.failedIn.add(read.conversation)
-        if (read.kind === 'history') writeOwed(io.repo, ws, [...readOwed(io.repo, ws), read.conversation])
+        writeOwed(io.repo, ws, [...readOwed(io.repo, ws), read.conversation])
         io.failed(ws, `could not read ${this.failedIn.size} ${this.failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
       }
       const remaining = left.get(read.conversation)! - 1
@@ -526,9 +580,16 @@ function readAll(io: CatchupIO, read: (oldest: string) => AsyncIterable<ChatMess
 
 async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Promise<void> {
   const limit = CATCHUP_READ_LIMIT
-  // Left since the listing: a public channel's history would still answer (6.1 Members only).
-  const isPublic = io.repo.conversations.get(read.conversation)?.kind === 'channel'
-  if (isPublic && adapter.isMember && !(await adapter.isMember(read.conversation))) throw new NotInConversation('not a member')
+  // Left since the listing: a public channel's history would still answer (6.1 Members only). The stored
+  // kind is not asked: a private channel can have been made public since.
+  const kind = io.repo.conversations.get(read.conversation)?.kind
+  if (kind !== 'dm' && kind !== 'self_dm' && adapter.isMember) {
+    const member = await untilDone(io, 'membership', () => adapter.isMember!(read.conversation), UNCLEAR_TRIES)
+    if (member.outcome === 'stopped') throw new CatchupStopped()
+    if (member.outcome === 'auth') throw new AuthRevoked('membership check')
+    if (member.outcome === 'failed') throw new Error('could not tell whether the person is in the conversation')
+    if (member.outcome !== 'done' || !member.value) throw new NotInConversation('not a member')
+  }
   const fetched = read.kind === 'history'
     ? await readAll(io, (oldest) => adapter.history(read.conversation, { oldest, limit }), read.oldest)
     : await readAll(io, (oldest) => adapter.replies(read.thread, { oldest, limit }), read.oldest)

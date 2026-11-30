@@ -1,7 +1,7 @@
 // Slack payloads → core types (6.2 Normalize, Edits/deletes, Dedupe keys,
 // Markup). Pure: the adapter resolves conversation kinds and names first.
 
-import { formatRef } from '../../core/refs.ts'
+import { formatRef, isValidId } from '../../core/refs.ts'
 import type { Attachment, ChatMessage, ConversationKind, NormalizedEvent } from '../../core/types.ts'
 
 /** The fields we read from a Slack message object (event or history). */
@@ -97,6 +97,11 @@ export function authorIdOf(m: RawMessage): string {
 /** True when the message is one we turn into a ChatMessage (not a system subtype). */
 function isContentMessage(m: RawMessage): boolean {
   return m.subtype === undefined || MESSAGE_SUBTYPES.has(m.subtype)
+}
+
+/** True when a history message normalizes: an ordinary message with usable ids. */
+export function isReadable(m: RawMessage): boolean {
+  return isContentMessage(m) && isValidId('slack', 'message', m.ts ?? '') && (!m.thread_ts || isValidId('slack', 'message', m.thread_ts))
 }
 
 export function mentionsOf(text: string): string[] {
