@@ -16,7 +16,7 @@ import type { Logger } from '../router/log.ts'
 import { takeOver } from '../router/takeover.ts'
 import { BACKUP_RE, fileTime, schemaVersion, soundAt } from '../store/db.ts'
 import { appPaths, pluginCommands, type AppPaths } from './app.ts'
-import { ASSISTANT_FILES, templateMatches } from './assistant-files.ts'
+import { updateAssistantFiles } from './assistant-files.ts'
 import { readJournal, type Journal } from './journal.ts'
 import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
 
@@ -469,16 +469,30 @@ function lockDeploy(c: Ctx): () => void {
   throw new DeployError('another deploy is running')
 }
 
-/** The person may have edited these, so they are never written over: deploy only says that the copy's templates differ (10.4). */
-function warnAssistant(c: Ctx, p: Plan): void {
-  const copy = join(c.app.app, p.sha)
-  for (const f of ASSISTANT_FILES) {
-    const mine = join(c.t.home, 'assistant', f.file)
-    const template = join(copy, f.template)
-    if (!existsSync(mine) || !existsSync(template)) continue
-    if (templateMatches(readFileSync(template, 'utf8'), readFileSync(mine, 'utf8'), c.t.home)) continue
-    c.fx.say(`${mine} differs from this version's ${f.template}. The assistant follows your file; compare it with ${template} and take over what you want.`)
+/** The assistant's files, from the templates as git has them (10.4 step 7). Never fails the deploy. */
+async function assistantFiles(c: Ctx, sha: string): Promise<void> {
+  // Not git(): a template's bytes count, the last newline too.
+  const read = async (...args: string[]): Promise<string | null> => {
+    const r = await c.fx.run(['git', '-C', c.t.repo, ...args], c.t.repo)
+    return r.code === 0 ? r.output : null
   }
+  const at = (commit: string, path: string): Promise<string | null> => read('cat-file', 'blob', `${commit}:${path}`)
+  await updateAssistantFiles({
+    home: c.t.home,
+    template: (path) => at(sha, path),
+    earlier: async (path) => {
+      const commits = ((await read('log', '--format=%H', sha, '--', path)) ?? '').split('\n').filter((l) => SHA.test(l))
+      const texts: string[] = []
+      for (const commit of commits) {
+        const text = await at(commit, path)
+        if (text !== null) texts.push(text)
+      }
+      return texts
+    },
+    say: c.fx.say,
+    now: c.fx.now,
+    ...(c.o.dryRun && { dryRun: true }),
+  })
 }
 
 /** True when the new version runs; false when it failed and was rolled back. Throws DeployError otherwise. */
@@ -498,6 +512,7 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
       `  point ${c.app.current} at ${p.sha}, then load ${SERVICE_LABEL}, which takes over from any router running now`,
       `  wait until the router answers as ${short}, else roll back`,
     ].join('\n'))
+    await assistantFiles(c, p.sha)
     return true
   }
   const unlock = lockDeploy(c)
@@ -532,7 +547,7 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
     }
     rmSync(c.app.journal, { force: true })
     for (const path of prune(t.home, j.previous)) fx.say(`Removed ${path}`)
-    warnAssistant(c, p)
+    await assistantFiles(c, p.sha)
     fx.say([
       `${short} is running as ${SERVICE_LABEL}.`,
       'The Claude Code plugin loads from this copy. If it is not installed yet, run these once (deploy does not touch ~/.claude):',

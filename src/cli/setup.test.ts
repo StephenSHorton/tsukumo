@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
 import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
 import { pluginCommands } from '../service/app.ts'
+import { readRecord, recordPath } from '../service/assistant-files.ts'
 import {
   type Fetch,
   type RunCommand,
@@ -206,6 +207,16 @@ describe('assistant folder', () => {
     expect(deny).toContain('Bash(*src/cli/attach.ts*)')
     expect(deny.some((rule) => rule.includes('{{'))).toBe(false)
     expect(denyRulesFor(home, CHECKOUT)).toEqual(deny)
+  })
+
+  test('records what it wrote, and a kept file only when it is exactly that (10.4 step 7)', () => {
+    installAssistant(home, CHECKOUT, ' Sam  Example ')
+    expect(readRecord(home)['CLAUDE.md']?.name).toBe('Sam Example')
+    expect(Object.keys(readRecord(home))).toHaveLength(2)
+    rmSync(recordPath(home))
+    writeFileSync(join(home, 'assistant/.claude/settings.json'), '{}')
+    installAssistant(home, CHECKOUT, 'Sam Example')
+    expect(Object.keys(readRecord(home))).toEqual(['CLAUDE.md'])
   })
 
   test('a second run keeps files the person may have edited', () => {

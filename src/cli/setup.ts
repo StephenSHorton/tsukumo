@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
 import { request, routerPaths, routerPid } from '../ipc/client.ts'
 import { appPaths, pluginCommands } from '../service/app.ts'
-import { ASSISTANT_FILES, fillTemplate } from '../service/assistant-files.ts'
+import { ASSISTANT_FILES, fillTemplate, recordFile } from '../service/assistant-files.ts'
 
 /** Slack caps an app's display name at 35 characters; "'s AI" takes 5. */
 const MAX_NAME_LENGTH = 30
@@ -178,7 +178,7 @@ export function writeKeychainTokens(run: RunCommand, teamId: string, tokens: Sla
 
 // ---------- assistant folder ----------
 
-/** Writes CLAUDE.md and .claude/settings.json from the templates; files already there are kept. */
+/** Writes CLAUDE.md and .claude/settings.json from the templates, and records what they are (10.4); files already there are kept. */
 export function installAssistant(tsukumoHome: string, checkout: string, name: string): { written: string[]; kept: string[] } {
   const assistantDir = join(tsukumoHome, 'assistant')
   const values = { NAME: name.replace(/\s+/g, ' ').trim(), TSUKUMO_HOME: tsukumoHome }
@@ -187,12 +187,15 @@ export function installAssistant(tsukumoHome: string, checkout: string, name: st
   mkdirSync(join(assistantDir, '.claude'), { recursive: true })
   for (const f of ASSISTANT_FILES) {
     const to = join(assistantDir, f.file)
+    const text = fillTemplate(readFileSync(join(checkout, f.template), 'utf8'), values)
     if (existsSync(to)) {
       kept.push(to)
-      continue
+      if (readFileSync(to, 'utf8') !== text) continue
+    } else {
+      writeFileSync(to, text)
+      written.push(to)
     }
-    writeFileSync(to, fillTemplate(readFileSync(join(checkout, f.template), 'utf8'), values))
-    written.push(to)
+    recordFile(tsukumoHome, f.file, text, values.NAME)
   }
   return { written, kept }
 }
