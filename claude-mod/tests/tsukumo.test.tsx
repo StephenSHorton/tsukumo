@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { draftsText, parseCommand, USAGE, statusText } from '../hooks/commands'
+import { draftsText, parseCommand, statusText, USAGE } from '../hooks/commands'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
@@ -334,7 +334,7 @@ describe('the assistant link', () => {
     expect(w.spawns.length).toBe(2)
   })
 
-  test('attach exit 5 (a development copy may not start the live router) shows why and is respawned (10.4)', async ($, on) => {
+  test('attach exit 5 (a development copy may not start the live router) is respawned (10.4)', async ($, on) => {
     const w = world(on, { attach: { chunks: [], code: 5 } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
