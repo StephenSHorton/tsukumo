@@ -14,15 +14,16 @@ export type TokenKey =
 
 export interface TokenStore {
   readonly backend: 'keychain' | 'env'
-  get(key: TokenKey): Promise<string | null>
+  /** Null also when `signal` ends the read. */
+  get(key: TokenKey, signal?: AbortSignal): Promise<string | null>
   /** Whether the token is stored, without reading it: never asks the person for access. */
   has(key: TokenKey): Promise<boolean>
   /** Team ids that have a Slack user token stored. */
-  slackTeams(): Promise<string[]>
+  slackTeams(signal?: AbortSignal): Promise<string[]>
 }
 
-/** Runs `/usr/bin/security` with these args; injected so tests never touch the real Keychain. */
-export type SecurityRunner = (args: string[]) => Promise<{ code: number; stdout: string }>
+/** Runs `/usr/bin/security` with these args until `signal` ends it; injected so tests never touch the real Keychain. */
+export type SecurityRunner = (args: string[], signal?: AbortSignal) => Promise<{ code: number; stdout: string }>
 
 const KEYCHAIN_SERVICE = 'tsukumo'
 
@@ -112,17 +113,17 @@ export function envTokenStore(home: string): TokenStore {
 export function keychainTokenStore(run: SecurityRunner): TokenStore {
   return {
     backend: 'keychain',
-    async get(key) {
-      const r = await run(['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', keychainAccount(key), '-w'])
+    async get(key, signal) {
+      const r = await run(['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', keychainAccount(key), '-w'], signal)
       if (r.code !== 0) return null
       return r.stdout.replace(/\n$/, '') || null
     },
     async has(key) {
       return (await run(['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', keychainAccount(key)])).code === 0
     },
-    async slackTeams() {
+    async slackTeams(signal) {
       // dump-keychain without -d lists attributes only, never secret data.
-      const r = await run(['dump-keychain'])
+      const r = await run(['dump-keychain'], signal)
       if (r.code !== 0) return []
       const teams = new Set<string>()
       for (const entry of r.stdout.split(/^keychain: /m)) {
@@ -135,12 +136,14 @@ export function keychainTokenStore(run: SecurityRunner): TokenStore {
   }
 }
 
-/** A Keychain access dialog nobody answers must not keep the router from starting; below deploy's 90 s. */
+/** A Keychain access dialog nobody answers ends by itself. Start-up has a limit over all its calls (router/wiring.ts). */
 const SECURITY_TIMEOUT_MS = 60_000
 
 export function securityRunner(bin: string, timeoutMs: number): SecurityRunner {
-  return async (args) => {
-    const proc = Bun.spawn([bin, ...args], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', timeout: timeoutMs, killSignal: 'SIGKILL' })
+  return async (args, signal) => {
+    // Out of time: no call, so no further dialog.
+    if (signal?.aborted) return { code: 1, stdout: '' }
+    const proc = Bun.spawn([bin, ...args], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', timeout: timeoutMs, killSignal: 'SIGKILL', signal })
     const stdout = await new Response(proc.stdout).text()
     const code = await proc.exited
     // Killed half way, its output is no token.

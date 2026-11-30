@@ -10,7 +10,7 @@ import { FakeAdapter } from '../adapters/fake.ts'
 import type { Account, ChatMessage, Conversation } from '../core/types.ts'
 import { request } from '../ipc/client.ts'
 import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
-import { envTokenStore, type TokenStore } from '../secrets.ts'
+import { envTokenStore, keychainTokenStore, securityRunner, type TokenStore } from '../secrets.ts'
 import { runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
 import { createRouterDeps, loadSlackAdapters, watchForWorkspaces } from './wiring.ts'
@@ -192,6 +192,48 @@ describe('loadSlackAdapters (9.1)', () => {
     const { log, lines } = memoryLog()
     expect(await loadSlackAdapters(envTokenStore(t.home), log)).toEqual([])
     expect(lines.some((l) => l.includes('no Slack workspace configured'))).toBe(true)
+  })
+})
+
+describe('loadSlackAdapters when the Keychain asks and nobody answers (4.3 No tokens yet)', () => {
+  /** A real runner over a fake `security`: the dump answers; each secret named in `stuck` hangs, or takes a while. */
+  function keychain(secret: (account: string) => 'stuck' | 'slow' | 'now'): { store: TokenStore; asked: string[] } {
+    t = tempHome()
+    const asked: string[] = []
+    const run = securityRunner('/bin/sh', 20_000)
+    const dump = ['T0123ABCD', 'T0456EFGH'].map((id) => `keychain: "/x"\n    "acct"<blob>="slack-user-token:${id}"\n    "svce"<blob>="tsukumo"\n`).join('')
+    return {
+      asked,
+      store: keychainTokenStore((args, signal) => {
+        if (args[0] === 'dump-keychain') return run(['-c', `printf '%s' '${dump}'`], signal)
+        const account = args[4]!
+        // The runner starts nothing once the time is up (secrets.test.ts).
+        if (!signal?.aborted) asked.push(account)
+        const how = secret(account)
+        return run(['-c', how === 'stuck' ? 'exec sleep 15' : `${how === 'slow' ? 'sleep 0.3; ' : ''}echo made-up`], signal)
+      }),
+    }
+  }
+
+  test('one limit over all reads, however many workspaces; after it nothing more is asked', async () => {
+    const { store, asked } = keychain(() => 'stuck')
+    const { log, lines } = memoryLog()
+    const started = Date.now()
+    expect(await loadSlackAdapters(store, log, 600)).toEqual([])
+    expect(Date.now() - started).toBeLessThan(4_000)
+    await Bun.sleep(50)
+    expect(asked).toEqual(['slack-user-token:T0123ABCD'])
+    expect(lines.filter((l) => l.includes('did not answer in time; this workspace waits'))).toHaveLength(2)
+    expect(lines.join('')).not.toContain('bun run setup')
+  })
+
+  test('a slow answer uses up the time of the next; what was read in time is loaded', async () => {
+    const { store, asked } = keychain((a) => (a.endsWith('T0123ABCD') ? 'slow' : 'stuck'))
+    const { log } = memoryLog()
+    const started = Date.now()
+    expect(await loadSlackAdapters(store, log, 1_500)).toHaveLength(1)
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(asked).toEqual(['slack-user-token:T0123ABCD', 'slack-app-token:T0123ABCD', 'slack-user-token:T0456EFGH'])
   })
 })
 

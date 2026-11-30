@@ -105,6 +105,20 @@ describe('Keychain store', () => {
     expect(await securityRunner('/bin/sh', 5_000)(['-c', 'echo whole'])).toEqual({ code: 0, stdout: 'whole\n' })
   })
 
+  test('a read ends with its signal, and none starts after it', async () => {
+    const started = Date.now()
+    const signal = AbortSignal.timeout(200)
+    const run = securityRunner('/bin/sh', 20_000)
+    expect(await run(['-c', 'echo half; exec sleep 15'], signal)).toMatchObject({ stdout: '' })
+    expect(Date.now() - started).toBeLessThan(4_000)
+    expect(await run(['-c', 'echo whole'], signal)).toEqual({ code: 1, stdout: '' })
+    const seen: unknown[] = []
+    const store = keychainTokenStore(async (_args, s) => (seen.push(s), { code: 1, stdout: '' }))
+    await store.slackTeams(signal)
+    await store.get({ kind: 'discord-token' }, signal)
+    expect(seen).toEqual([signal, signal])
+  })
+
   test('a missing item is null', async () => {
     expect(await keychainTokenStore(runner({}).run).get({ kind: 'discord-token' })).toBeNull()
   })

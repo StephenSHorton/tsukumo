@@ -39,25 +39,38 @@ export function repoSessionSecrets(repo: Repo, now: () => number): SessionSecret
 }
 
 /** A workspace's two tokens. After a refused first read the second is not tried: it would ask the person again. */
-async function readTokens(store: TokenStore, teamId: string): Promise<{ userToken: string; appToken: string } | null> {
-  const userToken = await store.get({ kind: 'slack-user-token', teamId })
+async function readTokens(store: TokenStore, teamId: string, signal?: AbortSignal): Promise<{ userToken: string; appToken: string } | null> {
+  const userToken = await store.get({ kind: 'slack-user-token', teamId }, signal)
   if (!userToken) return null
-  const appToken = await store.get({ kind: 'slack-app-token', teamId })
+  const appToken = await store.get({ kind: 'slack-app-token', teamId }, signal)
   return appToken ? { userToken, appToken } : null
 }
 
-/** One Slack adapter per stored workspace; a workspace missing a token is logged and skipped. */
-export async function loadSlackAdapters(store: TokenStore, log: Logger): Promise<Adapter[]> {
+/** All of start-up's token reads together: with a hand-over (about 30 s at most, 4.6) still below the 90 s deploy waits for an answer (10.4). */
+const LOAD_MS = 45_000
+
+/**
+ * One Slack adapter per stored workspace; a workspace missing a token is logged
+ * and skipped. The router answers 503 meanwhile, so after `withinMs` the reads
+ * end and what is left is for watchForWorkspaces.
+ */
+export async function loadSlackAdapters(store: TokenStore, log: Logger, withinMs: number = LOAD_MS): Promise<Adapter[]> {
+  const signal = AbortSignal.timeout(withinMs)
   const adapters: Adapter[] = []
-  for (const teamId of await store.slackTeams()) {
-    const tokens = await readTokens(store, teamId)
+  for (const teamId of await store.slackTeams(signal)) {
+    const tokens = await readTokens(store, teamId, signal)
+    if (!tokens && signal.aborted) {
+      log('warn', 'the token store did not answer in time; this workspace waits', { teamId, store: store.backend })
+      continue
+    }
     if (!tokens) {
       log('warn', 'Slack workspace is missing a token; run bun run setup again', { teamId, store: store.backend })
       continue
     }
     adapters.push(new SlackAdapter(tokens))
   }
-  if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
+  if (adapters.length === 0 && signal.aborted) log('warn', 'no Slack workspace loaded: the token store did not answer in time', { store: store.backend })
+  else if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
   return adapters
 }
 
