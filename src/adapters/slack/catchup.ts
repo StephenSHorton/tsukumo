@@ -68,44 +68,32 @@ export async function repliesRaw(web: SlackWeb, token: string, channel: string, 
   return kept.sort(byTs).slice(0, opts.limit)
 }
 
-/**
- * Catch-up for one conversation (7.5 steps 3-4): everything after `oldest`,
- * plus the replies after `oldest` under any returned root whose `latest_reply`
- * is newer, merged oldest first so a stored message never moves the watermark
- * past one not yet stored.
- */
-export async function catchUpRaw(web: SlackWeb, token: string, channel: string, oldest: string, limit: number): Promise<RawMessage[]> {
-  const top = await historyRaw(web, token, channel, { oldest, limit })
-  // When history was cut at `limit`, a reply newer than the last top-level
-  // message would carry the watermark past top-level messages not yet read.
-  const cutoff = top.length >= limit ? top.at(-1)?.ts : undefined
-  const out = [...top]
-  for (const root of top) {
-    if (!root.ts || root.thread_ts !== root.ts || !root.latest_reply || root.latest_reply <= oldest) continue
-    const replies = await repliesRaw(web, token, channel, root.ts, { oldest, limit })
-    out.push(...replies.filter((m) => m.ts !== root.ts && (cutoff === undefined || (m.ts ?? '') <= cutoff)))
-  }
-  return out.sort(byTs)
-}
-
 const SEARCH_PAGE = 100
 /** More pages than this since `since`: the answer would be incomplete, so it throws (7.5 step 3). */
 export const SEARCH_MAX_PAGES = 20
 const DAY_MS = 86_400_000
 
-interface SearchMatch { ts?: string; channel?: { id?: string } }
+/** A message search found; `root` when it is a reply in that thread. */
+export interface RawChange { channel: string; ts: string; root?: string }
+
+/** The `thread_ts` of a reply's permalink; nothing else of the link is used. */
+function threadTsOf(permalink: string | undefined): string | undefined {
+  return (permalink !== undefined && URL.parse(permalink)?.searchParams.get('thread_ts')) || undefined
+}
+
+interface SearchMatch { ts?: string; channel?: { id?: string }; permalink?: string }
 interface SearchPage { messages?: { matches?: SearchMatch[]; paging?: { pages?: number } } }
 
 /**
- * Channel id → newest ts, for every message search sees after `since` (epoch
- * ms; 6.2 Catch-up). `after:` leaves out the day it names and reads it in the
+ * Every message search sees after `since` (epoch ms; 6.2 Catch-up), with the
+ * thread its permalink puts it in. Ids as Slack gave them, not checked. `after:` leaves out the day it names and reads it in the
  * person's time zone, so the query names the UTC day two days before; matches
  * come newest first and paging stops at the first one at or before `since`.
  */
-export async function changedSinceRaw(web: SlackWeb, token: string, since: number): Promise<Map<string, string>> {
+export async function changedSinceRaw(web: SlackWeb, token: string, since: number): Promise<RawChange[]> {
   const day = new Date(since - 2 * DAY_MS).toISOString().slice(0, 10)
   const sinceS = since / 1000
-  const out = new Map<string, string>()
+  const out: RawChange[] = []
   for (let page = 1; page <= SEARCH_MAX_PAGES; page++) {
     const res = (await web.retrying('search.messages', token, {
       query: `after:${day}`, sort: 'timestamp', sort_dir: 'desc', count: SEARCH_PAGE, page,
@@ -114,8 +102,8 @@ export async function changedSinceRaw(web: SlackWeb, token: string, since: numbe
     for (const m of matches) {
       if (!m.ts || !m.channel?.id) continue
       if (Number(m.ts) <= sinceS) return out
-      const seen = out.get(m.channel.id)
-      if (seen === undefined || Number(m.ts) > Number(seen)) out.set(m.channel.id, m.ts)
+      const root = threadTsOf(m.permalink)
+      out.push({ channel: m.channel.id, ts: m.ts, ...(root !== undefined && root !== m.ts && { root }) })
     }
     // Slack may return a page shorter than `count` with more behind it: its own page count decides.
     const pages = res.messages?.paging?.pages

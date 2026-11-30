@@ -151,6 +151,7 @@ export function toChatMessage(m: RawMessage, channel: string, scope: NormalizeSc
     at: tsToMs(m.ts),
   }
   if (threadRef !== undefined) msg.thread = threadRef
+  if (msg.isThreadRoot && isValidId('slack', 'message', m.latest_reply ?? '')) msg.latestReply = m.latest_reply!
   if (m.edited?.ts) msg.editedAt = tsToMs(m.edited.ts)
   return msg
 }

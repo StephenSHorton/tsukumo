@@ -3,11 +3,11 @@
 // answered (pure), and the runner that makes the reads and hands each message
 // to the engine's pipeline with via 'catchup'.
 
-import type { Adapter } from '../adapters/adapter.ts'
+import type { Adapter, Changed } from '../adapters/adapter.ts'
 import { AuthRevoked, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import type { Repo, ThreadRow } from '../store/repo-api.ts'
 import { OPEN_STATES } from './inbox.ts'
-import { compareMessageIds, compareMessageRefs, parseRef, workspaceOf } from './refs.ts'
+import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type { ChatMessage, ConversationKind, Platform } from './types.ts'
 
 /** DMs first: they are the most likely to be waiting on the person (7.5 step 3). */
@@ -18,12 +18,20 @@ export const TRACKED_THREAD_MS = 30 * 24 * 3_600_000
 
 const HOUR_MS = 3_600_000
 
+/** With the full listing, how far back a history read looks for roots with new replies (7.5 step 4). */
+export const ROOTS_BACK_MS = 7 * 24 * HOUR_MS
+/** Threads search named that one run reads (7.5 step 4). */
+export const NAMED_THREADS_MAX = 500
+
 /** Messages asked for per adapter read; a full answer is followed by the next read from its last message. */
 export const CATCHUP_READ_LIMIT = 1_000
 
 export type CatchupRead =
-  | { kind: 'history'; conversation: string; oldest: string }
-  | { kind: 'replies'; thread: string; conversation: string; oldest: string }
+  /** `rootsFrom`: the read begins there when it is before `oldest`, only to find roots with replies after `oldest`. */
+  | { kind: 'history'; conversation: string; oldest: string; rootsFrom?: string }
+  | RepliesRead
+
+interface RepliesRead { kind: 'replies'; thread: string; conversation: string; oldest: string }
 
 export interface CatchupInput {
   platform: Platform
@@ -78,6 +86,32 @@ export function planCatchup(input: CatchupInput): CatchupRead[] {
     .filter((t) => known.has(t.conversation) && (t.personIn || t.agentIn))
     .map((t) => ({ kind: 'replies', thread: t.root, conversation: t.conversation, oldest: input.snapshot.get(t.conversation) ?? floor }))
   return [...history, ...replies]
+}
+
+/**
+ * The threads search named that still need a read (7.5 step 4): one in a
+ * conversation catch-up reads, with a named reply not stored. By conversation
+ * kind, then the newest reply first.
+ */
+export function planNamedThreads(input: {
+  platform: Platform
+  threads: Changed['threads']
+  /** Conversations catch-up may read; the self-DM is not one. */
+  kinds: ReadonlyMap<string, ConversationKind>
+  isStored(ref: string): boolean
+  since: number
+}): RepliesRead[] {
+  const oldest = messageIdAt(input.platform, input.since)
+  const out: Array<{ read: RepliesRead; kind: ConversationKind; newest: number }> = []
+  for (const [thread, replies] of input.threads) {
+    const conversation = conversationOf(thread)
+    const kind = conversation === null ? undefined : input.kinds.get(conversation)
+    if (conversation === null || kind === undefined || kind === 'self_dm' || replies.every(input.isStored)) continue
+    const newest = Math.max(...replies.map((ref) => messageIdMs(input.platform, parseRef(ref, 'message')?.messageId ?? '0')))
+    out.push({ read: { kind: 'replies', thread, conversation, oldest }, kind, newest })
+  }
+  out.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.newest - a.newest)
+  return out.map((t) => t.read)
 }
 
 const inThread = (m: ChatMessage): boolean => m.thread !== undefined && m.thread !== m.ref
@@ -271,13 +305,19 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const dms = new Set(conversations.filter((c) => c.kind === 'dm' || c.kind === 'group_dm').map((c) => c.ref))
   const picked = (c: string): boolean => {
     const from = dms.has(c) ? activeSince - DM_QUIET_MS : activeSince
-    return changed === null || pick(platform, c, starts, changed, always, mine, from)
+    return changed === null || pick(platform, c, starts, changed.newest, always, mine, from)
   }
+  const kinds = new Map(conversations.map((c) => [c.ref, c.kind] as const))
+  // Asked once the other reads are done: they may have brought its replies.
+  const named = (c: Changed): RepliesRead[] => planNamedThreads({
+    platform, threads: c.threads, kinds, since, isStored: (ref) => io.repo.messages.get(ref) !== null,
+  })
+  const rootsFrom = messageIdAt(platform, now - ROOTS_BACK_MS)
   const first = full.filter((r) => r.kind === 'replies' || picked(r.conversation))
   const run = new CatchupRun(io, adapter, starts)
-  const ended = await run.reads(first)
-  if (ended) return
+  if (await run.reads(changed === null ? first.map((r) => withRoots(r, rootsFrom)) : first)) return
   if (changed === null) return finished(io, run, ws, 'full listing', now)
+  if (await run.threads(named(changed))) return
   // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
   // Only from shortly before the first search: older messages were indexed by then, and it named them.
   await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
@@ -286,11 +326,13 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   if (last === 'ended') return
   const again = last.changed
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
-  const late = again === null ? unread : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again))
+  const late = again === null ? unread.map((r) => withRoots(r, rootsFrom)) : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again.newest))
   if (await run.reads(late)) return
+  if (again !== null && (await run.threads(named(again)))) return
   // Neither search names the rest, and no message without text is expected there (14.1).
   const owedNow = new Set(readOwed(io.repo, ws))
-  for (const r of unread) if (!late.includes(r) && !owedNow.has(r.conversation)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
+  const read = new Set(late.map((r) => r.conversation))
+  for (const r of unread) if (!read.has(r.conversation) && !owedNow.has(r.conversation)) clearPending(io.repo, platform, ws, r.conversation, r.oldest)
   finished(io, run, ws, again === null ? 'search, then full listing' : 'search', now)
 }
 
@@ -323,9 +365,16 @@ function searchFrom(
 
 const sinceKey = (workspace: string): string => `catchup.since:${workspace}`
 
-/** A run that finished: its search bound is no longer owed (7.5 step 6a), and one log line says what it did (step 10). */
+function withRoots(read: CatchupRead, rootsFrom: string): CatchupRead {
+  return read.kind === 'history' ? { ...read, rootsFrom } : read
+}
+
+/**
+ * A run that finished: its search bound is no longer owed (7.5 step 6a), unless
+ * a thread search named is still unread (step 4), and one log line says what it did (step 10).
+ */
 function finished(io: CatchupIO, run: CatchupRun, workspace: string, by: string, startedAt: number): void {
-  io.repo.meta.set(sinceKey(workspace), '')
+  if (run.threadsLeft.size === 0) io.repo.meta.set(sinceKey(workspace), '')
   const took = Math.round((io.now() - startedAt) / 1000)
   io.log('info', `catch-up finished: ${run.conversationsRead()} conversations read (${by}), took ${took} s`, { workspace })
 }
@@ -407,13 +456,13 @@ export function messageIdMs(platform: Platform, id: string): number {
 }
 
 /**
- * The adapter's changed conversations since `since` (epoch ms), or null
+ * What the adapter's search shows changed since `since` (epoch ms), or null
  * (read every listed one) when it has no search, the search failed, or its
  * answer misses a message it must have (7.5 step 3, canary).
  */
 async function changedSince(
   io: CatchupIO, adapter: Adapter, since: number, mine: ReadonlyMap<string, string>,
-): Promise<{ changed: Map<string, string> | null } | 'ended'> {
+): Promise<{ changed: Changed | null } | 'ended'> {
   if (!adapter.changedSince) return { changed: null }
   const ws = adapter.account.workspace
   const platform = adapter.platform
@@ -429,7 +478,7 @@ async function changedSince(
   for (let tries = 0; tries < CANARY_TRIES; tries++) {
     const canary = canaryOf(io.repo, mine, since, io.now() - SEARCH_SETTLE_MS)
     if (canary === null) return { changed }
-    const seen = changed.get(canary.conversation)
+    const seen = changed.newest.get(canary.conversation)
     if (seen !== undefined && compareMessageIds(platform, seen, canary.id) >= 0) return { changed }
     // Deleted while the router was down, it is nothing search could name; the next newest is asked for then.
     const there = await untilDone(io, 'canary', () => adapter.getMessage(canary.ref), UNCLEAR_TRIES)
@@ -500,6 +549,9 @@ class CatchupRun {
   private readonly failedIn = new Set<string>()
   /** Conversation → owes() when its first read here began. */
   private readonly owedAtStart = new Map<string, number>()
+  /** Threads search named that this run did not read (7.5 step 4). */
+  readonly threadsLeft = new Set<string>()
+  private threadsRead = 0
   private done = 0
   private total = 0
 
@@ -529,7 +581,7 @@ class CatchupRun {
       if (r.outcome === 'failed') {
         this.failedIn.add(read.conversation)
         writeOwed(io.repo, ws, [...readOwed(io.repo, ws), read.conversation])
-        io.failed(ws, `could not read ${this.failedIn.size} ${this.failedIn.size === 1 ? 'conversation' : 'conversations'}; they are read again on the next reconnect or restart`)
+        this.sayFailed()
       }
       const remaining = left.get(read.conversation)! - 1
       left.set(read.conversation, remaining)
@@ -545,6 +597,39 @@ class CatchupRun {
       if (r.outcome !== 'failed') io.progress(ws, ++this.done, this.total)
     }
     return false
+  }
+
+  /** Reads threads search named, at most NAMED_THREADS_MAX a run (7.5 step 4). True when the run must end. */
+  async threads(plan: readonly RepliesRead[]): Promise<boolean> {
+    const { io, adapter } = this
+    const ws = adapter.account.workspace
+    const now = plan.slice(0, NAMED_THREADS_MAX - this.threadsRead)
+    this.threadsRead += now.length
+    this.total += now.length
+    this.leave(plan.slice(now.length))
+    io.progress(ws, this.done, this.total)
+    for (const thread of now) {
+      const r = await untilDone(io, 'thread', () => runRead(io, adapter, thread))
+      if (r.outcome === 'stopped') return true
+      if (r.outcome === 'auth') return refused(io, ws) === 'ended'
+      if (r.outcome === 'done') this.readIn.add(thread.conversation)
+      if (r.outcome === 'failed') this.leave([thread])
+      else io.progress(ws, ++this.done, this.total)
+    }
+    return false
+  }
+
+  private leave(threads: readonly RepliesRead[]): void {
+    if (threads.length === 0) return
+    for (const t of threads) this.threadsLeft.add(t.thread)
+    this.io.log('warn', 'catch-up left threads with new replies unread', { threads: threads.length })
+    this.sayFailed()
+  }
+
+  private sayFailed(): void {
+    const count = (n: number, what: string): string[] => (n === 0 ? [] : [`${n} ${what}${n === 1 ? '' : 's'}`])
+    const what = [...count(this.failedIn.size, 'conversation'), ...count(this.threadsLeft.size, 'thread')].join(' and ')
+    this.io.failed(this.adapter.account.workspace, `could not read ${what}; they are read again on the next reconnect or restart`)
   }
 }
 
@@ -590,13 +675,18 @@ async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Prom
     if (member.outcome === 'failed') throw new Error('could not tell whether the person is in the conversation')
     if (member.outcome !== 'done' || !member.value) throw new NotInConversation('not a member')
   }
-  const fetched = read.kind === 'history'
-    ? await readAll(io, (oldest) => adapter.history(read.conversation, { oldest, limit }), read.oldest)
-    : await readAll(io, (oldest) => adapter.replies(read.thread, { oldest, limit }), read.oldest)
-  // 7.5 step 4: replies of every root history returned with replies. M1 has no
-  // latest_reply on ChatMessage, and these roots are newer than the snapshot anyway.
-  if (read.kind === 'history') {
-    for (const root of fetched.filter((m) => m.isThreadRoot)) {
+  const platform = adapter.platform
+  let fetched: ChatMessage[]
+  if (read.kind === 'replies') {
+    fetched = await readAll(io, (oldest) => adapter.replies(read.thread, { oldest, limit }), read.oldest)
+  } else {
+    const begin = read.rootsFrom === undefined ? read.oldest : earlier(platform, read.rootsFrom, read.oldest)
+    const all = await readAll(io, (oldest) => adapter.history(read.conversation, { oldest, limit }), begin)
+    const isAfter = (id: string | undefined): boolean => id !== undefined && compareMessageIds(platform, id, read.oldest) > 0
+    const idOf = (m: ChatMessage): string | undefined => parseRef(m.ref, 'message')?.messageId
+    fetched = all.filter((m) => isAfter(idOf(m)))
+    // 7.5 step 4: replies of every root with one after the start; a root before it only leads to them.
+    for (const root of all.filter((m) => m.isThreadRoot && isAfter(m.latestReply ?? idOf(m)))) {
       for (const m of await readAll(io, (oldest) => adapter.replies(root.ref, { oldest, limit }), read.oldest)) {
         if (m.ref !== root.ref) fetched.push(m)
       }

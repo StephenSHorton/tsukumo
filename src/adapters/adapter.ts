@@ -61,6 +61,14 @@ export type DraftPlacement =
   /** Permanent: `detail` names the platform's reason. */
   | { ok: false; why: 'refused'; detail: string }
 
+/** What search shows changed (7.5 steps 3 and 4). */
+export interface Changed {
+  /** Conversation ref → newest message id. */
+  newest: Map<string, string>
+  /** Thread root ref → refs of the replies there. */
+  threads: Map<string, string[]>
+}
+
 /** After an unclear failure (7.4). */
 export interface PostLookup {
   /** The ref of our post carrying `postId`, made in that conversation/thread since `since` (epoch ms), or null. */
@@ -110,11 +118,11 @@ export interface Adapter {
   /** Slack: display names for conversations listed `namePending` (a DM's other person), resolved on use and cached. */
   conversationNames?(refs: readonly string[]): Promise<Map<string, string>>
   /**
-   * Slack: conversation ref → newest message id, for every conversation with
-   * a message after `since` (epoch ms) that search can see (7.5 step 3).
+   * Slack: the conversations and threads with a message after `since` (epoch
+   * ms) that search can see (7.5 steps 3 and 4).
    * Throws when it cannot say for sure (an error, a 429, too many pages).
    */
-  changedSince?(since: number): Promise<Map<string, string>>
+  changedSince?(since: number): Promise<Changed>
   /**
    * `oldest` is a message id (ts or snowflake), exclusive. `limit` counts the
    * messages yielded: fewer means there are no more, whatever was left out on the way.

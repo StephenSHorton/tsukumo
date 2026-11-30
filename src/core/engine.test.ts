@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs'
 import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type RouterStatus, type RouterToAssistant, type TurnOrigin } from '../ipc/protocol.ts'
-import { CATCHUP_READ_LIMIT, SEARCH_SETTLE_MS } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, NAMED_THREADS_MAX, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
 } from './engine.testkit.ts'
@@ -2065,6 +2065,154 @@ describe('catch-up (7.5)', () => {
     expect(x.repo.inbox.get(ref(DM, 8_000))?.state).toBe('queued')
     const st = await x.data({ op: 'status', sessionId: ASSISTANT })
     expect(st.accounts[0]!.catchup).toEqual({ done: 2, total: 2 })
+  })
+
+  // Message numbers before the stop (5000) and older than the lookback floor (T0 - 24 h = message -76400).
+  const OLD_ROOT = -90_000
+  const reply = (c: string, n: number, root: number, over: Partial<ChatMessage> = {}) => msg(c, n, { threadN: root, ...over })
+  const named = (c: string, root: number, ...ns: number[]) => [ref(c, root), ns.map((n) => ref(c, n))] as const
+
+  /** searchSetup whose fake records which threads replies() read, as [root, oldest]. */
+  function threadSetup() {
+    const s = searchSetup()
+    const threads: Array<[string, string | undefined]> = []
+    const replies = s.adapter.replies.bind(s.adapter)
+    s.adapter.replies = (t, o) => {
+      if (o.oldest !== undefined) threads.push([t, o.oldest])
+      return replies(t, o)
+    }
+    return { ...s, threads }
+  }
+
+  test('7.5 step 4: a reply that mentions the person, in an old thread nobody tracked, wakes once, as live', async () => {
+    const { x, adapter, threads } = threadSetup()
+    adapter.seedMessage(msg(CHAN, OLD_ROOT, { isThreadRoot: true }))
+    adapter.seedMessage(reply(CHAN, 100, OLD_ROOT))
+    adapter.seedMessage(reply(CHAN, 6_000, OLD_ROOT, { mentions: [SELF] }))
+    adapter.scriptSearch((_since, n) => ({ newest: new Map([[CHAN, ts(6_000)], [GDM, ts(5_000)]]), threads: new Map(n === 1 ? [named(CHAN, OLD_ROOT, 6_000)] : []) }))
+    await x.start()
+    expect(x.repo.inbox.get(ref(CHAN, 6_000))).toMatchObject({ state: 'queued', reason: 'mention', thread: ref(CHAN, OLD_ROOT) })
+    expect(x.repo.messages.get(ref(CHAN, 6_000))!.via).toBe('catchup')
+    // From the search's own bound: a reply from before the stop was heard live.
+    expect(threads).toEqual([[ref(CHAN, OLD_ROOT), messageIdAt('slack', at(5_000) - MARGIN)]])
+    expect(x.repo.messages.get(ref(CHAN, 100))).toBeNull()
+    const st = await x.data({ op: 'status', sessionId: ASSISTANT })
+    expect(st.accounts[0]!.catchup).toEqual({ done: 3, total: 3 })
+    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
+    await x.live(reply(CHAN, 6_000, OLD_ROOT, { mentions: [SELF] }))
+    x.attach()
+    await x.engine.idle()
+    expect(x.wakes()).toHaveLength(1)
+  })
+
+  test('7.5 step 4: a reply in a thread the person is in wakes, in one they are not in it is feed, and one they answered does not wake', async () => {
+    const { x, adapter } = threadSetup()
+    adapter.seedMessage(reply(CHAN, 100, OLD_ROOT, fromSelf))
+    adapter.seedMessage(reply(CHAN, 6_000, OLD_ROOT))
+    adapter.seedMessage(reply(CHAN, 6_001, OLD_ROOT + 1))
+    adapter.seedMessage(reply(CHAN, 6_002, OLD_ROOT + 2, { mentions: [SELF] }))
+    adapter.seedMessage(reply(CHAN, 6_003, OLD_ROOT + 2, fromSelf))
+    adapter.scriptSearch(() => ({
+      newest: new Map([[CHAN, ts(6_003)], [GDM, ts(5_000)]]),
+      threads: new Map([named(CHAN, OLD_ROOT, 6_000), named(CHAN, OLD_ROOT + 1, 6_001), named(CHAN, OLD_ROOT + 2, 6_002, 6_003)]),
+    }))
+    await x.start()
+    expect(x.repo.inbox.get(ref(CHAN, 6_000))?.reason).toBe('thread_reply')
+    expect(x.repo.messages.get(ref(CHAN, 6_001))).not.toBeNull()
+    expect(x.repo.inbox.get(ref(CHAN, 6_001))).toBeNull()
+    expect(x.repo.inbox.get(ref(CHAN, 6_002))).toBeNull()
+  })
+
+  test('7.5 step 4: only threads with a reply not stored are read, once, and never in the self-DM or a conversation the person is not in', async () => {
+    const { x, adapter, threads } = threadSetup()
+    const ROOT = 5_500
+    stored(x, CHAN, 4_990, { thread: ref(CHAN, OLD_ROOT) })
+    adapter.seedMessage(msg(CHAN, 4_990, { threadN: OLD_ROOT }))
+    adapter.seedMessage(msg(CHAN, ROOT, { isThreadRoot: true, latestReply: ts(6_000) }))
+    adapter.seedMessage(reply(CHAN, 6_000, ROOT))
+    adapter.scriptSearch(() => ({
+      newest: new Map([[CHAN, ts(6_000)], [GDM, ts(5_000)]]),
+      threads: new Map([named(CHAN, OLD_ROOT, 4_990), named(CHAN, ROOT, 6_000), named(SELF_DM, OLD_ROOT, 6_000), named(OPEN, OLD_ROOT, 6_000)]),
+    }))
+    await x.start()
+    // The root is newer than the read's start, so the history read brought the reply.
+    expect(threads.map(([t]) => t)).toEqual([ref(CHAN, ROOT)])
+    expect(x.repo.messages.get(ref(CHAN, 6_000))).not.toBeNull()
+  })
+
+  test('7.5 step 4: a public channel left since the listing is not read for its thread either', async () => {
+    const { x, adapter, threads } = threadSetup()
+    adapter.seedMessage(reply(CHAN, 6_000, OLD_ROOT, { mentions: [SELF] }))
+    adapter.scriptSearch(() => {
+      adapter.notIn.add(CHAN)
+      return { newest: new Map([[CHAN, ts(6_000)], [GDM, ts(5_000)]]), threads: new Map([named(CHAN, OLD_ROOT, 6_000)]) }
+    })
+    await x.start()
+    expect(threads).toEqual([])
+    expect(x.repo.messages.get(ref(CHAN, 6_000))).toBeNull()
+  })
+
+  test('7.5 step 4, index lag: a thread only the second search names is read, though its conversation was read before', async () => {
+    const { x, adapter } = threadSetup()
+    adapter.seedMessage(reply(GDM, 5_500, OLD_ROOT))
+    adapter.scriptSearch((_since, n) => ({ newest: new Map([[GDM, ts(5_500)]]), threads: new Map(n === 1 ? [] : [named(GDM, OLD_ROOT, 5_500)]) }))
+    await x.start()
+    expect(adapter.historyOf).toEqual([GDM])
+    expect(x.repo.inbox.get(ref(GDM, 5_500))?.state).toBe('queued')
+  })
+
+  test('7.5 step 4: a thread whose read fails for good keeps the search bound, and the next run reads it', async () => {
+    const { x, adapter } = threadSetup()
+    const replies = adapter.replies
+    adapter.replies = () => { throw new Invalid('boom') }
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map([named(GDM, OLD_ROOT, 6_000)]) }))
+    adapter.seedMessage(reply(GDM, 6_000, OLD_ROOT))
+    await x.start()
+    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe(String(at(5_000) - MARGIN))
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).toContain('could not read 1 thread;')
+    // Live messages move the watermark past it; the next run still finds it.
+    adapter.replies = replies
+    await x.live(msg(GDM, 7_000))
+    adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+    await x.engine.idle()
+    expect(x.repo.inbox.get(ref(GDM, 6_000))?.state).toBe('queued')
+    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).not.toContain('could not read')
+  })
+
+  test('7.5 step 4: at most NAMED_THREADS_MAX threads a run, the rest are said and read by the next', async () => {
+    const { x, adapter, threads } = threadSetup()
+    const roots = Array.from({ length: NAMED_THREADS_MAX + 2 }, (_, i) => i)
+    for (const i of roots) adapter.seedMessage(reply(CHAN, 6_000 + i, OLD_ROOT + i))
+    adapter.scriptSearch(() => ({ newest: new Map([[CHAN, ts(6_600)], [GDM, ts(5_000)]]), threads: new Map(roots.map((i) => named(CHAN, OLD_ROOT + i, 6_000 + i))) }))
+    await x.start()
+    expect(threads).toHaveLength(NAMED_THREADS_MAX)
+    // Newest first, so the two oldest are left.
+    expect([0, 1, 2].map((i) => x.repo.messages.get(ref(CHAN, 6_000 + i)) !== null)).toEqual([false, false, true])
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).toContain('could not read 2 threads;')
+    adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+    await x.engine.idle()
+    expect(threads).toHaveLength(NAMED_THREADS_MAX + 2)
+    expect(x.repo.messages.get(ref(CHAN, 6_000))).not.toBeNull()
+  })
+
+  test('7.5 step 4, full listing: roots up to 7 days back lead to their new replies; nothing before the start is handled', async () => {
+    const { x, adapter } = threadSetup()
+    const WEEK = 7 * 86_400
+    const inside = 10_000 - WEEK + 100
+    const outside = 10_000 - WEEK - 100
+    for (const [root, n] of [[inside, 6_000], [outside, 6_001]] as const) {
+      adapter.seedMessage(msg(GDM, root, { isThreadRoot: true, latestReply: ts(n), mentions: [SELF] }))
+      adapter.seedMessage(reply(GDM, n, root, { mentions: [SELF] }))
+    }
+    // Its newest reply is before the stop: not read. A plain message from before the start is not handled.
+    adapter.seedMessage(msg(GDM, inside + 1, { isThreadRoot: true, latestReply: ts(10) }))
+    adapter.seedMessage(reply(GDM, 10, inside + 1))
+    adapter.seedMessage(msg(GDM, 20))
+    adapter.scriptSearch(() => new Invalid('missing_scope'))
+    await x.start()
+    expect(x.repo.inbox.get(ref(GDM, 6_000))?.state).toBe('queued')
+    for (const n of [inside, 20, 10, 6_001]) expect(x.repo.messages.get(ref(GDM, n))).toBeNull()
   })
 
   test('7.5 step 3: a search that fails falls back to reading every listed conversation, and says so in the log', async () => {

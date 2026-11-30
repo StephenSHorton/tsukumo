@@ -1,11 +1,11 @@
 // The Slack adapter (6.2): one per workspace, user token + Socket Mode, no bot.
 
 import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend } from '../adapter.ts'
-import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
-import { formatRef, isValidId, parseRef } from '../../core/refs.ts'
+import type { Adapter, AdapterContext, Changed, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
+import { compareMessageIds, formatRef, isValidId, parseRef } from '../../core/refs.ts'
 import { slackTeamUrl } from '../../core/slack-links.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
-import { POST_METADATA_TYPE, catchUpRaw, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
+import { POST_METADATA_TYPE, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
 import { Directory, type ConversationInfo } from './directory.ts'
 import { Lanes } from './lanes.ts'
 import { Membership } from './membership.ts'
@@ -250,13 +250,18 @@ export class SlackAdapter implements Adapter {
     return out
   }
 
-  /** 7.5 step 3: conversations with a message after `since`, by search.messages; throws when it cannot say for sure. */
-  async changedSince(since: number): Promise<Map<string, string>> {
+  /** 7.5 steps 3-4: conversations and threads with a message after `since`, by search.messages; throws when it cannot say for sure. */
+  async changedSince(since: number): Promise<Changed> {
     const s = this.started()
-    const out = new Map<string, string>()
-    for (const [channel, ts] of await changedSinceRaw(this.web, this.o.userToken, since)) {
-      if (!isValidId('slack', 'conversation', channel)) continue
-      out.set(formatRef({ kind: 'conversation', platform: 'slack', workspaceId: s.teamId, conversationId: channel }), ts)
+    const out: Changed = { newest: new Map(), threads: new Map() }
+    for (const { channel, ts, root } of await changedSinceRaw(this.web, this.o.userToken, since)) {
+      const ref = messageRef(s.teamId, channel, ts)
+      if (ref === null) continue
+      const conversation = formatRef({ kind: 'conversation', platform: 'slack', workspaceId: s.teamId, conversationId: channel })
+      const seen = out.newest.get(conversation)
+      if (seen === undefined || compareMessageIds('slack', ts, seen) > 0) out.newest.set(conversation, ts)
+      const thread = root === undefined ? null : messageRef(s.teamId, channel, root)
+      if (thread !== null) out.threads.set(thread, [...(out.threads.get(thread) ?? []), ref])
     }
     return out
   }
@@ -276,16 +281,6 @@ export class SlackAdapter implements Adapter {
   async *replies(thread: string, opts: { oldest?: string; limit: number }): AsyncIterable<ChatMessage> {
     const { channel, ts } = this.message(thread)
     yield* this.normalizeAll(channel, await repliesRaw(this.web, this.o.userToken, channel, ts, opts))
-  }
-
-  /**
-   * Catch-up for one conversation (7.5 steps 3-4): messages after `oldest` and
-   * the new replies under returned roots whose `latest_reply` is newer, oldest
-   * first. Not in the Adapter contract: ChatMessage has no `latest_reply`.
-   */
-  async *catchUp(conversation: string, oldest: string, limit: number): AsyncIterable<ChatMessage> {
-    const channel = this.channelOf(conversation)
-    yield* this.normalizeAll(channel, await catchUpRaw(this.web, this.o.userToken, channel, oldest, limit))
   }
 
   async getMessage(ref: string): Promise<ChatMessage | null> {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ThreadRow } from '../store/repo-api.ts'
-import { answeredInCatchup, messageIdAt, messageIdMs, planCatchup } from './catchup.ts'
+import { answeredInCatchup, messageIdAt, messageIdMs, planCatchup, planNamedThreads } from './catchup.ts'
 import type { ChatMessage, ConversationKind } from './types.ts'
 
 const WS = 'slack:T0123ABCD'
@@ -47,6 +47,25 @@ describe('planCatchup (7.5 steps 3-4)', () => {
     expect(plan.filter((r) => r.kind === 'replies')).toEqual([
       { kind: 'replies', thread: `${CHAN}/1600000000.000100`, conversation: CHAN, oldest: snap },
     ])
+  })
+})
+
+describe('planNamedThreads (7.5 step 4)', () => {
+  const kinds = new Map<string, ConversationKind>([[CHAN, 'channel'], [DM, 'dm'], [SELF_DM, 'self_dm']])
+  const plan = (threads: Array<[string, string[]]>, stored: string[] = []) => planNamedThreads({
+    platform: 'slack', threads: new Map(threads), kinds, isStored: (r) => stored.includes(r), since: NOW,
+  })
+
+  test('DMs first, then the newest reply; from `since`; a stored reply is no reason, one of two is', () => {
+    const root = (c: string, n: number) => `${c}/160000000${n}.000100`
+    const at = (c: string, n: number) => `${c}/170000000${n}.000100`
+    const got = plan([
+      [root(CHAN, 1), [at(CHAN, 1)]], [root(CHAN, 2), [at(CHAN, 2), at(CHAN, 3)]], [root(CHAN, 3), [at(CHAN, 9)]],
+      [root(DM, 1), [at(DM, 0)]], [root(SELF_DM, 1), [at(SELF_DM, 1)]], [root(GDM, 1), [at(GDM, 1)]],
+    ], [at(CHAN, 3), at(CHAN, 9)])
+    expect(got).toEqual([root(DM, 1), root(CHAN, 2), root(CHAN, 1)].map((thread) => ({
+      kind: 'replies', thread, conversation: thread.split('/').slice(0, 2).join('/'), oldest: messageIdAt('slack', NOW),
+    })))
   })
 })
 

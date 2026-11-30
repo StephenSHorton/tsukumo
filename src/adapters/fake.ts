@@ -6,7 +6,7 @@
 // No timers: everything is driven by the test.
 
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
-import type { Adapter, AdapterContext, DraftPlacement, DraftRequest, PostRequest } from './adapter.ts'
+import type { Adapter, AdapterContext, Changed, DraftPlacement, DraftRequest, PostRequest } from './adapter.ts'
 import { Invalid, Unknown } from './adapter.ts'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
 
@@ -69,17 +69,17 @@ export class FakeAdapter implements Adapter {
   }
 
   /** Search's answer (7.5 step 3); until scripted the fake has no search, as Discord. */
-  changedSince?: (since: number) => Promise<Map<string, string>>
+  changedSince?: (since: number) => Promise<Changed>
   /** Every `since` changedSince was asked for. */
   readonly searches: number[] = []
 
-  /** Gives the fake a search: conversation ref → newest message id, or a throw. */
-  scriptSearch(answer: (since: number, n: number) => Map<string, string> | Error): void {
+  /** Gives the fake a search: conversation ref → newest message id (with no threads), a whole answer, or a throw. */
+  scriptSearch(answer: (since: number, n: number) => Map<string, string> | Changed | Error): void {
     this.changedSince = async (since) => {
       this.searches.push(since)
       const a = answer(since, this.searches.length)
       if (a instanceof Error) throw a
-      return a
+      return a instanceof Map ? { newest: a, threads: new Map() } : a
     }
   }
 

@@ -53,6 +53,8 @@ export interface ChatMessage {
   /** Root message ref when this is a reply (or the root itself has replies). */
   thread?: string
   isThreadRoot: boolean
+  /** On a thread root read from history: message id of its newest reply (Slack `latest_reply`). Not stored. */
+  latestReply?: string
   authorId: string
   authorName: string
   /** authorId == self. Adapters set only this; the engine assigns AuthorKind (agent vs person) after the post mutex (6.1). */

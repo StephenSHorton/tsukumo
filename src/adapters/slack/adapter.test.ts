@@ -347,21 +347,14 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(await collect(adapter.replies(msgRef(CHANNEL, '1700000009.000100'), { oldest: '1700000050.000000', limit: 3 }))).toEqual([])
   })
 
-  test('catchUp adds replies under roots whose latest_reply is newer, merged in ts order', async () => {
-    const oldest = '1700000100.000000'
-    const { adapter, api } = await started((a) => a
-      .on('conversations.history', { ok: true, messages: [
-        { ts: '1700000300.000000', user: OTHER, text: 'top' },
-        { ts: '1700000200.000000', thread_ts: '1700000200.000000', latest_reply: '1700000400.000000', user: OTHER, text: 'new root' },
-      ] })
-      .on('conversations.replies', { ok: true, messages: [
-        { ts: '1700000200.000000', thread_ts: '1700000200.000000', user: OTHER, text: 'new root' },
-        { ts: '1700000250.000000', thread_ts: '1700000200.000000', user: OTHER, text: `<@${SELF}> reply` },
-        { ts: '1700000400.000000', thread_ts: '1700000200.000000', user: SELF, text: 'late reply' },
-      ] }))
-    const msgs = await collect(adapter.catchUp(conv(CHANNEL), oldest, 200))
-    expect(msgs.map((m) => m.text)).toEqual(['new root', `<@${SELF}> reply`, 'top', 'late reply'])
-    expect(api.callsTo('conversations.replies')[0]?.params).toMatchObject({ ts: '1700000200.000000', oldest })
+  test('a root read from history carries its newest reply (latestReply); anything else does not', async () => {
+    const { adapter } = await started((a) => a.on('conversations.history', { ok: true, messages: [
+      { ts: '1700000400.000000', user: OTHER, text: 'bad', thread_ts: '1700000400.000000', latest_reply: 'x/../y' },
+      { ts: '1700000300.000000', user: OTHER, text: 'plain', latest_reply: '1700000500.000000' },
+      { ts: '1700000200.000000', thread_ts: '1700000200.000000', latest_reply: '1700000450.000000', user: OTHER, text: 'root' },
+    ] }))
+    const msgs = await collect(adapter.history(conv(CHANNEL), { oldest: '1700000100.000000', limit: 10 }))
+    expect(msgs.map((m) => m.latestReply)).toEqual(['1700000450.000000', undefined, undefined])
   })
 
   const ownPostHistory = (p: Record<string, string>) => ({ ok: true, messages: (p.channel === DM
@@ -442,21 +435,6 @@ describe('reads and catch-up (6.2, 7.5)', () => {
     expect(asked).toHaveLength(10)
   })
 
-  test('catchUp cut at limit keeps no reply newer than the last top-level message read', async () => {
-    const { adapter } = await started((a) => a
-      .on('conversations.history', { ok: true, messages: [
-        { ts: '1700000350.000000', user: OTHER, text: 'unread top' },
-        { ts: '1700000300.000000', user: OTHER, text: 'top' },
-        { ts: '1700000200.000000', thread_ts: '1700000200.000000', latest_reply: '1700000400.000000', user: OTHER, text: 'root' },
-      ] })
-      .on('conversations.replies', { ok: true, messages: [
-        { ts: '1700000250.000000', thread_ts: '1700000200.000000', user: OTHER, text: 'early reply' },
-        { ts: '1700000400.000000', thread_ts: '1700000200.000000', user: OTHER, text: 'late reply' },
-      ] }))
-    const msgs = await collect(adapter.catchUp(conv(CHANNEL), '1700000100.000000', 2))
-    expect(msgs.map((m) => m.text)).toEqual(['root', 'early reply', 'top'])
-  })
-
   test('reads resolve a C id with conversations.info (a private channel can have a C id)', async () => {
     const { adapter } = await started((a) => a
       .on('users.conversations', { ok: true, channels: [] })
@@ -521,7 +499,8 @@ describe('changedSince: search.messages for catch-up (7.5 step 3)', () => {
   test('channel → newest ts after `since`, stopping at the first older match; query names the UTC day two days before', async () => {
     const { adapter, api } = await started((a) => a.on('search.messages', fixture('search-messages')))
     const changed = await adapter.changedSince(SINCE)
-    expect(changed).toEqual(new Map([[conv(DM), '1700000500.000200'], [conv(CHANNEL), '1700000400.000100']]))
+    expect(changed.newest).toEqual(new Map([[conv(DM), '1700000500.000200'], [conv(CHANNEL), '1700000400.000100']]))
+    expect(changed.threads).toEqual(new Map())
     expect(api.callsTo('search.messages')[0]?.params).toMatchObject({ query: 'after:2023-11-12', sort: 'timestamp', sort_dir: 'desc', count: '100', page: '1' })
     expect(api.count('search.messages')).toBe(1)
   })
@@ -532,7 +511,7 @@ describe('changedSince: search.messages for catch-up (7.5 step 3)', () => {
     const { adapter, api } = await started((a) => a.on('search.messages', (p) => (p.page === '2'
       ? { ok: true, messages: { paging: { count: 100, page: 2, pages: 2 }, matches: [{ ...one, channel: { id: PRIVATE }, ts: '1700000360.000000' }] } }
       : full(Number(p.page)))))
-    expect(await adapter.changedSince(SINCE)).toEqual(new Map([[conv(CHANNEL), '1700000400.000100'], [conv(PRIVATE), '1700000360.000000']]))
+    expect((await adapter.changedSince(SINCE)).newest).toEqual(new Map([[conv(CHANNEL), '1700000400.000100'], [conv(PRIVATE), '1700000360.000000']]))
     expect(api.count('search.messages')).toBe(2)
     const { adapter: busy } = await started((a) => a.on('search.messages', (p) => full(Number(p.page))))
     expect(await busy.changedSince(SINCE).catch((e: Error) => e.message)).toContain('more than 20 pages')
@@ -547,8 +526,29 @@ describe('changedSince: search.messages for catch-up (7.5 step 3)', () => {
         matches: [p.page === '1' ? { ...one, ts: '1700000400.000100' } : { ...one, channel: { id: PRIVATE }, ts: '1700000360.000000' }],
       },
     })))
-    expect([...(await adapter.changedSince(SINCE)).keys()]).toEqual([conv(CHANNEL), conv(PRIVATE)])
+    expect([...(await adapter.changedSince(SINCE)).newest.keys()]).toEqual([conv(CHANNEL), conv(PRIVATE)])
     expect(api.count('search.messages')).toBe(2)
+  })
+
+  test('7.5 step 4: threads come from the permalink\'s thread_ts; the channel never does; a bad, missing or own id names none', async () => {
+    const one = (fixture('search-messages').messages as { matches: Record<string, unknown>[] }).matches[1]!
+    const link = (query: string, channel = CHANNEL) => `https://example.invalid/archives/${channel}/p1700000400000100${query}`
+    const match = (ts: string, permalink?: unknown) => ({ ...one, ts, permalink })
+    const ROOT = '1690000000.000100'
+    const { adapter } = await started((a) => a.on('search.messages', { ok: true, messages: { paging: { count: 100, page: 1, pages: 1 }, matches: [
+      match('1700000490.000100', link(`?thread_ts=${ROOT}&cid=${PRIVATE}`, PRIVATE)),
+      match('1700000480.000100', link('?thread_ts=1700000480.000100')),
+      match('1700000470.000100', link('?thread_ts=1690000000.000100/../x')),
+      match('1700000460.000100', 'not a url'),
+      match('1700000450.000100', undefined),
+      match('1700000440.000100', link(`?thread_ts=${ROOT}`)),
+      match('1700000430.000100', link(`#thread_ts=${ROOT}`)),
+      match('1700000300.000100', link(`?thread_ts=${ROOT}`)),
+    ] } }))
+    expect(await adapter.changedSince(SINCE)).toEqual({
+      newest: new Map([[conv(CHANNEL), '1700000490.000100']]),
+      threads: new Map([[msgRef(CHANNEL, ROOT), [msgRef(CHANNEL, '1700000490.000100'), msgRef(CHANNEL, '1700000440.000100')]]]),
+    })
   })
 
   test('Slack refusing search throws, so catch-up falls back to every conversation', async () => {
