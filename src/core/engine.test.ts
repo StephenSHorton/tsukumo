@@ -104,10 +104,30 @@ describe('adapter start failures (4.3)', () => {
     await h.engine.stop()
     h.repo.close()
     // The Keychain did not answer at login: no adapter at all for the stored workspace.
-    h = harness({ dir, noAdapter: true })
+    h = harness({ dir, noAdapter: true, retried: 'all' })
     await h.start()
     const s = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(s.accounts).toMatchObject([{ workspace: WS, state: 'down', detail: expect.stringContaining('tokens') }])
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('a stored workspace the router will not look for again is not shown down for ever (4.3)', async () => {
+    const dir = h.dir
+    await h.live(msg(DM, 1))
+    await h.engine.stop()
+    h.repo.close()
+    // A token gone, or the workspace no longer in the store: nobody reads it again.
+    for (const retried of [new Set<string>(), new Set(['slack:T0999ZZZZ'])]) {
+      h = harness({ dir, noAdapter: true, retried })
+      await h.start()
+      const s = await h.data({ op: 'status', sessionId: ASSISTANT })
+      expect(s.accounts).toEqual([])
+      await h.engine.stop()
+      h.repo.close()
+    }
+    h = harness({ dir, noAdapter: true, retried: new Set([WS]) })
+    await h.start()
+    expect((await h.data({ op: 'status', sessionId: ASSISTANT })).accounts).toMatchObject([{ workspace: WS, state: 'down' }])
     rmSync(dir, { recursive: true, force: true })
   })
 

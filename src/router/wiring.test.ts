@@ -11,9 +11,10 @@ import type { Account, ChatMessage, Conversation } from '../core/types.ts'
 import { request } from '../ipc/client.ts'
 import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
 import { envTokenStore, keychainTokenStore, securityRunner, type TokenStore } from '../secrets.ts'
+import { openRepo } from '../store/repo.ts'
 import { runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
-import { createRouterDeps, loadSlackAdapters, watchForWorkspaces } from './wiring.ts'
+import { createRouterDeps, loadSlackAdapters, loadSlackWorkspaces, watchForWorkspaces, type LoadedWorkspaces } from './wiring.ts'
 
 const WS = 'slack:T0123ABCD'
 const DM = `${WS}/D0456EFGH`
@@ -47,7 +48,7 @@ function dmFromAlice(): ChatMessage {
   }
 }
 
-async function start(adapters: () => Promise<Adapter[]>): Promise<RunningRouter> {
+async function start(adapters: () => Promise<Adapter[] | LoadedWorkspaces>): Promise<RunningRouter> {
   const { log } = memoryLog()
   const r = await runRouter({
     home: t.home, log,
@@ -187,6 +188,34 @@ describe('loadSlackAdapters (9.1)', () => {
     expect(lines.join('')).not.toContain('made-up')
   })
 
+  test('only a workspace the watcher will read again is looked for: not one missing a token (4.3)', async () => {
+    t = tempHome()
+    const env = join(t.home, '.env')
+    writeFileSync(env, 'SLACK_APP_TOKEN_T0123ABCD=xapp-made-up-1\nSLACK_USER_TOKEN_T0123ABCD=xoxp-made-up-1\nSLACK_USER_TOKEN_T0456EFGH=xoxp-made-up-2\n', { mode: 0o600 })
+    expect((await loadSlackWorkspaces(envTokenStore(t.home), memoryLog().log)).retried).toEqual(new Set())
+    // Only the one missing a token: setup is what it needs, not a wait.
+    writeFileSync(env, 'SLACK_USER_TOKEN_T0456EFGH=xoxp-made-up-2\n', { mode: 0o600 })
+    expect((await loadSlackWorkspaces(envTokenStore(t.home), memoryLog().log)).retried).toEqual(new Set())
+    // Nothing listed: the list itself may be what went unread.
+    writeFileSync(env, '', { mode: 0o600 })
+    expect((await loadSlackWorkspaces(envTokenStore(t.home), memoryLog().log)).retried).toBe('all')
+  })
+
+  test('a stored workspace nobody reads again is not shown down beside one that is up, so Slack reads connected (4.3)', async () => {
+    t = tempHome()
+    const old = openRepo(join(t.home, 'state.db'))
+    old.accounts.upsert({ platform: 'slack', workspace: 'slack:T0456EFGH', workspaceName: 'Gone Co', selfUserId: 'U0222SELF', connectedAt: 1, lastEventAt: null })
+    old.close()
+    const slack = fakeSlack()
+    await start(async () => ({ adapters: [slack], retried: new Set<string>() }))
+    let status = await op({ op: 'status', sessionId: SID })
+    for (let i = 0; i < 100 && status.data.accounts.some((a: { state: string }) => a.state === 'connecting'); i++) {
+      await Bun.sleep(20)
+      status = await op({ op: 'status', sessionId: SID })
+    }
+    expect(status.data.accounts.map((a: { workspace: string; state: string }) => [a.workspace, a.state])).toEqual([[WS, 'up']])
+  })
+
   test('no workspace configured: no adapters and a warning', async () => {
     t = tempHome()
     const { log, lines } = memoryLog()
@@ -225,6 +254,13 @@ describe('loadSlackAdapters when the Keychain asks and nobody answers (4.3 No to
     expect(asked).toEqual(['slack-user-token:T0123ABCD'])
     expect(lines.filter((l) => l.includes('did not answer in time; this workspace waits'))).toHaveLength(2)
     expect(lines.join('')).not.toContain('bun run setup')
+  })
+
+  test('a workspace whose read ran out of time is looked for again', async () => {
+    const { store } = keychain((a) => (a.endsWith('T0123ABCD') ? 'now' : 'stuck'))
+    const got = await loadSlackWorkspaces(store, memoryLog().log, 1_500)
+    expect(got.adapters).toHaveLength(1)
+    expect(got.retried).toEqual(new Set(['slack:T0456EFGH']))
   })
 
   test('the limit is on every read: the list and the app token too', async () => {

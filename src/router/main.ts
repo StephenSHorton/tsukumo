@@ -11,7 +11,7 @@ import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } fr
 import { startRouterServer } from './server.ts'
 import { acquireLock, endSilentRouter, pidExists, sameRouter, type AcquireResult } from './singleton.ts'
 import { killQuiet, takeOver, type StatusProbe, type TakeoverOptions } from './takeover.ts'
-import { createRouterDeps, loadSlackAdapters, watchForWorkspaces, type RouterDeps } from './wiring.ts'
+import { createRouterDeps, loadSlackWorkspaces, watchForWorkspaces, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
 
@@ -216,9 +216,10 @@ export async function runSlackRouter(o: {
     deps: () => createRouterDeps({
       home: o.home, version: ROUTER_VERSION, log: o.log,
       loadAdapters: async () => {
-        const adapters = await loadSlackAdapters(o.tokens, o.log)
-        loaded = adapters.length
-        return adapters
+        const got = await loadSlackWorkspaces(o.tokens, o.log)
+        loaded = got.adapters.length
+        // Only a service has the token watcher; an on-demand router looks at nothing again.
+        return o.service ? got : got.adapters
       },
     }),
   })

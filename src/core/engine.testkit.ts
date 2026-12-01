@@ -80,7 +80,7 @@ export const PERSON = { secret: 'test-secret', via: 'pane' } as const
 let eventSeq = 0
 
 /** `noAdapter`: the router started with none, as when the token store did not answer at login. */
-export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?: boolean } = {}): Harness {
+export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?: boolean; retried?: ReadonlySet<string> | 'all' } = {}): Harness {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'tsk-core-'))
   const clock = { t: T0 }
   const repo = openRepo(join(dir, 'state.db'), { now: () => clock.t })
@@ -92,7 +92,7 @@ export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?:
   const h: Harness = {
     dir, repo, adapter, clock, events, sleeps, logs, timer: null,
     engine: createEngine({
-      repo, adapters: opts.noAdapter ? [] : [adapter], now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
+      repo, adapters: opts.noAdapter ? [] : [adapter], retried: opts.retried, now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
       schedule: (fn, ms) => {
         const entry = { fn, at: clock.t + ms }
         h.timer = entry

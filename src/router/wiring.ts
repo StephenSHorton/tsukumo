@@ -49,18 +49,38 @@ async function readTokens(store: TokenStore, teamId: string, signal?: AbortSigna
 /** All of start-up's token reads together: with a hand-over (about 30 s at most, 4.6) still below the 90 s deploy waits for an answer (10.4). */
 const LOAD_MS = 45_000
 
+/** What start-up loaded, and which stored workspaces watchForWorkspaces will look for again (EngineDeps.retried). */
+export interface LoadedWorkspaces {
+  adapters: Adapter[]
+  retried: ReadonlySet<string> | 'all'
+}
+
 /**
  * One Slack adapter per stored workspace; a workspace missing a token is logged
  * and skipped. The router answers 503 meanwhile, so after `withinMs` the reads
  * end and what is left is for watchForWorkspaces.
  */
 export async function loadSlackAdapters(store: TokenStore, log: Logger, withinMs: number = LOAD_MS): Promise<Adapter[]> {
+  return (await loadSlackWorkspaces(store, log, withinMs)).adapters
+}
+
+/**
+ * loadSlackAdapters, also saying which stored workspaces the token watcher
+ * will look for again: with no workspace listed, any (`all`: the list itself
+ * may be what went unread); else those listed whose reads ran out of time. A
+ * workspace missing a token, or no longer listed, is not looked for: it needs
+ * setup, so its stored row is not shown down for ever.
+ */
+export async function loadSlackWorkspaces(store: TokenStore, log: Logger, withinMs: number = LOAD_MS): Promise<LoadedWorkspaces> {
   const signal = AbortSignal.timeout(withinMs)
   const adapters: Adapter[] = []
-  for (const teamId of await store.slackTeams(signal)) {
+  const late = new Set<string>()
+  const listed = await store.slackTeams(signal)
+  for (const teamId of listed) {
     const tokens = await readTokens(store, teamId, signal)
     if (!tokens && signal.aborted) {
       log('warn', 'the token store did not answer in time; this workspace waits', { teamId, store: store.backend })
+      late.add(`slack:${teamId}`)
       continue
     }
     if (!tokens) {
@@ -71,7 +91,8 @@ export async function loadSlackAdapters(store: TokenStore, log: Logger, withinMs
   }
   if (adapters.length === 0 && signal.aborted) log('warn', 'no Slack workspace loaded: the token store did not answer in time', { store: store.backend })
   else if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
-  return adapters
+  // An empty list may be one the store did not give (locked at login): the watcher looks for any.
+  return { adapters, retried: listed.length === 0 ? 'all' : late }
 }
 
 /** Workspaces whose two tokens are stored; asks nobody for access. */
@@ -171,8 +192,8 @@ export interface WiringOptions {
   home: string
   version: string
   log: Logger
-  /** The adapters to run: the Slack ones from the token store, or fakes in tests. */
-  loadAdapters: () => Promise<Adapter[]>
+  /** The adapters to run: the Slack ones from the token store, or fakes in tests; with what is looked for again (none when only adapters). */
+  loadAdapters: () => Promise<Adapter[] | LoadedWorkspaces>
   now?: () => number
 }
 
@@ -180,8 +201,11 @@ export function createRouterDeps(opts: WiringOptions): RouterDeps {
   const now = opts.now ?? Date.now
   const repo = openRepo(join(opts.home, 'state.db'), { now, buildLabel: deployedSha(opts.home)?.slice(0, 7) ?? 'dev' })
   return {
-    engine: engineAfterLoad(async () =>
-      createEngine({ repo, adapters: await opts.loadAdapters(), version: opts.version, now, log: opts.log })),
+    engine: engineAfterLoad(async () => {
+      const loaded = await opts.loadAdapters()
+      const { adapters, retried } = Array.isArray(loaded) ? { adapters: loaded, retried: undefined } : loaded
+      return createEngine({ repo, adapters, retried, version: opts.version, now, log: opts.log })
+    }),
     secrets: repoSessionSecrets(repo, now),
     prune: () => void repo.prune(now()),
     close: () => repo.close(),

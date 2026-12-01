@@ -39,6 +39,14 @@ export interface EngineDeps {
   schedule?: (fn: () => void, ms: number) => () => void
   /** Waits between post retries and own-post lookups (7.4). */
   sleep?: (ms: number) => Promise<void>
+  /**
+   * Stored workspaces with no adapter that the router will read the token
+   * store for again (4.3 No tokens yet): `all` when it read none, else the
+   * ones whose read ran out of time. Only these show `down`; any other stored
+   * row without an adapter (a token gone, a workspace no longer in the store,
+   * a router nobody restarts) is not shown. Default: none.
+   */
+  retried?: ReadonlySet<string> | 'all'
 }
 
 export interface CoreEngine extends Engine {
@@ -138,6 +146,7 @@ class CoreEngineImpl implements CoreEngine {
   private readonly desk: DraftDesk
 
   private readonly pending: Adapter[]
+  private readonly retried: ReadonlySet<string> | 'all'
   private readonly adapters = new Map<string, Adapter>()
   private readonly failedStarts = new Map<Adapter, FailedStart>()
   /** Watermarks taken before any adapter connected (7.5 step 1). */
@@ -189,6 +198,7 @@ class CoreEngineImpl implements CoreEngine {
     this.sleep = deps.sleep ?? ((ms) => Bun.sleep(ms))
     this.version = deps.version ?? '0.0.0'
     this.pending = [...deps.adapters]
+    this.retried = deps.retried ?? new Set()
     this.stopSignal = new Promise((r) => (this.signalStop = r))
     // Not pumped inside the move: its caller may still be moving the items around it.
     this.inbox = new Inbox(this.repo, this.now, () => this.track(Promise.resolve().then(() => this.pump())))
@@ -1584,14 +1594,17 @@ class CoreEngineImpl implements CoreEngine {
    * is `down` (retrying) or `disabled` (not retried); before start the adapter
    * cannot say its workspace, so the stored rows stand in for it. One with no
    * adapter at all after start had its tokens go unread (a locked Keychain at
-   * login, 4.3): `down` while the router looks again, never "no account".
+   * login, 4.3): `down` while the router looks again, never "no account", but
+   * only while it really looks again (`retried`); otherwise it is not shown.
    */
   private notStartedAccounts(): RouterStatus['accounts'] {
     return this.repo.accounts.list().flatMap(({ connectedAt: _c, lastEventAt: _l, ...account }): RouterStatus['accounts'] => {
       if (this.adapters.has(account.workspace)) return []
       const failed = [...this.failedStarts].find(([a]) => a.platform === account.platform)?.[1]
       if (failed) return [{ ...account, state: failed.retryAt === null ? 'disabled' as const : 'down' as const, detail: failed.detail }]
-      return [this.started ? { ...account, state: 'down' as const, detail: 'its tokens could not be read yet; trying again' } : { ...account, state: 'connecting' as const }]
+      if (!this.started) return [{ ...account, state: 'connecting' as const }]
+      const looked = this.retried === 'all' || this.retried.has(account.workspace)
+      return looked ? [{ ...account, state: 'down' as const, detail: 'its tokens could not be read yet; trying again' }] : []
     })
   }
 
