@@ -137,6 +137,24 @@ describe('the assistant files (10.4 step 7)', () => {
     expect(said.at(-1)).toContain('was not updated')
   })
 
+  test('a temp file a killed deploy left is cleared, not a block: the file is updated, with one backup', async () => {
+    wrote(rendered(V1))
+    recordFile(home, 'CLAUDE.md', rendered(V1), 'Sam')
+    writeFileSync(`${mine}.tsukumo-new`, 'half written')
+    await update()
+    expect(read()).toBe(rendered(V2, 'Sam'))
+    expect(existsSync(`${mine}.tsukumo-new`)).toBe(false)
+    expect(backups()).toHaveLength(1)
+  })
+
+  test('a failed try leaves no backup behind', async () => {
+    wrote(rendered(V1))
+    recordFile(home, 'CLAUDE.md', rendered(V1), 'Sam')
+    await update({ now: () => { wrote('mine now\n'); return 1_700_000_000_000 } })
+    expect(said.join()).toContain('it changed while deploy ran')
+    expect(backups()).toEqual([])
+  })
+
   test('renderedName: one name everywhere, and exactly', () => {
     expect(renderedName(V1, rendered(V1), home)).toBe('Sam $& (x)')
     expect(renderedName(V1, `# A\nB in ${home}\n`, home)).toBeNull()

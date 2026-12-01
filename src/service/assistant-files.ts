@@ -134,21 +134,30 @@ async function adopt(d: UpdateDeps, templatePath: string, text: string): Promise
   return undefined
 }
 
-/** Backs `path` up and puts `next` in its place in one rename, if it still reads `text`. */
+/**
+ * Backs `path` up and puts `next` in its place in one rename, if it still reads
+ * `text`. Deploy holds its lock while it writes (lockDeploy), so a temp file
+ * found here is one a killed deploy left: it goes. A failed try leaves neither
+ * a temp file nor a backup behind.
+ */
 function replaceFile(d: UpdateDeps, path: string, text: string, next: string, mode: number): string {
   const dir = join(appPaths(d.home).backups, 'assistant')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const backup = join(dir, `${basename(path)}-${fileTime(d.now())}`)
-  copyFileSync(path, backup, constants.COPYFILE_EXCL)
-  chmodSync(backup, 0o600)
   const tmp = `${path}.tsukumo-new`
+  rmSync(tmp, { force: true })
+  let isBackedUp = false
   try {
     writeFileSync(tmp, next, { mode, flag: 'wx' })
     chmodSync(tmp, mode)
+    copyFileSync(path, backup, constants.COPYFILE_EXCL)
+    isBackedUp = true
+    chmodSync(backup, 0o600)
     if (readFileSync(path, 'utf8') !== text || readFileSync(backup, 'utf8') !== text) throw new Error('it changed while deploy ran')
     renameSync(tmp, path)
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') rmSync(tmp, { force: true })
+    rmSync(tmp, { force: true })
+    if (isBackedUp) rmSync(backup, { force: true })
     throw err
   }
   return backup
