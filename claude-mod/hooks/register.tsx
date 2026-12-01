@@ -221,11 +221,14 @@ async function clearAssistantState($: EngineInterface) {
   await update($, inboxAtom, () => [])
   // An appended wake is requeued for the new holder (4.3): this session must neither finish nor answer it.
   const appended = await read($, appendedAtom)
-  if (appended) {
-    await update($, appendedAtom, () => null)
-    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: APPENDED_MOVED_TEXT }] } })
-  }
+  await update($, appendedAtom, () => null)
   await setRole($, false)
+  if (!appended) return
+  try {
+    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: APPENDED_MOVED_TEXT }] } })
+  } catch (err) {
+    debug($, `could not say the appended wake moved: ${errText(err)}`)
+  }
 }
 
 /** The role's instructions come and go with it (8.4). */
@@ -855,7 +858,7 @@ async function withRoleFile($: EngineInterface, context: PromptContextResult): P
   for (const file of assistantFiles(assistantDir, dir)) {
     const text = await readOrNull($, file)
     if (text === null) continue
-    const added = roleFile(file, text)
+    const added = roleFile(file, text, await tsukumoHome($, (await $.env.get('HOME')) ?? ''))
     return holdsFile(files, added) ? context : { ...context, instructionFiles: [...files, added] }
   }
   debug($, 'no instructions found for the assistant role')

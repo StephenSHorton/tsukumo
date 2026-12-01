@@ -420,7 +420,7 @@ export function oweRead(repo: Repo, platform: Platform, msg: Pick<ChatMessage, '
  * its mark by every run until one read succeeds, or OWED_THREAD_TRIES runs
  * have failed. The search bound never waits on them.
  */
-type OwedThreads = Record<string, { oldest: string; tries: number }>
+type OwedThreads = Record<string, { oldest: string; tries: number; owes?: number }>
 const owedThreadsKey = (workspace: string): string => `catchup.owedThreads:${workspace}`
 
 export function readOwedThreads(repo: Repo, workspace: string): OwedThreads {
@@ -435,7 +435,8 @@ function writeOwedThreads(repo: Repo, workspace: string, owed: OwedThreads): voi
 function oweThread(repo: Repo, platform: Platform, workspace: string, thread: string, oldest: string): void {
   const owed = readOwedThreads(repo, workspace)
   const had = owed[thread]
-  owed[thread] = { oldest: had === undefined ? oldest : earlier(platform, had.oldest, oldest), tries: had?.tries ?? 0 }
+  // `owes` counts each owing, so a read already running when one more comes does not clear it.
+  owed[thread] = { oldest: had === undefined ? oldest : earlier(platform, had.oldest, oldest), tries: had?.tries ?? 0, owes: (had?.owes ?? 0) + 1 }
   writeOwedThreads(repo, workspace, owed)
 }
 
@@ -596,6 +597,8 @@ class CatchupRun {
   readonly threadsLeft = new Set<string>()
   /** Thread reads that failed here: owed to the next runs, not to the search bound. */
   private readonly threadsFailed = new Set<string>()
+  /** Threads given up here after OWED_THREAD_TRIES runs: not read again. */
+  private readonly threadsGivenUp = new Set<string>()
   private threadsRead = 0
   private done = 0
   private total = 0
@@ -654,24 +657,25 @@ class CatchupRun {
     this.leave(plan.slice(now.length))
     io.progress(ws, this.done, this.total)
     for (const thread of now) {
+      const owesAtStart = readOwedThreads(io.repo, ws)[thread.thread]?.owes
       const r = await untilDone(io, 'thread', () => runRead(io, adapter, thread))
       if (r.outcome === 'stopped') return true
       if (r.outcome === 'auth') return refused(io, ws) === 'ended'
       if (r.outcome === 'done') this.readIn.add(thread.conversation)
       if (r.outcome === 'failed') this.oweFailed(thread)
       else {
-        this.settle(thread.thread)
+        this.settle(thread.thread, owesAtStart)
         io.progress(ws, ++this.done, this.total)
       }
     }
     return false
   }
 
-  /** Read, or nothing left to read there (gone, not a member): owed no more. */
-  private settle(thread: string): void {
+  /** Read, or nothing left to read there (gone, not a member): owed no more, unless one more was owed while it was read. */
+  private settle(thread: string, owesAtStart: number | undefined): void {
     const ws = this.adapter.account.workspace
     const owed = readOwedThreads(this.io.repo, ws)
-    if (owed[thread] === undefined) return
+    if (owed[thread] === undefined || owed[thread].owes !== owesAtStart) return
     delete owed[thread]
     writeOwedThreads(this.io.repo, ws, owed)
   }
@@ -686,11 +690,12 @@ class CatchupRun {
     if (tries >= OWED_THREAD_TRIES) {
       delete owed[read.thread]
       io.log('warn', 'catch-up gave up a thread after repeated failed reads', { tries })
+      this.threadsGivenUp.add(read.thread)
     } else {
-      owed[read.thread] = { oldest: had === undefined ? read.oldest : earlier(adapter.platform, had.oldest, read.oldest), tries }
+      owed[read.thread] = { oldest: had === undefined ? read.oldest : earlier(adapter.platform, had.oldest, read.oldest), tries, ...(had?.owes !== undefined && { owes: had.owes }) }
+      this.threadsFailed.add(read.thread)
     }
     writeOwedThreads(io.repo, ws, owed)
-    this.threadsFailed.add(read.thread)
     this.sayFailed()
   }
 
@@ -704,7 +709,9 @@ class CatchupRun {
   private sayFailed(): void {
     const count = (n: number, what: string): string[] => (n === 0 ? [] : [`${n} ${what}${n === 1 ? '' : 's'}`])
     const what = [...count(this.failedIn.size, 'conversation'), ...count(this.threadsLeft.size + this.threadsFailed.size, 'thread')].join(' and ')
-    this.io.failed(this.adapter.account.workspace, `could not read ${what}; they are read again on the next reconnect or restart`)
+    const again = what === '' ? [] : [`could not read ${what}; they are read again on the next reconnect or restart`]
+    const gone = count(this.threadsGivenUp.size, 'thread').map((n) => `gave up ${n} after ${OWED_THREAD_TRIES} failed runs; replies there may be missed`)
+    this.io.failed(this.adapter.account.workspace, [...again, ...gone].join('; '))
   }
 }
 

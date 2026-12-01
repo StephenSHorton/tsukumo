@@ -1092,6 +1092,11 @@ describe('the band of the assistant session (U14)', () => {
     expect(narrow.join(' ')).toContain('draft for A rather long')
     expect(narrow).toContain('· 3 waiting')
     expect(narrow).not.toContain('· 1 warning')
+    // Too narrow for the waiting count: nothing less needed shows in its place.
+    const narrower = await at(60)
+    expect(narrower.join(' ')).toContain('draft for A rather long')
+    expect(narrower).not.toContain('· 3 waiting')
+    expect(narrower).not.toContain('· paused')
     // ❖ Slack, the parts with their gaps, and ☰.
     expect(narrow.join(' ').length + 4).toBeLessThanOrEqual(70)
   })
@@ -1100,7 +1105,8 @@ describe('the band of the assistant session (U14)', () => {
     const parts = [{ width: 10, rank: 0, el: 'a' }, { width: 5, rank: 2, el: 'b' }, { width: 8, rank: 1, el: 'c' }]
     expect(fitParts(parts, 30)).toEqual(['a', 'b', 'c'])
     expect(fitParts(parts, 19)).toEqual(['a', 'c'])
-    expect(fitParts(parts, 15)).toEqual(['a', 'b'])
+    // b is less needed than c, which does not fit: b is not shown either.
+    expect(fitParts(parts, 15)).toEqual(['a'])
     expect(fitParts(parts, 4)).toEqual([])
   })
 
@@ -1516,10 +1522,10 @@ describe("the role's instructions (U16)", () => {
   test("without setup's copy, the deployed template stands in, with its slots filled", async ($, on) => {
     beneath(on)
     const template = `${HOME}/projects/tsukumo/templates/assistant/CLAUDE.md`
-    const w = world(on, { files: { [template]: "# {{NAME}}'s chat assistant" }, attach: { chunks: [HELLO], hold: NEVER } })
+    const w = world(on, { files: { [template]: "# {{NAME}}'s chat assistant\nNever read {{TSUKUMO_HOME}}/.env" }, attach: { chunks: [HELLO], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
-    expect(await contextOf($)).toEqual([OWN, { path: template, kind: 'local', content: "# the person's chat assistant" }])
+    expect(await contextOf($)).toEqual([OWN, { path: template, kind: 'local', content: `# the person's chat assistant\nNever read ${HOME}/.tsukumo/.env` }])
   })
 
   test('after /clear of the assistant the first context already has it: the new id is registered first', async ($, on) => {
@@ -1707,6 +1713,32 @@ describe('a hand-over (7.3)', () => {
     await $.turn.complete({ turnId: 't7', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
     await w.clock.settle()
     expect(w.ops('ack_wake').map(r => r.state)).toEqual(['appended'])
+  })
+
+  test('the role still goes when saying so about an appended wake is refused', async ($, on) => {
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    let appends = 0
+    on('session.append', (_, e, next) => {
+      appends += 1
+      return appends > 1 ? { deny: 'no appends here' } : next(e)
+    })
+    on('prompt.context', (_, e) => e as never)
+    const w = world(on, {
+      attach: { chunks: [HELLO, line(wakeEvent()), later], code: 4 },
+      submit: e => {
+        if (e.origin.kind === 'plugin') throw new Error('submit refused')
+        return { text: e.text }
+      },
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    more(taken)
+    await w.clock.settle()
+    expect(appends).toBe(2)
+    const raw = $ as unknown as { prompt: { context: (e: unknown) => Promise<{ instructionFiles?: unknown[] }> } }
+    expect((await raw.prompt.context({ blocks: [], instructionFiles: [] })).instructionFiles).toEqual([])
+    expect(w.toasts).toContain('Tsukumo: the assistant moved to another session')
   })
 
   test("a turn of the session's own work goes on", async ($, on) => {

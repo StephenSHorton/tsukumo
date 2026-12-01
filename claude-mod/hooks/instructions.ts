@@ -8,9 +8,9 @@ export function assistantFiles(assistantDir: string, copyDir: string): string[] 
   return [`${assistantDir.replace(/\/+$/, '')}/CLAUDE.md`, `${copyDir}/templates/assistant/CLAUDE.md`]
 }
 
-/** Only a template has slots left; without setup there is no name to fill in. */
-export function roleFile(path: string, text: string): InstructionFile {
-  return { path, kind: 'local', content: text.replace(/\{\{NAME\}\}/g, 'the person') }
+/** Only a template has slots left; without setup there is no name to fill in, but the home is known. */
+export function roleFile(path: string, text: string, tsukumoHome: string): InstructionFile {
+  return { path, kind: 'local', content: text.replace(/\{\{NAME\}\}/g, 'the person').replace(/\{\{TSUKUMO_HOME\}\}/g, () => tsukumoHome) }
 }
 
 /** The engine lists it already: a session in the assistant folder, under this path or a linked one. */

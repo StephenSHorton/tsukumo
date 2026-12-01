@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs'
 import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type RouterStatus, type RouterToAssistant, type TurnOrigin } from '../ipc/protocol.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, NAMED_THREADS_MAX, OWED_THREAD_TRIES, readOwedThreads, SEARCH_SETTLE_MS } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, NAMED_THREADS_MAX, oweRead, OWED_THREAD_TRIES, readOwedThreads, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
 } from './engine.testkit.ts'
@@ -2270,6 +2270,22 @@ describe('catch-up (7.5)', () => {
     }
     expect(readOwedThreads(x.repo, WS)).toEqual({})
     expect(x.logs).toContain('warn catch-up gave up a thread after repeated failed reads')
+    const warned = (await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()
+    expect(warned).toContain('gave up 1 thread after 5 failed runs')
+    expect(warned).not.toContain('read again')
+  })
+
+  test('7.5 step 6: a reply owed while its own thread is being read keeps the thread owed', async () => {
+    const { x, adapter } = threadSetup()
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map() }))
+    x.repo.meta.set(`catchup.owedThreads:${WS}`, JSON.stringify({ [ref(GDM, OLD_ROOT)]: { oldest: ts(5_000), tries: 0, owes: 1 } }))
+    const replies = adapter.replies.bind(adapter)
+    adapter.replies = (t, o) => {
+      oweRead(x.repo, 'slack', reply(GDM, 6_500, OLD_ROOT))
+      return replies(t, o)
+    }
+    await x.start()
+    expect(Object.keys(readOwedThreads(x.repo, WS))).toEqual([ref(GDM, OLD_ROOT)])
   })
 
   test('7.5 step 4: at most NAMED_THREADS_MAX threads a run, the rest are said and read by the next', async () => {

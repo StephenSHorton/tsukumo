@@ -31,13 +31,14 @@ const CONNECTING = 'connecting'
 
 /**
  * The parts that fit in `room` columns, most needed first, kept in their own
- * order. A part that does not fit is left out whole: its count is in the pane.
+ * order. The first that does not fit ends it: a less needed part never shows
+ * where a more needed one did not. What is left out is in the pane.
  */
 export function fitParts<T>(parts: ReadonlyArray<Part<T>>, room: number): T[] {
   let left = room
   const kept = new Set<Part<T>>()
   for (const part of [...parts].sort((a, b) => a.rank - b.rank)) {
-    if (part.width > left) continue
+    if (part.width > left) break
     kept.add(part)
     left -= part.width
   }
