@@ -45,3 +45,12 @@ describe('the installed plugin (10.4)', () => {
     expect(named).toEqual(['src/service/deploy.ts'])
   })
 })
+
+describe('the checks (AGENTS.md)', () => {
+  test('bun run typecheck type-checks the mod too: its hooks, contract and tests', () => {
+    expect(json('package.json').scripts.typecheck).toContain('tsc -p claude-mod')
+    const mod = json('claude-mod/tsconfig.json')
+    expect(mod.include).toEqual(expect.arrayContaining(['.claude-plugin/types', 'hooks', 'types']))
+    expect(mod.compilerOptions.strict).toBe(true)
+  })
+})

@@ -47,8 +47,10 @@ The mod's tools run from the deployed copy whatever folder the plugin was loaded
 ## Checks
 
 ```sh
-bun run typecheck
+bun run typecheck                       # src/ and tests/, then the mod (claude-mod/tsconfig.json)
 bun test                                # src/ and tests/ (bunfig.toml)
 claude plugin validate claude-mod
 claude plugin test claude-mod
 ```
+
+The mod's half needs the Claude Code API types in `claude-mod/.claude-plugin/types/` (git-ignored). The engine lays them there whenever it loads the mod from this folder (`claude --plugin-dir claude-mod`); otherwise copy `claude-code.d.ts` from the plugin-authoring skill to `claude-mod/.claude-plugin/types/claude-code/index.d.ts`. Without them the check fails on `Cannot find module 'claude-code'`: it never passes by skipping the mod.
