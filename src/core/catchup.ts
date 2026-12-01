@@ -20,6 +20,8 @@ const HOUR_MS = 3_600_000
 
 /** With the full listing, how far back a history read looks for roots with new replies (7.5 step 4). */
 export const ROOTS_BACK_MS = 7 * 24 * HOUR_MS
+/** Runs an owed thread read may fail before it is given up, logged and said (7.5 step 6). */
+export const OWED_THREAD_TRIES = 5
 /** Threads search named that one run reads (7.5 step 4). */
 export const NAMED_THREADS_MAX = 500
 
@@ -316,6 +318,7 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const first = full.filter((r) => r.kind === 'replies' || picked(r.conversation))
   const run = new CatchupRun(io, adapter, starts)
   if (await run.reads(changed === null ? first.map((r) => withRoots(r, rootsFrom)) : first)) return
+  if (await run.threads(owedThreadReads(io.repo, ws, new Set(starts.keys())))) return
   if (changed === null) return finished(io, run, ws, 'full listing', now)
   if (await run.threads(named(changed))) return
   // 7.5 step 3, index lag: search again once a message sent just before the first one is indexed.
@@ -399,7 +402,7 @@ function writeOwed(repo: Repo, workspace: string, owed: readonly string[]): void
  * later messages may move the watermark and the search bound past it, so its
  * conversation gets a marker from just before it and is owed a read (7.5 step 6).
  */
-export function oweRead(repo: Repo, platform: Platform, msg: Pick<ChatMessage, 'workspace' | 'conversation' | 'at'>): void {
+export function oweRead(repo: Repo, platform: Platform, msg: Pick<ChatMessage, 'workspace' | 'conversation' | 'at'> & Partial<Pick<ChatMessage, 'thread' | 'ref'>>): void {
   const workspace = msg.workspace
   countOwe(repo, msg.conversation)
   const p = readPending(repo, workspace)
@@ -407,6 +410,46 @@ export function oweRead(repo: Repo, platform: Platform, msg: Pick<ChatMessage, '
   p[msg.conversation] = p[msg.conversation] === undefined ? mark : earlier(platform, p[msg.conversation]!, mark)
   writePending(repo, workspace, p)
   writeOwed(repo, workspace, [...readOwed(repo, workspace), msg.conversation])
+  // A reply: the history read finds only roots after the mark, and its root may be days older.
+  if (msg.thread !== undefined && msg.ref !== undefined && msg.thread !== msg.ref) oweThread(repo, platform, workspace, msg.thread, mark)
+}
+
+/**
+ * Threads owed a replies read, per workspace (7.5 step 6): a reply heard but
+ * not stored, or a thread search named whose read failed. Each is read from
+ * its mark by every run until one read succeeds, or OWED_THREAD_TRIES runs
+ * have failed. The search bound never waits on them.
+ */
+type OwedThreads = Record<string, { oldest: string; tries: number }>
+const owedThreadsKey = (workspace: string): string => `catchup.owedThreads:${workspace}`
+
+export function readOwedThreads(repo: Repo, workspace: string): OwedThreads {
+  const raw = repo.meta.get(owedThreadsKey(workspace))
+  return raw === null || raw === '' ? {} : (JSON.parse(raw) as OwedThreads)
+}
+
+function writeOwedThreads(repo: Repo, workspace: string, owed: OwedThreads): void {
+  repo.meta.set(owedThreadsKey(workspace), JSON.stringify(owed))
+}
+
+function oweThread(repo: Repo, platform: Platform, workspace: string, thread: string, oldest: string): void {
+  const owed = readOwedThreads(repo, workspace)
+  const had = owed[thread]
+  owed[thread] = { oldest: had === undefined ? oldest : earlier(platform, had.oldest, oldest), tries: had?.tries ?? 0 }
+  writeOwedThreads(repo, workspace, owed)
+}
+
+/** The owed threads of conversations this run may read (6.1 Members only); the rest are dropped. */
+function owedThreadReads(repo: Repo, workspace: string, listed: ReadonlySet<string>): RepliesRead[] {
+  const owed = readOwedThreads(repo, workspace)
+  const reads: RepliesRead[] = []
+  for (const [thread, { oldest }] of Object.entries(owed)) {
+    const conversation = conversationOf(thread)
+    if (conversation !== null && listed.has(conversation)) reads.push({ kind: 'replies', thread, conversation, oldest })
+    else delete owed[thread]
+  }
+  writeOwedThreads(repo, workspace, owed)
+  return reads
 }
 
 /**
@@ -549,8 +592,10 @@ class CatchupRun {
   private readonly failedIn = new Set<string>()
   /** Conversation → owes() when its first read here began. */
   private readonly owedAtStart = new Map<string, number>()
-  /** Threads search named that this run did not read (7.5 step 4). */
+  /** Threads search named that this run did not get to (7.5 step 4): over NAMED_THREADS_MAX. */
   readonly threadsLeft = new Set<string>()
+  /** Thread reads that failed here: owed to the next runs, not to the search bound. */
+  private readonly threadsFailed = new Set<string>()
   private threadsRead = 0
   private done = 0
   private total = 0
@@ -613,10 +658,40 @@ class CatchupRun {
       if (r.outcome === 'stopped') return true
       if (r.outcome === 'auth') return refused(io, ws) === 'ended'
       if (r.outcome === 'done') this.readIn.add(thread.conversation)
-      if (r.outcome === 'failed') this.leave([thread])
-      else io.progress(ws, ++this.done, this.total)
+      if (r.outcome === 'failed') this.oweFailed(thread)
+      else {
+        this.settle(thread.thread)
+        io.progress(ws, ++this.done, this.total)
+      }
     }
     return false
+  }
+
+  /** Read, or nothing left to read there (gone, not a member): owed no more. */
+  private settle(thread: string): void {
+    const ws = this.adapter.account.workspace
+    const owed = readOwedThreads(this.io.repo, ws)
+    if (owed[thread] === undefined) return
+    delete owed[thread]
+    writeOwedThreads(this.io.repo, ws, owed)
+  }
+
+  /** A failed thread read is owed to the next runs, OWED_THREAD_TRIES of them at most; the bound does not wait on it. */
+  private oweFailed(read: RepliesRead): void {
+    const { io, adapter } = this
+    const ws = adapter.account.workspace
+    const owed = readOwedThreads(io.repo, ws)
+    const had = owed[read.thread]
+    const tries = (had?.tries ?? 0) + 1
+    if (tries >= OWED_THREAD_TRIES) {
+      delete owed[read.thread]
+      io.log('warn', 'catch-up gave up a thread after repeated failed reads', { tries })
+    } else {
+      owed[read.thread] = { oldest: had === undefined ? read.oldest : earlier(adapter.platform, had.oldest, read.oldest), tries }
+    }
+    writeOwedThreads(io.repo, ws, owed)
+    this.threadsFailed.add(read.thread)
+    this.sayFailed()
   }
 
   private leave(threads: readonly RepliesRead[]): void {
@@ -628,7 +703,7 @@ class CatchupRun {
 
   private sayFailed(): void {
     const count = (n: number, what: string): string[] => (n === 0 ? [] : [`${n} ${what}${n === 1 ? '' : 's'}`])
-    const what = [...count(this.failedIn.size, 'conversation'), ...count(this.threadsLeft.size, 'thread')].join(' and ')
+    const what = [...count(this.failedIn.size, 'conversation'), ...count(this.threadsLeft.size + this.threadsFailed.size, 'thread')].join(' and ')
     this.io.failed(this.adapter.account.workspace, `could not read ${what}; they are read again on the next reconnect or restart`)
   }
 }

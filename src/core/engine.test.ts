@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs'
 import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import { WAKE_ID_RE, type RouterStatus, type RouterToAssistant, type TurnOrigin } from '../ipc/protocol.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, NAMED_THREADS_MAX, SEARCH_SETTLE_MS } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, NAMED_THREADS_MAX, OWED_THREAD_TRIES, readOwedThreads, SEARCH_SETTLE_MS } from './catchup.ts'
 import {
   ALICE, ASSISTANT, BOB, CHAN, DM, GDM, PERSON, T0, SELF, SELF_DM, WS, account, conv, fromSelf, harness, msg, ref, ts, type Harness,
 } from './engine.testkit.ts'
@@ -2234,23 +2234,42 @@ describe('catch-up (7.5)', () => {
     expect(x.repo.inbox.get(ref(GDM, 5_500))?.state).toBe('queued')
   })
 
-  test('7.5 step 4: a thread whose read fails for good keeps the search bound, and the next run reads it', async () => {
-    const { x, adapter } = threadSetup()
+  test('7.5 step 6: a thread whose read fails is owed, not the search bound; the next run reads it though search no longer names it', async () => {
+    const { x, adapter, threads } = threadSetup()
     const replies = adapter.replies
     adapter.replies = () => { throw new Invalid('boom') }
-    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map([named(GDM, OLD_ROOT, 6_000)]) }))
+    let names = true
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map(names ? [named(GDM, OLD_ROOT, 6_000)] : []) }))
     adapter.seedMessage(reply(GDM, 6_000, OLD_ROOT))
     await x.start()
-    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe(String(at(5_000) - MARGIN))
+    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
+    expect(Object.keys(readOwedThreads(x.repo, WS))).toEqual([ref(GDM, OLD_ROOT)])
     expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).toContain('could not read 1 thread;')
-    // Live messages move the watermark past it; the next run still finds it.
     adapter.replies = replies
+    names = false
     await x.live(msg(GDM, 7_000))
     adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
     await x.engine.idle()
+    expect(threads.at(-1)?.[0]).toBe(ref(GDM, OLD_ROOT))
     expect(x.repo.inbox.get(ref(GDM, 6_000))?.state).toBe('queued')
-    expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
+    expect(readOwedThreads(x.repo, WS)).toEqual({})
     expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).not.toContain('could not read')
+  })
+
+  test('7.5 step 6: a thread read that keeps failing is given up after OWED_THREAD_TRIES runs, and never keeps the search wide', async () => {
+    const { x, adapter } = threadSetup()
+    adapter.replies = () => { throw new Invalid('boom') }
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map() }))
+    x.repo.meta.set(`catchup.owedThreads:${WS}`, JSON.stringify({ [ref(GDM, OLD_ROOT)]: { oldest: ts(5_000), tries: 0 } }))
+    await x.start()
+    for (let run = 1; run < OWED_THREAD_TRIES; run += 1) {
+      expect(readOwedThreads(x.repo, WS)[ref(GDM, OLD_ROOT)]?.tries).toBe(run)
+      expect(x.repo.meta.get(`catchup.since:${WS}`)).toBe('')
+      adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+      await x.engine.idle()
+    }
+    expect(readOwedThreads(x.repo, WS)).toEqual({})
+    expect(x.logs).toContain('warn catch-up gave up a thread after repeated failed reads')
   })
 
   test('7.5 step 4: at most NAMED_THREADS_MAX threads a run, the rest are said and read by the next', async () => {
@@ -2897,6 +2916,33 @@ describe('catch-up (7.5)', () => {
     expect(next.historyOf).toContain(DM)
     expect(y.repo.inbox.get(ref(DM, 6_000))?.state).toBe('queued')
     expect(y.repo.meta.get(`catchup.owed:${WS}`)).toBe('[]')
+  })
+
+  test('7.5 step 6: a live reply that mentions the person, under an old untracked root, that could not be stored, wakes on the next run', async () => {
+    const { x, adapter } = searchSetup()
+    adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
+    await x.start()
+    const real = x.repo.messages.upsertWithWatermark
+    x.repo.messages.upsertWithWatermark = () => {
+      throw new Error('disk I/O error')
+    }
+    await x.live(msg(CHAN, 6_000, { threadN: 100, mentions: [SELF] }))
+    x.repo.messages.upsertWithWatermark = real
+    // Later traffic moves the stop well past it: the next search does not reach back to it.
+    await x.live(msg(GDM, 9_000))
+    const dir = x.dir
+    x.repo.close()
+    const next = new Recording(account)
+    const y = harness({ dir, adapter: next })
+    h = y
+    next.seedMessage(msg(CHAN, 100, { isThreadRoot: true, latestReply: ts(6_000) }))
+    next.seedMessage(msg(CHAN, 6_000, { threadN: 100, mentions: [SELF] }))
+    next.seedMessage(msg(GDM, 9_000))
+    searchSees(next, [[GDM, 9_000]])
+    await y.start()
+    expect(next.searches[0]).toBeGreaterThan(at(6_000))
+    expect(y.repo.inbox.get(ref(CHAN, 6_000))).toMatchObject({ state: 'queued', reason: 'mention' })
+    expect(readOwedThreads(y.repo, WS)).toEqual({})
   })
 
   test('7.5 step 6: a fetched message that could not be stored leaves its read not done: marker kept, read owed', async () => {
