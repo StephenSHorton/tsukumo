@@ -39,6 +39,12 @@ const ACK_RETRY_MS = 3_000
 /** A prompt waits this long at most for the re-registration after /clear (8.4 Role instructions). */
 const CONTEXT_WAIT_MS = 3_000
 const MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The wake whose turn was just ended is handled elsewhere: do not answer its messages from here.'
+/** The role left while a wake was appended here as context (7.3): the router hands it to the new holder. */
+const APPENDED_MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The Slack messages added to this conversation earlier are handled elsewhere now: do not answer them from here.'
+/** The router did not accept the wake this turn was started for: it moved on, or its messages were handled meanwhile. */
+const REFUSED_TEXT = 'Tsukumo: the router did not accept the wake this turn was started for: it is handled elsewhere, or its messages were answered meanwhile. Do not answer its messages from here.'
+/** confirmWake's detail when the router answered and said no (not a lost answer). */
+const NOT_ACCEPTED = 'wake not accepted by the router'
 
 const linkAtom = atom({ plugin: 'tsukumo', key: 'link' } as const, { state: 'off' as const })
 const statusAtom = atom({ plugin: 'tsukumo', key: 'status' } as const, null)
@@ -75,8 +81,9 @@ let respawnTimer: Timer | null = null
 let submitting = false
 /** The main-loop turn running here; wakes are submitted only between turns (7.3). */
 let runningTurn: string | null = null
-/** Bad answers in a row, and when the router's socket was last asked (8.5 Card). */
+/** Bad answers in a row of one kind (the text), and when the router's socket was last asked (8.5 Card). */
 let badAnswers = 0
+let badText: string | null = null
 let lastCheckAt = Number.NEGATIVE_INFINITY
 let checking = false
 /** The pane was opened here, so it follows the status. */
@@ -212,6 +219,12 @@ function stopAttach() {
 async function clearAssistantState($: EngineInterface) {
   await update($, queueAtom, () => [])
   await update($, inboxAtom, () => [])
+  // An appended wake is requeued for the new holder (4.3): this session must neither finish nor answer it.
+  const appended = await read($, appendedAtom)
+  if (appended) {
+    await update($, appendedAtom, () => null)
+    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: APPENDED_MOVED_TEXT }] } })
+  }
   await setRole($, false)
 }
 
@@ -219,6 +232,10 @@ async function clearAssistantState($: EngineInterface) {
 async function setRole($: EngineInterface, isAssistant: boolean) {
   if ((await read($, isAssistantAtom)) === isAssistant) return
   await update($, isAssistantAtom, () => isAssistant)
+  // A count from before the role came or went says nothing about now (8.5 Card).
+  badAnswers = 0
+  badText = null
+  await update($, troubleAtom, () => null)
   // The next turn's context is rebuilt; the engine sends the file once, or says it no longer applies.
   $.ui.invalidate('prompt.context')
 }
@@ -285,7 +302,15 @@ async function attachLoop($: EngineInterface, run: number) {
   stopChild = null
   if (code === ATTACH_EXIT.assistantAttached) {
     wantAttach = false
+    // Held the role, and the router now refuses it: a hand-over while this link was away, which no `detached` could reach.
+    const wasAssistant = await read($, isAssistantAtom)
     await clearAssistantState($)
+    if (wasAssistant) {
+      void abortHandedOver($).catch(err => debug($, `abort: ${errText(err)}`))
+      await update($, linkAtom, () => ({ state: 'detached' as const, why: 'the assistant moved to another session' }))
+      $.ui.toast('Tsukumo: the assistant moved to another session')
+      return
+    }
     await update($, linkAtom, () => ({ state: 'refused' as const, why: 'another session is the assistant (/tsukumo assistant here --take-over)' }))
     return
   }
@@ -295,6 +320,16 @@ async function attachLoop($: EngineInterface, run: number) {
   }
   await update($, linkAtom, () => ({ state: 'down' as const, why: why || `attach ended (code ${code ?? 'none'})` }))
   if (wantAttach) scheduleRespawn($)
+}
+
+/**
+ * After /clear or /resume of the assistant, once the new id shows: register it
+ * now, not at the person's next turn, so an idle session keeps its role and its
+ * wakes (4.3 Role hold lasts 2 min).
+ */
+async function reRegisterIdle($: EngineInterface) {
+  if (!previous || !previousHeldRole || previous.sessionId === (await $.session.id())) return
+  await reRegisterIfNeeded($)
 }
 
 /** Kills a child that has said nothing for 90 s; its loop then respawns it (4.3). */
@@ -311,6 +346,7 @@ async function checkSilence($: EngineInterface) {
 async function watch($: EngineInterface) {
   try {
     await checkSilence($)
+    await reRegisterIdle($)
     await checkStatus($)
   } catch (err) {
     debug($, `watch: ${errText(err)}`)
@@ -404,6 +440,8 @@ async function pumpSubmit($: EngineInterface) {
     for (;;) {
       // During a turn the wake stays here, where a detach takes it back; turn.complete pumps again.
       if (runningTurn !== null || (await read($, dropPendingAtom))) return
+      // With no live link the role may have moved meanwhile, unseen (a take-over cannot reach it): hello pumps again.
+      if ((await read($, linkAtom)).state !== 'up') return
       const wake = (await read($, queueAtom))[0]
       if (!wake) return
       // Out of the queue before the submit, so a reload mid-submit cannot submit it twice.
@@ -465,16 +503,16 @@ async function abortHandedOver($: EngineInterface) {
 }
 
 /** Aborts it, and says so to the model: the wake's text stays in this conversation, and its messages are someone else's now. */
-async function endWakeTurn($: EngineInterface, turnId: string) {
+async function endWakeTurn($: EngineInterface, turnId: string, text = MOVED_TEXT) {
   await $.turn.abort({ turnId })
-  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: MOVED_TEXT }] } })
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
 }
 
 /** A wake that was on its way into a turn when the role left: ended before the model sees it. */
-async function abortIfNotOurs($: EngineInterface, text: string, turnId: string) {
-  if (!wakeIdIn(text) || previous || (await read($, isAssistantAtom))) return
+async function abortIfNotOurs($: EngineInterface, text: string, turnId: string, isRefused = false) {
+  if (!wakeIdIn(text) || previous || (!isRefused && (await read($, isAssistantAtom)))) return
   if ((await read($, promptsAtom)).some(p => p.text === text)) return
-  await endWakeTurn($, turnId)
+  await endWakeTurn($, turnId, isRefused ? REFUSED_TEXT : MOVED_TEXT)
 }
 
 // ---- Turn origin (8.4) ----
@@ -519,7 +557,7 @@ async function downgradeIfWake($: EngineInterface, turnId: string, kind: string)
 async function confirmWake($: EngineInterface, wakeId: string, turnId: string): Promise<TurnOrigin> {
   for (let tries = 1; ; tries += 1) {
     const r = await op($, { op: 'ack_wake', wakeId, state: 'started', turnId })
-    if (r.ok) return r.data.accepted && r.data.origin.kind === 'wake' ? r.data.origin : { kind: 'other', detail: 'wake not accepted by the router' }
+    if (r.ok) return r.data.accepted && r.data.origin.kind === 'wake' ? r.data.origin : { kind: 'other', detail: NOT_ACCEPTED }
     if (tries >= ACK_TRIES) return { kind: 'other', detail: `wake not confirmed: ${r.error}` }
     await $.clock.sleep(ACK_RETRY_MS)
   }
@@ -535,9 +573,11 @@ async function onTurnStart($: EngineInterface, text: string, turnId: string) {
   const origin = await confirmWake($, found.wakeId, turnId)
   const turn: TurnRecord = origin.kind === 'wake' ? { turnId, origin, wakeId: origin.wakeId } : { turnId, origin }
   await update($, turnAtom, t => (t?.turnId === turnId && t.isJoined ? { ...turn, isJoined: true } : turn))
-  // Refused because the role left while it was asked: the same as a wake that starts after that (7.3).
+  // Refused because the role left while it was asked, or the router said no outright (even to a session that
+  // still thinks it holds the role): the same as a wake that starts after that (7.3). A lost answer goes on as other.
   if (origin.kind !== 'wake') {
-    if (runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await abortIfNotOurs($, text, turnId)
+    const isRefused = origin.kind === 'other' && origin.detail === NOT_ACCEPTED
+    if (runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await abortIfNotOurs($, text, turnId, isRefused)
     return
   }
   await update($, inboxAtom, list => list.map(r => (r.wakeId === origin.wakeId ? { ...r, state: 'started' as const } : r)))
@@ -760,7 +800,9 @@ async function checkStatus($: EngineInterface) {
 
 /** Refused at start because the role was held for a session that was away (4.3 Role hold): once nobody has it, the folder's session tries again. */
 async function attachIfFree($: EngineInterface, status: RouterStatus) {
-  if (status.assistant || wantAttach || (await read($, linkAtom)).state !== 'refused' || !(await isInAssistantDir($))) return
+  // Nobody holds the role: not merely nobody attached, which is also a holder idle after /clear (an older router does not say).
+  const isFree = status.roleHolder === undefined ? !status.assistant : status.roleHolder === null
+  if (!isFree || wantAttach || (await read($, linkAtom)).state !== 'refused' || !(await isInAssistantDir($))) return
   wantAttach = true
   startAttach($)
 }
@@ -781,13 +823,19 @@ async function askStatus($: EngineInterface): Promise<RouterStatus | 'down' | 'u
 /** Counts a bad answer, or clears the trouble: one good answer is enough. */
 async function onAnswer($: EngineInterface, answer: RouterStatus | 'down') {
   const text = answer === 'down' ? UNREACHABLE : troubleOf(answer)
-  badAnswers = text === null ? 0 : badAnswers + 1
-  if (text === null) await update($, troubleAtom, () => null)
-  else if (badAnswers >= BAD_ANSWERS) {
+  // Two of the same kind in a row: a router coming back after a restart is not someone gone.
+  badAnswers = text === null ? 0 : text === badText ? badAnswers + 1 : 1
+  badText = text
+  if (text === null || badAnswers < BAD_ANSWERS) await update($, troubleAtom, t => (t?.text === text ? t : null))
+  if (text !== null && badAnswers >= BAD_ANSWERS) {
     const at = await $.clock.now()
     await update($, troubleAtom, () => ({ text, at }))
   }
-  if (answer === 'down') return
+  // Nothing answered: the pane says so rather than show the last good status (8.5 Card).
+  if (answer === 'down') {
+    await update($, statusAtom, () => null)
+    return
+  }
   await attachIfFree($, answer)
   const isNew = JSON.stringify(await read($, statusAtom)) !== JSON.stringify(answer)
   if (!isNew) return
@@ -845,6 +893,8 @@ async function openPane($: EngineInterface) {
 async function refreshPane($: EngineInterface) {
   const [status, drafts] = await Promise.all([op($, { op: 'status' }), op($, { op: 'list_drafts' })])
   if (status.ok) await update($, statusAtom, () => status.data)
+  // With no live link, a router that did not answer leaves no old status behind it.
+  else if (!wantAttach) await update($, statusAtom, () => null)
   if (drafts.ok) await update($, draftsAtom, () => drafts.data)
 }
 

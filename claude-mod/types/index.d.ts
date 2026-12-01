@@ -100,6 +100,8 @@ export interface RouterStatus {
     state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
   }>
   assistant: { sessionId: string; attachedAt: number } | null
+  roleHolder?: { sessionId: string; held: boolean } | null
+  starting?: boolean
   paused: boolean
   inbox: Record<InboxState, number>
   overdue: number

@@ -23,11 +23,20 @@ export function slackUp(status: RouterStatus): boolean {
   return status.accounts.length > 0 && status.accounts.every(a => a.state === 'up')
 }
 
-/** One short line after the mark, or null when nothing needs the person. */
+/**
+ * A session hears the wakes: one is attached, or the role is held for its
+ * holder while it reconnects (4.3 Role hold: a router restart, a /clear).
+ */
+export function isListening(status: RouterStatus): boolean {
+  return status.assistant !== null || status.roleHolder?.held === true
+}
+
+/** One short line after the mark, or null when nothing needs the person. A router still starting says nothing either way. */
 export function troubleOf(status: RouterStatus): string | null {
+  if (status.starting) return null
   if (status.accounts.length === 0) return 'Slack: no account (/tsukumo setup)'
   if (!slackUp(status)) return 'Slack disconnected'
-  if (!status.assistant && !status.paused && waitingCount(status) > 0) return 'Slack: no session listening'
+  if (!isListening(status) && !status.paused && waitingCount(status) > 0) return 'Slack: no session listening'
   return null
 }
 

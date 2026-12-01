@@ -332,12 +332,67 @@ describe('the assistant link', () => {
 
   test('refused while the role was held for an absent session: the folder session attaches once nobody has it', async ($, on) => {
     let assistant: RouterStatus['assistant'] = { sessionId: 'sess-lead', attachedAt: 0 }
-    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant }) })
+    let roleHolder: RouterStatus['roleHolder'] = { sessionId: 'sess-lead', held: false }
+    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant, roleHolder }) })
     await start($, ASSISTANT_DIR)
     await w.clock.advance(60_000)
     expect(w.spawns).toHaveLength(1)
     assistant = null
+    roleHolder = null
     await w.clock.advance(30_000)
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('a refused folder session leaves the role with a holder that is only away (idle after /clear), however long', async ($, on) => {
+    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant: null, roleHolder: { sessionId: 'sess-lead', held: false } }) })
+    await start($, ASSISTANT_DIR)
+    await w.clock.advance(10 * 60_000)
+    expect(w.spawns).toHaveLength(1)
+  })
+
+  test('a router too old to name the holder: the folder session tries again once nobody is attached, as before', async ($, on) => {
+    let assistant: RouterStatus['assistant'] = { sessionId: 'sess-lead', attachedAt: 0 }
+    const w = world(on, { attach: { chunks: [], code: 3 }, socket: () => ({ ...QUIET, assistant }) })
+    await start($, ASSISTANT_DIR)
+    await w.clock.advance(60_000)
+    assistant = null
+    await w.clock.advance(30_000)
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('the assistant idle after /clear re-registers at the next watchdog tick once its new id shows, and attaches again', async ($, on) => {
+    let id = SESSION
+    const w = world(on, {
+      session: () => id, attach: { chunks: [HELLO], hold: NEVER },
+      answer: r => (r.op === 'register_session' ? { ok: true, data: { secret: SECRET, isAssistant: true, status: STATUS } } : undefined),
+    })
+    await start($, '/work/lead')
+    await w.clock.settle()
+    expect(w.spawns).toHaveLength(1)
+    await $.session.end({ reason: 'clear', sessionId: SESSION, resume: {} } as never)
+    await w.clock.advance(10_000)
+    // Same id still: nothing to register yet.
+    expect(w.ops('register_session')).toHaveLength(1)
+    id = 'sess-0002'
+    await w.clock.advance(10_000)
+    expect(w.ops('register_session').map(r => r.sessionId)).toEqual([SESSION, 'sess-0002'])
+    expect(w.ops('register_session')[1]?.previous).toEqual({ sessionId: SESSION, secret: SECRET })
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('refused after holding the role (a take-over while its link was away): it ends detached and the person is told', async ($, on) => {
+    let code = 1
+    const w = world(on, { attach: { chunks: [HELLO], get code() { return code } } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    code = 3
+    await w.clock.advance(1_000)
+    expect(w.toasts).toContain('Tsukumo: the assistant moved to another session')
+    const inPane = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await inPane.find({ type: 'Text', text: /moved to another session/ })).toBeDefined()
+    await inPane.unmount()
+    // A detached folder session never takes the role back by itself.
+    await w.clock.advance(120_000)
     expect(w.spawns).toHaveLength(2)
   })
 
@@ -439,7 +494,7 @@ describe('the assistant link', () => {
 
   test('{drop} acks dropped; turn.complete or a headless prompt sends no assistant_ready, the next typed prompt does (A11)', async ($, on) => {
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent())], hold: new Promise(() => {}) },
       submit: e => (e.origin.kind === 'plugin' ? { drop: 'a Stop stands' } : { text: e.text }),
     })
     await start($, ASSISTANT_DIR)
@@ -483,7 +538,7 @@ describe('the assistant link', () => {
     const submitted: string[] = []
     let dropped = false
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent())], hold: new Promise(() => {}) },
       submit: e => {
         submitted.push(e.text)
         if (e.origin.kind === 'plugin' && !dropped) {
@@ -506,7 +561,7 @@ describe('the assistant link', () => {
   test('a refused submit falls back to append: ack appended and a toast (7.3)', async ($, on) => {
     const session = mock.session(on)
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent())], hold: new Promise(() => {}) },
       submit: () => {
         throw new Error('submit refused')
       },
@@ -520,7 +575,7 @@ describe('the assistant link', () => {
 
   test('an append refused too acks dropped, and the next turn is not a wake', async ($, on) => {
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent())], hold: new Promise(() => {}) },
       submit: () => {
         throw new Error('submit refused')
       },
@@ -533,7 +588,7 @@ describe('the assistant link', () => {
 
   test('an appended wake is acked completed when the next turn ends', async ($, on) => {
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent())], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent())], hold: new Promise(() => {}) },
       submit: e => {
         if (e.origin.kind === 'plugin') throw new Error('submit refused')
         return { text: e.text }
@@ -554,7 +609,7 @@ describe('the assistant link', () => {
     let release = () => {}
     const busy = new Promise<void>(r => (release = r))
     const w = world(on, {
-      attach: { chunks: [line(wakeEvent(WAKE)), line(wakeEvent(WAKE2, [MSG2])), line({ type: 'withdrawn', refs: [MSG2], why: 'deleted' })], hold: new Promise(() => {}) },
+      attach: { chunks: [HELLO, line(wakeEvent(WAKE)), line(wakeEvent(WAKE2, [MSG2])), line({ type: 'withdrawn', refs: [MSG2], why: 'deleted' })], hold: new Promise(() => {}) },
       submit: async e => {
         submitted.push(e.text)
         await busy
@@ -1071,6 +1126,85 @@ describe('the band of every other session (U14)', () => {
     })
   }
 
+  test('a router restart: unreachable, then up with nobody attached yet, is not two bad answers (8.5 Card)', async ($, on) => {
+    let answer: RouterStatus | 'down' = { ...QUIET, inbox: { ...QUIET.inbox, delivered: 1 } }
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await w.clock.advance(30_000)
+    answer = 'down'
+    await w.clock.advance(30_000)
+    // Back, the holder still attaching, before the hold is named: a different kind of answer, counted from one.
+    answer = { ...QUIET, assistant: null, inbox: { ...QUIET.inbox, delivered: 1 } }
+    await w.clock.advance(10_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  const held = { sessionId: 'sess-lead', held: true }
+  const stillListening: Array<[string, RouterStatus]> = [
+    ['the holder is reconnecting (its role hold runs)', { ...WAITING_NONE, roleHolder: held }],
+    ['the router is still starting', { ...QUIET, accounts: [], assistant: null, inbox: { ...QUIET.inbox, queued: 2 }, starting: true }],
+  ]
+  for (const [name, answer] of stillListening) {
+    test(`${name}: no red line, however long`, async ($, on) => {
+      const w = world(on, { socket: () => answer })
+      await start($)
+      await w.clock.advance(120_000)
+      expect(await bandTexts($)).toEqual([])
+    })
+  }
+
+  test('a holder gone past its hold, with messages waiting: nobody is listening', async ($, on) => {
+    const w = world(on, { socket: () => ({ ...WAITING_NONE, roleHolder: { sessionId: 'sess-lead', held: false } }) })
+    await start($)
+    await w.clock.advance(40_000)
+    expect(await bandTexts($)).toEqual(['❖', 'Slack: no session listening'])
+  })
+
+  test('one bad answer before the role came and went counts for nothing after it', async ($, on) => {
+    let answer: RouterStatus = WAITING_NONE
+    let go!: (s: string) => void
+    const moved = new Promise<string>(r => (go = r))
+    const w = world(on, { socket: () => answer, attach: { chunks: [HELLO, moved], code: 4 } })
+    await start($)
+    await w.clock.advance(10_000)
+    await commandAs($, 'assistant here', 'composer')
+    await w.clock.settle()
+    go(line({ type: 'detached', why: 'taken_over' }))
+    await w.clock.settle()
+    // The new holder is still attaching: one bad answer.
+    await w.clock.advance(10_000)
+    expect(await bandTexts($)).toEqual([])
+    answer = QUIET
+    await w.clock.advance(10_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
+  test('while the router cannot be reached, an open pane says so, not the last good status', async ($, on) => {
+    let answer: RouterStatus | 'down' = QUIET
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await commandAs($, '', 'composer')
+    answer = 'down'
+    await w.clock.advance(30_000)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await ui.find({ type: 'Text', text: 'router not reached' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Example Co up/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('a refresh the router does not answer leaves no old status in the pane', async ($, on) => {
+    let up = true
+    const w = world(on, { socket: () => QUIET, answer: r => (!up && (r.op === 'status' || r.op === 'list_drafts') ? { ok: false, error: 'router_unavailable' } : undefined) })
+    await start($)
+    await commandAs($, '', 'composer')
+    up = false
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    await ui.press({ key: 'refresh' })
+    await w.clock.settle()
+    expect(await ui.find({ type: 'Text', text: 'router not reached' })).toBeDefined()
+    await ui.unmount()
+  })
+
   test('the trouble line is red and opens the pane', async ($, on) => {
     const w = world(on, { socket: () => DOWN })
     await start($)
@@ -1466,6 +1600,73 @@ describe('a hand-over (7.3)', () => {
     answered()
     await w.clock.settle()
     expect(w.aborted).toEqual(['t1'])
+  })
+
+  test('while the link is down no queued wake is submitted: the role may have moved unseen; hello sends it', async ($, on) => {
+    const prompts: string[] = []
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    let code = 1
+    const w = world(on, { attach: { chunks: [HELLO, later], get code() { return code } }, submit: e => (prompts.push(e.text), { text: e.text }) })
+    await start($, ASSISTANT_DIR)
+    await $.turn.start({ text: 'long work', turnId: 't1' })
+    // The wake waits behind the turn; then the link dies (a router restart).
+    more(line(wakeEvent()))
+    await w.clock.settle()
+    code = 3
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await w.clock.settle()
+    expect(prompts).toEqual([])
+  })
+
+  test('a wake the router refuses outright ends its turn even where the role still seems to be (a take-over it never heard of)', async ($, on) => {
+    const session = mock.session(on)
+    const w = world(on, {
+      attach: { chunks: [HELLO], hold: NEVER },
+      answer: r => (r.op === 'ack_wake' ? { ok: true, data: { accepted: false, origin: { kind: 'other' } } } : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.turn.start({ text: wakeText(), turnId: 't1' })
+    await w.clock.settle()
+    expect(w.aborted).toEqual(['t1'])
+    expect(session.appended().some(r => JSON.stringify(r.message).includes('did not accept the wake'))).toBe(true)
+  })
+
+  test('a lost ack answer is not a refusal: the turn goes on, as other', async ($, on) => {
+    const w = world(on, {
+      attach: { chunks: [HELLO], hold: NEVER },
+      answer: r => (r.op === 'ack_wake' ? { ok: false, error: 'timeout' } : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await $.turn.start({ text: wakeText(), turnId: 't1' })
+    await w.clock.advance(20_000)
+    expect(w.aborted).toEqual([])
+  })
+
+  test('an appended wake goes with the role: never acked completed here, and the model is told not to answer it', async ($, on) => {
+    const session = mock.session(on)
+    let more!: (s: string) => void
+    const later = new Promise<string>(r => (more = r))
+    const w = world(on, {
+      attach: { chunks: [HELLO, line(wakeEvent()), later], code: 4 },
+      submit: e => {
+        if (e.origin.kind === 'plugin') throw new Error('submit refused')
+        return { text: e.text }
+      },
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(w.ops('ack_wake').map(r => r.state)).toEqual(['appended'])
+    more(taken)
+    await w.clock.settle()
+    expect(session.appended().some(r => JSON.stringify(r.message).includes('handled elsewhere now'))).toBe(true)
+    await typed($, 'go')
+    await $.turn.start({ text: 'go', turnId: 't7' })
+    await $.turn.complete({ turnId: 't7', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await w.clock.settle()
+    expect(w.ops('ack_wake').map(r => r.state)).toEqual(['appended'])
   })
 
   test("a turn of the session's own work goes on", async ($, on) => {
