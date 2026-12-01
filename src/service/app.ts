@@ -46,7 +46,7 @@ export function pluginCommands(marketplace: string): string[] {
  * Options are kept per plugin id, and the installed plugin is `tsukumo@tsukumo`:
  * ones set while it loaded another way are not read, and nothing says so (10.4).
  */
-export const PLUGIN_OPTIONS_NOTE = 'Options you set for it before (bunPath, assistantDir, tsukumoDir under pluginConfigs["tsukumo@inline"] in ~/.claude/settings.json) are not read by the installed plugin: move them to pluginConfigs["tsukumo@tsukumo"].'
+export const PLUGIN_OPTIONS_NOTE = 'Options you set for it before (bunPath, assistantDir, tsukumoDir under pluginConfigs["tsukumo"].options or pluginConfigs["tsukumo@inline"].options in ~/.claude/settings.json) are not read by the installed plugin: move them to pluginConfigs["tsukumo@tsukumo"].options.'
 
 /** The real path of `path`, resolving as much of it as exists. */
 export function realPath(path: string): string {

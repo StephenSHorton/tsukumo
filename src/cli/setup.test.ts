@@ -261,6 +261,8 @@ describe('runSetup', () => {
     const output = io.said.join('\n')
     for (const line of pluginCommands(join(home, 'app/current'))) expect(output).toContain(line)
     expect(output).toContain(PLUGIN_OPTIONS_NOTE)
+    // Both keys a --plugin-dir load may have used, and where the values sit (PluginOptions docs).
+    for (const key of ['pluginConfigs["tsukumo"].options', 'pluginConfigs["tsukumo@inline"].options', 'pluginConfigs["tsukumo@tsukumo"].options']) expect(PLUGIN_OPTIONS_NOTE).toContain(key)
     // The deny rules stay in the folder when the role moves (9.3).
     expect(output).toContain('a session you give the role with /tsukumo assistant here does not')
     expect(output).not.toContain('CLAUDE_CODE_PLUGIN_DIR')
