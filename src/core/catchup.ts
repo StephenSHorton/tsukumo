@@ -662,8 +662,9 @@ class CatchupRun {
       if (r.outcome === 'stopped') return true
       if (r.outcome === 'auth') return refused(io, ws) === 'ended'
       if (r.outcome === 'done') this.readIn.add(thread.conversation)
-      if (r.outcome === 'failed') this.oweFailed(thread)
+      if (r.outcome === 'failed') this.oweFailed(thread, owesAtStart)
       else {
+        this.threadsFailed.delete(thread.thread)
         this.settle(thread.thread, owesAtStart)
         io.progress(ws, ++this.done, this.total)
       }
@@ -680,19 +681,29 @@ class CatchupRun {
     writeOwedThreads(this.io.repo, ws, owed)
   }
 
-  /** A failed thread read is owed to the next runs, OWED_THREAD_TRIES of them at most; the bound does not wait on it. */
-  private oweFailed(read: RepliesRead): void {
+  /**
+   * A failed thread read is owed to the next runs, OWED_THREAD_TRIES of them at
+   * most; the bound does not wait on it. A run counts once however often it
+   * read the thread (owed, then named by each search). One more owed while the
+   * read ran (a reply that could not be stored) is a new reason: it is not
+   * given up then, and its count starts again.
+   */
+  private oweFailed(read: RepliesRead, owesAtStart: number | undefined): void {
     const { io, adapter } = this
     const ws = adapter.account.workspace
+    if (this.threadsGivenUp.has(read.thread)) return
     const owed = readOwedThreads(io.repo, ws)
     const had = owed[read.thread]
-    const tries = (had?.tries ?? 0) + 1
-    if (tries >= OWED_THREAD_TRIES) {
+    const oldest = had === undefined ? read.oldest : earlier(adapter.platform, had.oldest, read.oldest)
+    const owes = had?.owes !== undefined ? { owes: had.owes } : {}
+    const tries = (had?.tries ?? 0) + (this.threadsFailed.has(read.thread) ? 0 : 1)
+    if (tries >= OWED_THREAD_TRIES && had?.owes === owesAtStart) {
       delete owed[read.thread]
       io.log('warn', 'catch-up gave up a thread after repeated failed reads', { tries })
+      this.threadsFailed.delete(read.thread)
       this.threadsGivenUp.add(read.thread)
     } else {
-      owed[read.thread] = { oldest: had === undefined ? read.oldest : earlier(adapter.platform, had.oldest, read.oldest), tries, ...(had?.owes !== undefined && { owes: had.owes }) }
+      owed[read.thread] = { oldest, tries: tries >= OWED_THREAD_TRIES ? 0 : tries, ...owes }
       this.threadsFailed.add(read.thread)
     }
     writeOwedThreads(io.repo, ws, owed)

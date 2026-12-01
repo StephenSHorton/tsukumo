@@ -2295,6 +2295,39 @@ describe('catch-up (7.5)', () => {
     expect(warned).not.toContain('read again')
   })
 
+  test('7.5 step 6: a run counts once, though it reads a failing thread up to three times (owed, then named by each search)', async () => {
+    const { x, adapter } = threadSetup()
+    let reads = 0
+    adapter.replies = () => { reads++; throw new Invalid('boom') }
+    adapter.seedMessage(reply(GDM, 6_000, OLD_ROOT))
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map([named(GDM, OLD_ROOT, 6_000)]) }))
+    x.repo.meta.set(`catchup.owedThreads:${WS}`, JSON.stringify({ [ref(GDM, OLD_ROOT)]: { oldest: ts(5_000), tries: 0 } }))
+    await x.start()
+    expect(reads).toBeGreaterThanOrEqual(3)
+    for (let run = 1; run < OWED_THREAD_TRIES; run += 1) {
+      expect(readOwedThreads(x.repo, WS)[ref(GDM, OLD_ROOT)]?.tries).toBe(run)
+      adapter.emit({ type: 'gap', workspace: WS, since: T0, why: 'reconnect' })
+      await x.engine.idle()
+    }
+    expect(readOwedThreads(x.repo, WS)).toEqual({})
+    // Given up in this run: a later failed read in the same run does not owe it again.
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).toContain('gave up 1 thread after 5 failed runs')
+  })
+
+  test('7.5 step 6: a reply owed while the last allowed read fails is not given up with it; its count starts again', async () => {
+    const { x, adapter } = threadSetup()
+    adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map() }))
+    x.repo.meta.set(`catchup.owedThreads:${WS}`, JSON.stringify({ [ref(GDM, OLD_ROOT)]: { oldest: ts(5_000), tries: OWED_THREAD_TRIES - 1, owes: 1 } }))
+    adapter.replies = () => {
+      oweRead(x.repo, 'slack', reply(GDM, 6_500, OLD_ROOT))
+      throw new Invalid('boom')
+    }
+    await x.start()
+    expect(readOwedThreads(x.repo, WS)[ref(GDM, OLD_ROOT)]).toMatchObject({ tries: 0, owes: 2 })
+    expect(x.logs).not.toContain('warn catch-up gave up a thread after repeated failed reads')
+    expect((await x.data({ op: 'status', sessionId: ASSISTANT })).warnings.join()).not.toContain('gave up')
+  })
+
   test('7.5 step 6: a reply owed while its own thread is being read keeps the thread owed', async () => {
     const { x, adapter } = threadSetup()
     adapter.scriptSearch(() => ({ newest: new Map([[GDM, ts(6_000)]]), threads: new Map() }))
