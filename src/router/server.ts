@@ -93,7 +93,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
       return { ok: false, error: 'internal' }
     }
     // Liveness checks compare this pid with the lock's, so the router answers it, not the engine.
-    return r.ok ? { ok: true, data: { ...r.data, pid: process.pid, startedAt: opts.startedAt, ...build } } : r
+    return r.ok ? { ok: true, data: { ...r.data, pid: process.pid, startedAt: opts.startedAt, ...build, ...(ready ? {} : { starting: true }) } } : r
   }
 
   const handlers: OpHandlers = {

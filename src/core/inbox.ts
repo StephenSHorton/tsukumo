@@ -164,10 +164,15 @@ export class Inbox {
     }
   }
 
-  /** Take-over, release, /clear: the session's sent and started wakes are revoked, their items requeued (4.3). */
+  /**
+   * Take-over, release, /clear: the session's sent, started and appended wakes
+   * are revoked, their items requeued (4.3). An appended wake goes too: after
+   * /clear its text is gone from the context, and after a take-over the old
+   * session is told not to answer it, so the new holder must get it.
+   */
   revoke(sessionId: string): void {
-    for (const w of this.repo.wakes.listByState(['sent', 'started'], sessionId)) {
-      this.moveWake(w.wakeId, w.state, 'revoked', {}, ['delivered', 'started'], 'queued')
+    for (const w of this.repo.wakes.listByState(['sent', 'started', 'appended'], sessionId)) {
+      this.moveWake(w.wakeId, w.state, 'revoked', {}, ['delivered', 'started', 'appended'], 'queued')
     }
   }
 }

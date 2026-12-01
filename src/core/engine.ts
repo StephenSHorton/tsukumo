@@ -165,6 +165,8 @@ class CoreEngineImpl implements CoreEngine {
   /** Items stranded by a session gone past the grace; toasted on the next attach. */
   private stranded = 0
   private beyondLookback = 0
+  /** start() has run: a stored account with no adapter by now had its tokens go unread (8.5 Card). */
+  private started = false
 
   private queue: Promise<void> = Promise.resolve()
   private readonly background = new Set<Promise<unknown>>()
@@ -226,6 +228,7 @@ class CoreEngineImpl implements CoreEngine {
     }
 
     for (const adapter of this.pending) await this.startAdapter(adapter)
+    this.started = true
     this.scheduleTimers()
   }
 
@@ -1555,6 +1558,7 @@ class CoreEngineImpl implements CoreEngine {
         }
       }).concat(this.notStartedAccounts()),
       assistant: this.assistant && { sessionId: this.assistant.sessionId, attachedAt: this.assistant.attachedAt },
+      roleHolder: this.roleHolder(now),
       paused: this.paused(),
       inbox: this.repo.inbox.countByState(),
       overdue: this.repo.inbox.listByState(['delivered', 'appended', 'unanswered']).filter((r) => now - r.updatedAt > HOUR_MS).length,
@@ -1566,16 +1570,28 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
+  /** Who has the role, attached or not, and whether its 4.3 hold keeps it while its link is away (8.5 Card). */
+  private roleHolder(now: number): RouterStatus['roleHolder'] {
+    const holder = this.repo.sessions.assistant()
+    if (!holder) return null
+    const hold = this.roleHold
+    const held = this.assistant?.sessionId !== holder.sessionId && hold?.sessionId === holder.sessionId && hold.until > now
+    return { sessionId: holder.sessionId, held }
+  }
+
   /**
-   * Stored accounts of a platform whose adapter failed to start, shown `down`
-   * (retrying) or `disabled` (not retried). Before start the adapter cannot
-   * say its workspace, so the stored rows stand in for it.
+   * Stored accounts with no adapter running. One whose adapter failed to start
+   * is `down` (retrying) or `disabled` (not retried); before start the adapter
+   * cannot say its workspace, so the stored rows stand in for it. One with no
+   * adapter at all after start had its tokens go unread (a locked Keychain at
+   * login, 4.3): `down` while the router looks again, never "no account".
    */
   private notStartedAccounts(): RouterStatus['accounts'] {
-    return this.repo.accounts.list().flatMap(({ connectedAt: _c, lastEventAt: _l, ...account }) => {
+    return this.repo.accounts.list().flatMap(({ connectedAt: _c, lastEventAt: _l, ...account }): RouterStatus['accounts'] => {
       if (this.adapters.has(account.workspace)) return []
       const failed = [...this.failedStarts].find(([a]) => a.platform === account.platform)?.[1]
-      return failed ? [{ ...account, state: failed.retryAt === null ? 'disabled' as const : 'down' as const, detail: failed.detail }] : []
+      if (failed) return [{ ...account, state: failed.retryAt === null ? 'disabled' as const : 'down' as const, detail: failed.detail }]
+      return [this.started ? { ...account, state: 'down' as const, detail: 'its tokens could not be read yet; trying again' } : { ...account, state: 'connecting' as const }]
     })
   }
 

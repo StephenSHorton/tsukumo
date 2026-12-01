@@ -98,6 +98,19 @@ class FlakyStart extends FakeAdapter {
 }
 
 describe('adapter start failures (4.3)', () => {
+  test('a stored workspace whose tokens went unread is down after start, never "no account" (8.5 Card)', async () => {
+    const dir = h.dir
+    await h.live(msg(DM, 1))
+    await h.engine.stop()
+    h.repo.close()
+    // The Keychain did not answer at login: no adapter at all for the stored workspace.
+    h = harness({ dir, noAdapter: true })
+    await h.start()
+    const s = await h.data({ op: 'status', sessionId: ASSISTANT })
+    expect(s.accounts).toMatchObject([{ workspace: WS, state: 'down', detail: expect.stringContaining('tokens') }])
+    rmSync(dir, { recursive: true, force: true })
+  })
+
   test('a failed start is retried with backoff, shown in status meanwhile, and then delivers what waited', async () => {
     const dir = h.dir
     await h.live(msg(DM, 1)) // run 1 stores the account and queues an item
@@ -384,6 +397,66 @@ describe('attach, detach and take-over (4.3)', () => {
     h.attach()
     expect(h.repo.sessions.assistant()!.sessionId).toBe(ASSISTANT)
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('8.5 Card: status names the role holder, attached or not, and says while its hold runs', async () => {
+    const holder = async () => (await h.data({ op: 'status', sessionId: ASSISTANT })).roleHolder
+    expect(await holder()).toBeNull()
+    const close = h.attach()
+    expect(await holder()).toEqual({ sessionId: ASSISTANT, held: false })
+    close()
+    expect(await holder()).toEqual({ sessionId: ASSISTANT, held: true })
+    await h.advance(120_000)
+    // Away past the hold: still the holder, but nobody keeps it any more.
+    expect(await holder()).toEqual({ sessionId: ASSISTANT, held: false })
+    await h.data({ op: 'release_assistant', sessionId: ASSISTANT, person: PERSON })
+    expect(await holder()).toBeNull()
+  })
+
+  test('8.5 Card: after a router restart the holder is held until it is back', async () => {
+    const dir = h.dir
+    h.attach()
+    await h.engine.stop()
+    h.repo.close()
+    h = harness({ dir })
+    await h.start()
+    const s = await h.data({ op: 'status', sessionId: ASSISTANT })
+    expect(s.assistant).toBeNull()
+    expect(s.roleHolder).toEqual({ sessionId: ASSISTANT, held: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('4.3: a hand-over requeues an appended wake for the new holder; the old session can no longer finish it', async () => {
+    h.attach()
+    await h.live(msg(DM, 1))
+    const oldWake = h.wakes()[0]!.wakeId
+    await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: oldWake, state: 'appended' })
+    await h.register('sess-two')
+    await h.data({ op: 'designate_assistant', sessionId: 'sess-two', person: PERSON, takeOver: true })
+    expect(h.repo.wakes.get(oldWake)!.state).toBe('revoked')
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('queued')
+    const late = await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: oldWake, state: 'completed' })
+    expect(late.accepted).toBe(false)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('queued')
+    h.events.length = 0
+    h.attach('sess-two')
+    await h.engine.idle()
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
+  })
+
+  test('4.3: /clear requeues an appended wake under the new id: the cleared context no longer holds it', async () => {
+    const close = h.attach()
+    const { secret } = await h.data({ op: 'register_session', sessionId: ASSISTANT, cwd: '/tmp/x' })
+    await h.live(msg(DM, 1))
+    const oldWake = h.wakes()[0]!.wakeId
+    await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: oldWake, state: 'appended' })
+    close()
+    await h.data({ op: 'register_session', sessionId: 'sess-cleared', cwd: '/tmp/x', previous: { sessionId: ASSISTANT, secret } })
+    h.events.length = 0
+    h.attach('sess-cleared')
+    await h.engine.idle()
+    expect(h.repo.wakes.get(oldWake)!.state).toBe('revoked')
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
   })
 
   test('4.3 Role hold: a session in another folder gets the role once the holder has been away 2 minutes', async () => {

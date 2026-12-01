@@ -84,7 +84,12 @@ export interface RouterStatus {
   accounts: Array<Account & {
     state: ConnectionState; detail?: string; numConnections?: number; catchup?: { done: number; total: number }
   }>
+  /** The attached link only. */
   assistant: { sessionId: string; attachedAt: number } | null
+  /** Who has the role, attached or not; `held` while its 4.3 Role hold runs. Absent from older routers. */
+  roleHolder?: { sessionId: string; held: boolean } | null
+  /** The engine is still starting: no verdict either way (8.5 Card). */
+  starting?: boolean
   paused: boolean
   inbox: Record<InboxState, number>
   /** delivered/appended/unanswered > 1 h, not dismissed (7.2). */

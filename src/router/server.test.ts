@@ -87,6 +87,16 @@ describe('endpoints (4.4)', () => {
     expect(s.pid).toBe(process.pid)
     expect(s.version).toBe('2.0.0-test')
     expect(s.startedAt).toBe(123)
+    expect(s.starting).toBeUndefined()
+  })
+
+  test('GET /status says starting until the engine has started: no session reads it as trouble (8.5 Card)', async () => {
+    start({}, false)
+    const before = (await (await request(t.paths.sock, 'GET', '/status', undefined)).json()) as RouterStatus
+    expect(before.starting).toBe(true)
+    server!.setReady()
+    const after = (await (await request(t.paths.sock, 'GET', '/status', undefined)).json()) as RouterStatus
+    expect(after.starting).toBeUndefined()
   })
 
   test('the socket file is mode 600', () => {
