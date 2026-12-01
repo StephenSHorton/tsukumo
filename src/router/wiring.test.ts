@@ -332,6 +332,16 @@ describe('watchForWorkspaces (4.3 No tokens yet)', () => {
     expect(s.gets).toEqual(['slack-user-token'])
   })
 
+  test('a workspace whose stored tokens were refused at start is looked for again, as the watcher counts it; one missing a token is not', async () => {
+    const { s, tokens } = store()
+    s.teams = [TEAM, 'T0456EFGH']
+    s.appStored = true
+    s.userToken = null
+    tokens.has = async (k) => k.kind !== 'slack-app-token' || ('teamId' in k && k.teamId === TEAM)
+    const got = await loadSlackWorkspaces(tokens, memoryLog().log)
+    expect(got.retried).toEqual(new Set([`slack:${TEAM}`]))
+  })
+
   test('nothing is watched once every workspace loaded, and stop ends it', async () => {
     const { s, tokens } = store()
     s.teams = [TEAM]

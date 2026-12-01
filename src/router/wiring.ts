@@ -67,7 +67,8 @@ export async function loadSlackAdapters(store: TokenStore, log: Logger, withinMs
 /**
  * loadSlackAdapters, also saying which stored workspaces the token watcher
  * will look for again: with no workspace listed, any (`all`: the list itself
- * may be what went unread); else those listed whose reads ran out of time. A
+ * may be what went unread); else those listed whose reads ran out of time or
+ * were refused while both tokens are stored (what the watcher counts). A
  * workspace missing a token, or no longer listed, is not looked for: it needs
  * setup, so its stored row is not shown down for ever.
  */
@@ -83,6 +84,12 @@ export async function loadSlackWorkspaces(store: TokenStore, log: Logger, within
       late.add(`slack:${teamId}`)
       continue
     }
+    // Both stored but not given (a refused or locked Keychain): the watcher reads it again, as it counts by `has`.
+    if (!tokens && (await bothStored(store, teamId))) {
+      log('warn', 'the token store did not give this workspace\'s tokens; this workspace waits', { teamId, store: store.backend })
+      late.add(`slack:${teamId}`)
+      continue
+    }
     if (!tokens) {
       log('warn', 'Slack workspace is missing a token; run bun run setup again', { teamId, store: store.backend })
       continue
@@ -95,12 +102,15 @@ export async function loadSlackWorkspaces(store: TokenStore, log: Logger, within
   return { adapters, retried: listed.length === 0 ? 'all' : late }
 }
 
+/** Both tokens of a workspace are stored; asks nobody for access. */
+async function bothStored(store: TokenStore, teamId: string): Promise<boolean> {
+  return await store.has({ kind: 'slack-user-token', teamId }) && await store.has({ kind: 'slack-app-token', teamId })
+}
+
 /** Workspaces whose two tokens are stored; asks nobody for access. */
 async function storedWorkspaces(store: TokenStore): Promise<string[]> {
   const teams: string[] = []
-  for (const teamId of await store.slackTeams()) {
-    if (await store.has({ kind: 'slack-user-token', teamId }) && await store.has({ kind: 'slack-app-token', teamId })) teams.push(teamId)
-  }
+  for (const teamId of await store.slackTeams()) if (await bothStored(store, teamId)) teams.push(teamId)
   return teams
 }
 

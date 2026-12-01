@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
 import { EnvFileModeError, type TokenStore } from '../secrets.ts'
 import { DevCopyRefused } from '../service/app.ts'
+import { openRepo } from '../store/repo.ts'
 import { runRouter, runSlackRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
 
@@ -242,6 +243,22 @@ describe('the router process (4.6)', () => {
       expect(await Promise.race([r!.done.then(() => 'restarted'), Bun.sleep(service ? 5_000 : 150).then(() => 'stayed')])).toBe(service ? 'restarted' : 'stayed')
       await r!.stop()
       if (!service) t.cleanup()
+    }
+  })
+
+  test('only a service shows a stored workspace it could not read as down: nobody looks again for an on-demand one (4.3)', async () => {
+    const tokens: TokenStore = { backend: 'env', slackTeams: async () => [], has: async () => false, get: async () => null }
+    for (const service of [false, true]) {
+      t = tempHome()
+      const repo = openRepo(join(t.home, 'state.db'))
+      repo.accounts.upsert({ platform: 'slack', workspace: 'slack:T0123ABCD', workspaceName: 'Example Co', selfUserId: 'U0111SELF', connectedAt: 1, lastEventAt: null })
+      repo.close()
+      const r = await runSlackRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 60_000 })
+      running.push(r!)
+      const status = (await (await request(t.paths.sock, 'GET', '/status', undefined)).json()) as { accounts: Array<{ state: string }> }
+      expect(status.accounts.map((a) => a.state)).toEqual(service ? ['down'] : [])
+      await r!.stop()
+      t.cleanup()
     }
   })
 
