@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
 import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
-import { pluginCommands } from '../service/app.ts'
+import { PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
 import { readRecord, recordPath } from '../service/assistant-files.ts'
 import {
   type Fetch,
@@ -260,6 +260,9 @@ describe('runSetup', () => {
     expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
     const output = io.said.join('\n')
     for (const line of pluginCommands(join(home, 'app/current'))) expect(output).toContain(line)
+    expect(output).toContain(PLUGIN_OPTIONS_NOTE)
+    // The deny rules stay in the folder when the role moves (9.3).
+    expect(output).toContain('a session you give the role with /tsukumo assistant here does not')
     expect(output).not.toContain('CLAUDE_CODE_PLUGIN_DIR')
     expect(output).toContain('bun run deploy')
     expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)

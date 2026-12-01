@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
 import { request, routerPaths, routerPid } from '../ipc/client.ts'
-import { appPaths, pluginCommands } from '../service/app.ts'
+import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
 import { ASSISTANT_FILES, fillTemplate, recordFile } from '../service/assistant-files.ts'
 
 /** Slack caps an app's display name at 35 characters; "'s AI" takes 5. */
@@ -268,8 +268,9 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
       '',
       'After the deploy, install the Claude Code plugin from the deployed copy (setup does not touch ~/.claude):',
       ...pluginCommands(appPaths(tsukumoHome).current).map((line) => `  ${line}`),
+      PLUGIN_OPTIONS_NOTE,
       '',
-      'Optional, in ~/.claude/settings.json: the same deny rules for your other sessions (the assistant folder has them already):',
+      'In ~/.claude/settings.json: the same deny rules for your other sessions. The assistant folder has them already; a session you give the role with /tsukumo assistant here does not, unless you add them:',
       JSON.stringify(otherSessions, null, 2),
       '',
       `Then start the assistant: cd ${join(tsukumoHome, 'assistant')} && claude`,

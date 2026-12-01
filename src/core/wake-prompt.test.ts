@@ -108,6 +108,12 @@ describe('header and framing (8.1)', () => {
     expect(read('templates/assistant/CLAUDE.md')).toContain("In **draft** and **notify**, don't write or draft a refusal")
   })
 
+  test('9.3: the role follows a hand-over, the folder deny rules do not; the template and the design say so', () => {
+    const read = (path: string): string => readFileSync(join(import.meta.dir, '../..', path), 'utf8')
+    expect(read('templates/assistant/CLAUDE.md')).toContain('a session given the role elsewhere has only this rule, unless {{NAME}} added the same deny rules')
+    expect(read('docs/design/v2.md')).toContain('the folder\'s deny rules do not, so a Lead that takes over handles untrusted chat without them')
+  })
+
   test('15.6: a replacement draft in a person turn needs needs_approval, or it posts; every text says so', () => {
     const line = "In a turn the person typed a post goes out at once, so to replace a draft they deleted pass allow_duplicate and needs_approval: true: that makes a new draft; allow_duplicate alone posts it."
     const read = (path: string): string => readFileSync(join(import.meta.dir, '../..', path), 'utf8')

@@ -15,7 +15,7 @@ import { lockEffects } from '../router/main.ts'
 import type { Logger } from '../router/log.ts'
 import { takeOver } from '../router/takeover.ts'
 import { BACKUP_RE, fileTime, schemaVersion, soundAt } from '../store/db.ts'
-import { appPaths, pluginCommands, type AppPaths } from './app.ts'
+import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands, type AppPaths } from './app.ts'
 import { updateAssistantFiles } from './assistant-files.ts'
 import { readJournal, type Journal } from './journal.ts'
 import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
@@ -553,6 +553,7 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
       'The Claude Code plugin loads from this copy. If it is not installed yet, run these once (deploy does not touch ~/.claude):',
       ...pluginCommands(c.app.current).map((line) => `  ${line}`),
       'A CLAUDE_CODE_PLUGIN_DIRS line in ~/.claude/settings.json that names this plugin wins over the installed one: remove it.',
+      PLUGIN_OPTIONS_NOTE,
       'Sessions open now keep their plugin until /reload-plugins or a restart.',
     ].join('\n'))
     return true
