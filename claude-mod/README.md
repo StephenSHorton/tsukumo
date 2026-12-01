@@ -20,9 +20,9 @@ claude plugin install tsukumo@tsukumo
 
 Claude Code loads the plugin in place through the `current` link, so the plugin, the tools and the router all come from one deployed commit. After a deploy, new sessions load the new version; run `/reload-plugins` in open ones or restart them. No `claude plugin update` is needed. If a marketplace named `tsukumo` is already there from another source, run `claude plugin marketplace remove tsukumo` first. Without a deploy (no launchd), add the checkout as the marketplace instead.
 
-**Moving from the old env lines.** Remove `CLAUDE_CODE_PLUGIN_DIRS` (or this plugin's folder from it) and `CLAUDE_CODE_PLUGIN_DIR_WATCH` from `env` in `~/.claude/settings.json`, rename `pluginConfigs["tsukumo@inline"]` to `["tsukumo@tsukumo"]` if it is there, run the two commands, and restart your sessions. If the env line stays, its copy replaces the installed one without saying so; Claude Code loads only one plugin of a name, so nothing runs twice.
+**Moving from the old env lines.** Remove `CLAUDE_CODE_PLUGIN_DIRS` (or this plugin's folder from it) and `CLAUDE_CODE_PLUGIN_DIR_WATCH` from `env` in `~/.claude/settings.json`, move the `options` under `pluginConfigs["tsukumo"]` or `pluginConfigs["tsukumo@inline"]` (whichever is there) to `pluginConfigs["tsukumo@tsukumo"].options`, run the two commands, and restart your sessions. If the env line stays, its copy replaces the installed one without saying so; Claude Code loads only one plugin of a name, so nothing runs twice.
 
-**Working on the plugin.** `claude --plugin-dir <checkout>/claude-mod` loads the checkout's plugin in that one session in place of the installed one. Its tools still run from the deployed copy, and its options are those of `tsukumo@inline`.
+**Working on the plugin.** `claude --plugin-dir <checkout>/claude-mod` loads the checkout's plugin in that one session in place of the installed one. Its tools still run from the deployed copy, and its options are those of `tsukumo` or `tsukumo@inline`, not `tsukumo@tsukumo`.
 
 **Options** (only if your paths differ):
 
