@@ -3,7 +3,7 @@
 // router if none is up, all inside a 25 s bound. Prints nothing else.
 
 import {
-  ensureRouter, nextDelay, request, routerPaths, RouterUnavailable, SocketPathTooLong, START_BACKOFF, tsukumoHome,
+  ensureRouter, nextDelay, request, routerPaths, RouterUnavailable, SocketPathTooLong, START_BACKOFF, START_TIMEOUT_MS, tsukumoHome,
   type Backoff, type RouterPaths, type RouterSpawner,
 } from '../ipc/client.ts'
 import { DevCopyRefused } from '../service/app.ts'
@@ -30,7 +30,8 @@ async function post(body: unknown, opts: CallOptions, signal: AbortSignal): Prom
 
 async function send(body: unknown, opts: CallOptions, signal: AbortSignal, deadline: number): Promise<OpResult> {
   const backoff = opts.startBackoff ?? START_BACKOFF
-  await ensureRouter(opts.paths, { spawner: opts.spawner, deadline, backoff, signal })
+  // A start is waited out for 15 s (4.3), never past the call's own bound.
+  await ensureRouter(opts.paths, { spawner: opts.spawner, deadline: Math.min(Date.now() + START_TIMEOUT_MS, deadline), backoff, signal })
   // A router answers /status while its adapters connect, and refuses ops as `starting` until
   // they are up. The op did not run, so asking again within the bound is safe (4.3, 4.4).
   for (let delay = backoff.initialMs; ; delay = nextDelay(delay, backoff)) {
@@ -56,10 +57,12 @@ export async function runCall(input: string, opts: CallOptions): Promise<OpResul
       reject(new Timeout())
     }, timeoutMs)
   })
+  const deadline = Date.now() + timeoutMs
   try {
-    return await Promise.race([send(body, opts, abort.signal, Date.now() + timeoutMs), timedOut])
+    return await Promise.race([send(body, opts, abort.signal, deadline), timedOut])
   } catch (err) {
-    if (err instanceof Timeout) return { ok: false, error: 'timeout' }
+    // A start that ran out with the bound, before the timer got to fire, is the bound's: one answer, not a race.
+    if (err instanceof Timeout || (err instanceof RouterUnavailable && Date.now() >= deadline)) return { ok: false, error: 'timeout' }
     if (err instanceof RouterUnavailable) return { ok: false, error: 'router_unavailable', detail: err.message }
     if (err instanceof DevCopyRefused) return { ok: false, error: 'dev_checkout', detail: err.message }
     return { ok: false, error: 'connection_failed' }

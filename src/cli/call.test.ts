@@ -88,6 +88,15 @@ describe('runCall', () => {
     expect(r).toEqual({ ok: false, error: 'timeout' })
     expect(spawned).toBe(1)
   })
+
+  test('a start that runs out with the bound answers timeout, even when the timer has not fired yet', async () => {
+    t = tempHome()
+    // Holds the event loop past the bound: the start's own wait then ends before the timer can run.
+    const r = await runCall(JSON.stringify({ op: 'status', sessionId: 'sess-0001' }), {
+      paths: t.paths, timeoutMs: 100, spawner: () => Bun.sleepSync(150),
+    })
+    expect(r).toEqual({ ok: false, error: 'timeout' })
+  })
 })
 
 describe('call.ts process (4.4 CLI contract)', () => {
