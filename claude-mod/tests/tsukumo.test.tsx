@@ -7,6 +7,7 @@ import { holdsFile } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { isSlackLink } from '../hooks/notices'
+import { fitParts } from '../hooks/pane/band'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
 import { enqueueWake, notifyText, rowsFrom, rowsNotified, withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText, TOOLS } from '../hooks/tools'
@@ -1062,6 +1063,45 @@ describe('the band of the assistant session (U14)', () => {
     expect((await ui.find({ type: 'Text', text: '· disconnected' }))?.props).toMatchObject({ color: '#E01E5A' })
     await ui.unmount()
     expect(await bandTexts($)).toEqual(['❖', 'Slack', '· disconnected'])
+  })
+
+  test('a link still starting says so in words: without colour it never reads as all clear', async ($, on) => {
+    const w = world(on, { attach: { chunks: [], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['❖', 'Slack', '· connecting'])
+  })
+
+  test('a narrow band leaves out what is least needed, whole, and never runs past its width', async ($, on) => {
+    const busy: Partial<RouterStatus> = {
+      draftNotices: [{ ...NOTICE, person: 'A rather long display name xx' }], inbox: { ...QUIET.inbox, queued: 3 },
+      pendingDrafts: 2, paused: true, warnings: ['w'],
+    }
+    const w = world(on, { attach: { chunks: [HELLO, pushed(busy)], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const at = async (bodyColumns: number) => {
+      const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns }, surface: 'terminal' } as never)
+      const texts = (await ui.findAll({ type: 'Text' })).map((t: { text: string }) => t.text)
+      await ui.unmount()
+      return texts
+    }
+    const wide = await at(200)
+    expect(wide).toEqual(expect.arrayContaining(['· 3 waiting', '· 2 drafts blocked', '· paused', '· 1 warning']))
+    const narrow = await at(70)
+    expect(narrow.join(' ')).toContain('draft for A rather long')
+    expect(narrow).toContain('· 3 waiting')
+    expect(narrow).not.toContain('· 1 warning')
+    // ❖ Slack, the parts with their gaps, and ☰.
+    expect(narrow.join(' ').length + 4).toBeLessThanOrEqual(70)
+  })
+
+  test('parts fit by need, and keep their order', () => {
+    const parts = [{ width: 10, rank: 0, el: 'a' }, { width: 5, rank: 2, el: 'b' }, { width: 8, rank: 1, el: 'c' }]
+    expect(fitParts(parts, 30)).toEqual(['a', 'b', 'c'])
+    expect(fitParts(parts, 19)).toEqual(['a', 'c'])
+    expect(fitParts(parts, 15)).toEqual(['a', 'b'])
+    expect(fitParts(parts, 4)).toEqual([])
   })
 
   test('it follows the pushed status, and ☰ opens the pane', async ($, on) => {

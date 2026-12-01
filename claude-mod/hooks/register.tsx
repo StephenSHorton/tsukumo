@@ -959,7 +959,7 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
   ])
   if (isAssistant || link.state === 'up' || link.state === 'starting' || link.state === 'down') {
     const canOpen = await canOpenLinks($, e.surface)
-    return band(uiOf($, e), { status, link, isWakeTurn: turn?.origin.kind === 'wake', canOpen }, {
+    return band(uiOf($, e), { status, link, isWakeTurn: turn?.origin.kind === 'wake', canOpen, columns: e.props.bodyColumns }, {
       open: () => void openPane($),
       openNotice: id => void openNotice($, id),
     })
