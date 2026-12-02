@@ -9,6 +9,11 @@
       "name": "tsukumo",
       "description": "Your Slack chats in Claude Code: one assistant session wakes on your DMs, mentions and threads, and replies from your account under your speak-for-me rules.",
       "source": "./claude-mod"
+    },
+    {
+      "name": "tsukumo-look",
+      "description": "How Tsukumo's Slack wakes look in Claude Code: one collapsed line you can open, in place of the raw prompt.",
+      "source": "./claude-look"
     }
   ]
 }

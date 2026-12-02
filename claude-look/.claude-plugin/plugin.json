@@ -1,0 +1,9 @@
+{
+  "name": "tsukumo-look",
+  "version": "2.0.0-dev",
+  "description": "How Tsukumo's Slack wakes look in Claude Code: one collapsed line you can open, in place of the raw prompt. The model still reads the prompt as Tsukumo sent it.",
+  "author": {
+    "name": "Stephen Horton"
+  },
+  "types": "./types/index.d.ts"
+}

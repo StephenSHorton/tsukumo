@@ -12,12 +12,16 @@ const json = (path: string) => JSON.parse(readFileSync(join(ROOT, path), 'utf8')
 describe('the installed plugin (10.4)', () => {
   test('the printed commands name this marketplace and its plugin, which is a folder of the copy', () => {
     const marketplace = json('.claude-plugin/marketplace.json')
-    const [plugin, ...rest] = marketplace.plugins
+    const [plugin, look, ...rest] = marketplace.plugins
     expect(rest).toEqual([])
     expect(pluginCommands('/h/app/current')).toEqual([
       'claude plugin marketplace add /h/app/current',
       `claude plugin install ${plugin.name}@${marketplace.name}`,
+      `claude plugin install ${look.name}@${marketplace.name}`,
     ])
+    expect(look.source).toBe('./claude-look')
+    expect(look.version).toBeUndefined()
+    expect(json('claude-look/.claude-plugin/plugin.json').name).toBe(look.name)
     // A relative source is loaded in place; a version here would pin it.
     expect(plugin.source).toBe('./claude-mod')
     expect(plugin.version).toBeUndefined()

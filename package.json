@@ -8,7 +8,7 @@
     "router": "bun run src/router/main.ts",
     "setup": "bun run src/cli/setup.ts",
     "deploy": "bun --no-env-file src/cli/deploy.ts",
-    "typecheck": "tsc --noEmit && tsc -p claude-mod",
+    "typecheck": "tsc --noEmit && tsc -p claude-mod && tsc -p claude-look",
     "test": "bun test"
   },
   "dependencies": {
