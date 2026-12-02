@@ -12,6 +12,9 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput } from 'claude-code'
 
 import { ACCENT, MARK, MARK_PLAIN, type WakeCard, collapsed, footer, keyOf, readWake, timeOf, toggleLabel } from './card'
+import { toolLine } from './tool'
+
+const RED = '#E01E5A'
 
 const openAtom = atom({ plugin: 'tsukumo-look', key: 'open' } as const, [] as string[])
 const KEEP_OPEN = 200
@@ -85,7 +88,58 @@ async function drawWake($: EngineInterface, e: RenderInput<'UserMessage'>, next:
   )
 }
 
+/** A Tsukumo tool call as one line (and a draft's words under it); ctrl+o shows the call as it was. */
+async function drawTool($: EngineInterface, e: RenderInput<'ToolUse'>, next: (e: RenderInput<'ToolUse'>) => Promise<RenderElement>): Promise<RenderElement> {
+  if (e.props.isExpanded) return next(e)
+  const done = !e.props.isRunning
+  const line = toolLine(e.props.tool, e.props.input, e.props.output, done, e.props.isErrored, e.props.isInterrupted)
+  if (!line) return next(e)
+  const { Box, Text } = $.ui.resolve(e)
+  const plain = await isPlain($)
+  const accent = plain ? undefined : ACCENT
+  return (
+    <Box flexDirection="column">
+      <Box gap={1}>
+        <Text color={accent}>{plain ? MARK_PLAIN : MARK}</Text>
+        <Box flexShrink={0}>
+          <Text bold>{line.verb}</Text>
+        </Box>
+        <Box flexGrow={1} flexShrink={1}>
+          <Text wrap="truncate-end">
+            {line.detail ? <Text>{line.detail} </Text> : null}
+            {line.outcome ? (
+              <Text dimColor={!line.bad} color={line.bad && !plain ? RED : undefined}>
+                · {line.outcome}
+              </Text>
+            ) : done ? null : (
+              <Text dimColor>…</Text>
+            )}
+          </Text>
+        </Box>
+      </Box>
+      {line.body ? (
+        <Box paddingLeft={2}>
+          <Text dimColor wrap="wrap">
+            {line.body}
+          </Text>
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+/** The JSON result under a Tsukumo tool row: the line above says how it ended, so nothing here unless ctrl+o. */
+async function drawToolResult($: EngineInterface, e: RenderInput<'ToolResult'>, next: (e: RenderInput<'ToolResult'>) => Promise<RenderElement>): Promise<RenderElement> {
+  if (e.props.isExpanded) return next(e)
+  if (!toolLine(e.props.tool, {}, e.props.output, true, e.props.isErrored)) return next(e)
+  const { Box } = $.ui.resolve(e)
+  return <Box />
+}
+
 export const register: Register = on => {
   // Only the tsukumo plugin's own prompts: its name is on the row's origin.
   on('ui.render', { component: 'UserMessage', props: { origin: { kind: 'plugin', name: 'tsukumo' } } }, async ($, e, next) => drawWake($, e, next))
+  // The tsukumo plugin's own tools (mcp__tsukumo__*): one line each in place of the call and its JSON.
+  on('ui.render', { component: 'ToolUse', props: { tool: /^mcp__tsukumo__/ } }, async ($, e, next) => drawTool($, e, next))
+  on('ui.render', { component: 'ToolResult', props: { tool: /^mcp__tsukumo__/ } }, async ($, e, next) => drawToolResult($, e, next))
 }
