@@ -1342,8 +1342,28 @@ class CoreEngineImpl implements CoreEngine {
       })
       if (!posted.ok) return result('refused', tier, posted.why === 'post_failed' ? `post_failed: ${posted.detail}` : posted.why)
       if (replyTo !== null) this.answered(replyTo)
-      return result('posted', tier, 'posted', { ref: posted.refs[0]! })
+      return result('posted', tier, this.postedWhy(conversation, thread), { ref: posted.refs[0]! })
     })
+  }
+
+  /**
+   * A post can sit beside a draft of ours still in the person's message box
+   * there (U12: Tsukumo can't remove it), so the same words may go twice. Say
+   * so when a draft was placed at this destination within draftStaleHours and
+   * the person has not sent there since; Tsukumo can't see the box, so it is a
+   * "likely", never a certainty.
+   */
+  private postedWhy(conversation: Conversation, thread: string | null): string {
+    const since = this.now() - this.repo.settings.get('draftStaleHours') * 3_600_000
+    const lastPerson = this.repo.messages.list(conversation.ref, { thread, limit: SCOPE_SCAN })
+      .find((m) => m.authorKind === 'person')?.at ?? 0
+    const left = this.repo.drafts.list('placed').filter((d) => d.conversation === conversation.ref && d.thread === thread
+      && d.placedAt !== null && d.placedAt >= since && d.placedAt > lastPerson)
+    if (left.length === 0) return 'posted'
+    const ids = left.map((d) => d.id).join(', ')
+    return `posted; heads up: a draft of yours placed here earlier (${ids}) is likely still in the person's message box for ${conversation.name}, `
+      + 'and Tsukumo can\'t remove it. Tell them to delete it there, or the same words may go out twice. '
+      + 'Next time they say "send it" about a placed draft, tell them to press Send on it instead of posting a copy.'
   }
 
   /**

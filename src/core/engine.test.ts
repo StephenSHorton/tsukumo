@@ -1568,6 +1568,27 @@ describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)
     expect(h.adapter.draftCalls).toHaveLength(3)
   })
 
+  test('U12: a post where a placed draft is likely still in the box says so; not once the person sent there, nor past draftStaleHours', async () => {
+    await first()
+    const copy = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, text: 'Sounds good, see you then' })
+    expect(copy.status).toBe('posted')
+    expect(copy.why).toStartWith('posted; heads up: a draft of yours placed here earlier')
+    expect(copy.why).toContain(draftId)
+    expect(copy.why).toContain('press Send on it')
+    // The person sent there since: the box no longer holds it, so no warning.
+    await personPost(LATER, 'Sounds good, see you then')
+    await h.live(msg(DM, LATER + 1))
+    const after = await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'person' }, text: 'Friday works' })
+    expect(after).toMatchObject({ status: 'posted', why: 'posted' })
+  })
+
+  test('U12: an old placed draft, past draftStaleHours, gives no warning', async () => {
+    await first()
+    await h.advance(25 * 60 * MIN)
+    const copy = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, text: 'Sounds good' })
+    expect(copy).toMatchObject({ status: 'posted', why: 'posted' })
+  })
+
   test('U12: the first draft still in the box: Slack answers attached_draft_exists, the second is blocked and goes in on the person\'s next post there', async () => {
     await first()
     h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
