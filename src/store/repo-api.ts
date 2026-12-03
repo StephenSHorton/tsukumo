@@ -15,7 +15,7 @@
 
 import type { DraftDelivery, DraftState, InboxState, TurnOrigin, WakeState } from '../ipc/protocol.ts'
 import type {
-  Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, Platform, PolicyRule, SettingKey,
+  Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, MessageVia, Platform, PolicyRule, SettingKey,
   Settings, Tier, WakeReason,
 } from '../core/types.ts'
 
@@ -148,7 +148,7 @@ export interface StoredMessage {
   at: number
   editedAt: number | null
   deleted: boolean
-  via: 'live' | 'catchup'
+  via: MessageVia
 }
 
 export interface ThreadRow {
@@ -195,7 +195,7 @@ export interface ConversationRow {
 export interface StoreMessageInput {
   msg: ChatMessage
   author: AuthorKind
-  via: 'live' | 'catchup'
+  via: MessageVia
   /** Upserted first so the watermark has a row. */
   conversation: Conversation
   /** The content dedupe key (6.2), written in the same transaction. */

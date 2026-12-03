@@ -30,6 +30,7 @@ export function classify(ev: NormalizedEvent, ctx: ClassifyContext, settings: Cl
     case 'connection':
     case 'gap':
     case 'owed':
+    case 'joined':
       // No author on these; the engine handles withdrawal (rule 10) and catch-up.
       return { ev, author: 'other', wake: null }
   }

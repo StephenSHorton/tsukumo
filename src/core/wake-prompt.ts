@@ -12,6 +12,8 @@ import type { Account, ChatMessage, Conversation, Tier } from './types.ts'
 export interface PromptItem extends WakeItem {
   /** Found by catch-up (7.5); `receivedAt` is when the router fetched it. */
   missed?: { receivedAt: number }
+  /** Read back after the person joined the conversation (6.2); `receivedAt` is when the router fetched it. */
+  joined?: { receivedAt: number }
   /** Back from defer_message (7.6). */
   deferred?: { at: number; note?: string }
 }
@@ -117,6 +119,8 @@ function header(input: WakePromptInput): string {
   ]
   const missed = input.items.flatMap((i) => (i.missed ? [i.missed.receivedAt] : []))
   if (missed.length > 0) parts.push(`missed while Tsukumo was offline (received ${iso(Math.min(...missed))})`)
+  const joined = input.items.flatMap((i) => (i.joined ? [i.joined.receivedAt] : []))
+  if (joined.length > 0) parts.push(`sent just before you were added to this conversation (received ${iso(Math.min(...joined))})`)
   for (const i of input.items) {
     if (!i.deferred) continue
     const note = i.deferred.note ? `: ${flattenName(i.deferred.note, PROMPT_LIMITS.noteChars)}` : ''

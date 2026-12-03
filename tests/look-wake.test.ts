@@ -77,6 +77,12 @@ describe('reading a wake back', () => {
     expect(footer(card)).toContain('missed while Tsukumo was offline')
   })
 
+  test('the note on a mention sent just before the person joined goes to the footer', () => {
+    const card = readWake(build({ items: [item('x', { joined: { receivedAt: Date.UTC(2026, 10, 25, 9, 0, 0) } })] }))!
+    expect(card.notes).toEqual(['sent just before you were added to this conversation (received 2026-11-25T09:00:00Z)'])
+    expect(footer(card)).toContain('sent just before you were added to this conversation')
+  })
+
   test('names holding " · " keep the fields in place', () => {
     const card = readWake(build({
       account: { ...account, workspaceName: 'Acme · EU' },

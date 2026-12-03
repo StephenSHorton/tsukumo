@@ -346,12 +346,20 @@ export class SlackAdapter implements Adapter {
     return plan.type === 'delete' || this.membership.isMember(plan.channel) ? null : plan.channel
   }
 
-  /** The person's own join or leave line: only a reason to ask again, never the answer. */
+  /**
+   * The person's own join or leave line: only a reason to ask again, never the answer. A join, in any kind of
+   * channel, also tells the core to read back: Slack sent nothing from there before it, such as the @mention
+   * whose "invite them?" added the person seconds after it was posted.
+   */
   private noteOwnMembership(event: RawEvent): void {
     if (event.subtype !== 'channel_join' && event.subtype !== 'channel_leave') return
-    if (event.channel === undefined || event.user !== this.started().selfUserId) return
+    const s = this.started()
+    if (event.channel === undefined || event.user !== s.selfUserId) return
     this.membership.forget(event.channel)
     this.lanes.wake([event.channel])
+    if (event.subtype !== 'channel_join' || !isValidId('slack', 'conversation', event.channel)) return
+    const at = event.ts !== undefined ? tsToMs(event.ts) : this.clock.now()
+    s.ctx.emit({ type: 'joined', conversation: `slack:${s.teamId}/${event.channel}`, at })
   }
 
   private async handleSafely(payload: Record<string, unknown>, member: boolean): Promise<void> {

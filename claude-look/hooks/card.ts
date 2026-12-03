@@ -35,7 +35,7 @@ export type WakeCard = {
   workspace: string
   conversation: string
   tier: string
-  /** Header notes after the count: missed while offline, deferred. */
+  /** Header notes after the count: missed while offline, sent just before a join, deferred. */
   notes: string[]
   messages: WakeMessage[]
   /** Earlier messages sent along for context only. */
@@ -59,7 +59,7 @@ function attrsOf(s: string): Record<string, string> {
 
 const TIER = /^tier (auto|draft|notify|ignore)$/
 const COUNT = /^\d+ messages?$/
-const NOTE = /^(missed while Tsukumo was offline|you deferred this at )/
+const NOTE = /^(missed while Tsukumo was offline|sent just before you were added to this conversation|you deferred this at )/
 
 /**
  * Where the tier sits in the header's parts: the last `tier …` followed by the

@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
-  CHANNEL, DM, FakeClock, FakeScheduler, FakeSlackApi, OTHER, RecordingContext, SELF, SocketFarm, TEAM, fixture, settle, slackError,
+  CHANNEL, DM, FakeClock, FakeScheduler, FakeSlackApi, OTHER, PRIVATE, RecordingContext, SELF, SocketFarm, TEAM, fixture, settle, slackError,
 } from '../../../tests/fixtures/slack/fakes.ts'
 import { SlackAdapter } from './adapter.ts'
 import { LANE_MAX } from './lanes.ts'
@@ -156,6 +156,19 @@ describe('members only (6.2)', () => {
     x.say(CHANNEL, 6)
     await settle()
     expect(x.texts()).toEqual(['m2'])
+  })
+
+  test('the person\'s own join emits joined, in a private channel and a public one; another person\'s join and the person\'s leave do not', async () => {
+    const x = await started((a) => a.on('conversations.info', info(() => true)))
+    x.event({ channel: PRIVATE, channel_type: 'group', subtype: 'channel_join', user: SELF, ts: '1700000122.000100' })
+    x.event({ channel: PRIVATE, channel_type: 'group', subtype: 'channel_join', user: OTHER, ts: '1700000123.000100' })
+    x.say(OPEN, 5, { subtype: 'channel_join', user: SELF })
+    x.say(CHANNEL, 6, { subtype: 'channel_leave', user: SELF })
+    await settle()
+    expect(x.ctx.of('joined')).toEqual([
+      { type: 'joined', conversation: conv(PRIVATE), at: 1700000122000 },
+      { type: 'joined', conversation: conv(OPEN), at: 1700000105000 },
+    ])
   })
 
   test('a channel left without a leave line stops once its "yes" is too old; a listing without it stops it at once', async () => {

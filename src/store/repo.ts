@@ -10,7 +10,7 @@
 import type { Database } from 'bun:sqlite'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
 import {
-  SETTING_DEFAULTS, type Attachment, type AuthorKind, type ConversationKind, type Platform, type PolicyRule,
+  SETTING_DEFAULTS, type Attachment, type AuthorKind, type ConversationKind, type MessageVia, type Platform, type PolicyRule,
   type SettingKey, type Settings, type Tier, type WakeReason,
 } from '../core/types.ts'
 import type { DraftDelivery, DraftState, InboxState, PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
@@ -117,7 +117,7 @@ function toMessage(r: Raw): StoredMessage {
     authorId: str(r.author_id!), authorName: str(r.author_name!), authorKind: str(r.author_kind!) as AuthorKind,
     text: str(r.text!), files: r.files_json === null ? [] : (JSON.parse(str(r.files_json!)) as Attachment[]),
     at: num(r.at!), editedAt: numOrNull(r.edited_at!), deleted: r.deleted === 1,
-    via: str(r.via!) as 'live' | 'catchup',
+    via: str(r.via!) as MessageVia,
   }
 }
 

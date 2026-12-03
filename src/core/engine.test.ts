@@ -3319,3 +3319,92 @@ describe('reads', () => {
     expect(r.map((c) => c.ref).sort()).toEqual([CHAN, DM, `${WS}/G0456EFGH`].sort())
   })
 })
+
+describe('the person joins a conversation: a mention sent just before is read (6.2 Members only)', () => {
+  /** Message number of the join: the mention that brought the person in came 5 s before it. */
+  const JOIN = 9_000
+  const joinAt = msg(CHAN, JOIN).at
+  /** A root four hours before the join, whose reply carries the mention. */
+  const ROOT = JOIN - 4 * 3_600
+  const root = (over: Partial<ChatMessage> = {}) => msg(CHAN, ROOT, { isThreadRoot: true, latestReply: ts(JOIN - 5), ...over })
+  const mention = (over: Partial<ChatMessage> = {}) => msg(CHAN, JOIN - 5, { threadN: ROOT, mentions: [SELF], ...over })
+
+  async function joined(): Promise<void> {
+    h.adapter.emit({ type: 'joined', conversation: CHAN, at: joinAt })
+    await h.engine.idle()
+  }
+
+  test('a thread reply mentioning the person, under a root from hours before, wakes once, labelled as sent before the join; a message there that does not mention them does not', async () => {
+    h.adapter.seedMessage(root())
+    h.adapter.seedMessage(mention())
+    h.adapter.seedMessage(msg(CHAN, JOIN - 60))
+    await joined()
+    expect(h.repo.inbox.get(ref(CHAN, JOIN - 5))).toMatchObject({ state: 'queued', reason: 'mention', thread: ref(CHAN, ROOT) })
+    expect(h.repo.messages.get(ref(CHAN, JOIN - 5))!.via).toBe('joined')
+    expect(h.repo.inbox.get(ref(CHAN, JOIN - 60))).toBeNull()
+    expect(h.repo.messages.get(ref(CHAN, JOIN - 60))).toBeNull()
+    h.attach()
+    await h.engine.idle()
+    expect(h.wakes()).toHaveLength(1)
+    expect(h.wakes()[0]!.prompt).toContain('sent just before you were added to this conversation (received ')
+    expect(h.wakes()[0]!.prompt).not.toContain('missed while Tsukumo was offline')
+  })
+
+  test('a mention search names only after the settle wait, in a root history does not reach, still wakes', async () => {
+    const OLD = JOIN - 9 * 24 * 3_600
+    h.adapter.seedMessage(msg(CHAN, OLD, { isThreadRoot: true }))
+    h.adapter.seedMessage(msg(CHAN, JOIN - 5, { threadN: OLD, mentions: [SELF] }))
+    h.adapter.scriptSearch((_since, n) => ({
+      newest: new Map([[CHAN, ts(JOIN - 5)]]),
+      threads: new Map(n === 1 ? [] : [[ref(CHAN, OLD), [ref(CHAN, JOIN - 5)]]]),
+    }))
+    await joined()
+    expect(h.adapter.searches).toHaveLength(2)
+    expect(h.adapter.searches[0]).toBeLessThan(joinAt - 5_000)
+    expect(h.sleeps).toContain(SEARCH_SETTLE_MS)
+    expect(h.repo.inbox.get(ref(CHAN, JOIN - 5))).toMatchObject({ state: 'queued', reason: 'mention' })
+  })
+
+  test('a join read twice wakes once', async () => {
+    h.adapter.seedMessage(root())
+    h.adapter.seedMessage(mention())
+    await joined()
+    await joined()
+    h.attach()
+    await h.engine.idle()
+    expect(h.wakes()).toHaveLength(1)
+    expect(h.wakes()[0]!.prompt.split(`message ${JOIN - 5}`)).toHaveLength(2)
+  })
+
+  test('a mention the person already answered there is stored without waking; one from before the lookback is left alone', async () => {
+    h.adapter.seedMessage(root({ latestReply: ts(JOIN - 2) }))
+    h.adapter.seedMessage(mention())
+    h.adapter.seedMessage(msg(CHAN, JOIN - 2, { threadN: ROOT, ...fromSelf }))
+    h.adapter.seedMessage(msg(CHAN, JOIN - 3_600, { mentions: [SELF] }))
+    await joined()
+    expect(h.repo.messages.get(ref(CHAN, JOIN - 5))).not.toBeNull()
+    expect(h.repo.inbox.get(ref(CHAN, JOIN - 5))).toBeNull()
+    expect(h.repo.messages.get(ref(CHAN, JOIN - 3_600))).toBeNull()
+  })
+
+  test('a read that fails for a moment is tried again, not given up: the join is not sent again', async () => {
+    h.adapter.seedMessage(root())
+    h.adapter.seedMessage(mention())
+    const history = h.adapter.history.bind(h.adapter)
+    let failures = 1
+    h.adapter.history = (c, o) => {
+      if (failures-- > 0) throw new TransientBeforeSend('connect refused')
+      return history(c, o)
+    }
+    await joined()
+    expect(h.repo.inbox.get(ref(CHAN, JOIN - 5))).toMatchObject({ state: 'queued', reason: 'mention' })
+  })
+
+  test('nothing is read in a conversation the person is not in by then', async () => {
+    h.adapter.seedMessage(root())
+    h.adapter.seedMessage(mention())
+    h.adapter.notIn.add(CHAN)
+    await joined()
+    expect(h.repo.messages.get(ref(CHAN, JOIN - 5))).toBeNull()
+  })
+})

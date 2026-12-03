@@ -1,7 +1,7 @@
 // Catch-up after downtime, M1 part (design v2, section 7.5): which reads to
 // make, from where, in what order, and which fetched messages are already
 // answered (pure), and the runner that makes the reads and hands each message
-// to the engine's pipeline with via 'catchup'.
+// to the engine's pipeline with via 'catchup' ('joined' for the read back after a join).
 
 import type { Adapter, Changed } from '../adapters/adapter.ts'
 import { AuthRevoked, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapters/adapter.ts'
@@ -791,4 +791,85 @@ async function runRead(io: CatchupIO, adapter: Adapter, read: CatchupRead): Prom
   for (const m of fetched) if (!(await io.ingest(adapter, m, answered.has(m.ref)))) unstored++
   // The read is not done: its marker stays and the conversation is owed a read (7.5 step 6).
   if (unstored > 0) throw new Error(`${unstored} fetched ${unstored === 1 ? 'message' : 'messages'} could not be stored`)
+}
+
+/** How far before the person's own join a join read looks for a mention that brought them in (6.2 Members only). */
+export const JOIN_LOOKBACK_MS = 10 * 60_000
+
+/**
+ * The person joined `conversation` at `at` (epoch ms). Slack sent nothing from
+ * there before the join, so an @mention whose "invite them?" added them was
+ * never heard. Reads [at - JOIN_LOOKBACK_MS, at]: history with roots back
+ * ROOTS_BACK_MS and the replies of roots with a reply in the span, then the
+ * threads search names there, searched again after SEARCH_SETTLE_MS for index
+ * lag. Only messages that mention the person go in, with what they answered
+ * there; other messages from before the join are not theirs to answer.
+ * Catch-up's markers and search bound are left alone. Failures are logged and
+ * end the read: the join is not replayed.
+ */
+export async function runJoinRead(io: CatchupIO, adapter: Adapter, conversation: string, at: number): Promise<void> {
+  try {
+    await joinRead(io, adapter, conversation, at)
+  } catch (err) {
+    if (err instanceof CatchupStopped) return
+    io.log('warn', 'join read failed; a mention sent just before the join may be missed', { conversation, err })
+  }
+}
+
+async function joinRead(io: CatchupIO, adapter: Adapter, conversation: string, at: number): Promise<void> {
+  const platform = adapter.platform
+  const self = adapter.account.selfUserId
+  const from = at - JOIN_LOOKBACK_MS
+  const oldest = messageIdAt(platform, from)
+  const limit = CATCHUP_READ_LIMIT
+  if (adapter.isMember) {
+    const member = await untilDone(io, 'membership', () => adapter.isMember!(conversation), UNCLEAR_TRIES)
+    if (member.outcome !== 'done' || !member.value) {
+      if (member.outcome !== 'stopped') io.log('info', 'join read skipped: not known to be in the conversation', { conversation, outcome: member.outcome })
+      return
+    }
+  }
+  // Retried as catch-up's reads are (a 429 pauses, never skips): the join is not sent again.
+  const read = async (what: string, call: (oldest: string) => AsyncIterable<ChatMessage>, start: string): Promise<ChatMessage[]> => {
+    const r = await untilDone(io, what, () => readAll(io, call, start))
+    if (r.outcome === 'done') return r.value
+    if (r.outcome === 'stopped') throw new CatchupStopped()
+    throw new Error(`${what}: ${r.outcome}`)
+  }
+  let stored = 0
+  const ingest = async (fetched: ChatMessage[]): Promise<void> => {
+    const answered = answeredInCatchup(fetched)
+    const mine = fetched.filter((m) => m.at > from && m.at <= at && m.mentions.includes(self))
+    mine.sort((a, b) => a.at - b.at || compareMessageRefs(a.ref, b.ref))
+    for (const m of mine) if (await io.ingest(adapter, m, answered.has(m.ref))) stored++
+  }
+  const threadsRead = new Set<string>()
+  const replies = async (root: string): Promise<ChatMessage[]> => {
+    if (threadsRead.has(root)) return []
+    threadsRead.add(root)
+    return (await read('join replies', (o) => adapter.replies(root, { oldest: o, limit }), oldest)).filter((m) => m.ref !== root)
+  }
+  const fetched = await read('join history', (o) => adapter.history(conversation, { oldest: o, limit }), messageIdAt(platform, at - ROOTS_BACK_MS))
+  const after = (id: string | undefined): boolean => id !== undefined && compareMessageIds(platform, id, oldest) > 0
+  // Replies first, so a top-level mention answered in its thread is known answered.
+  for (const root of fetched.filter((m) => m.isThreadRoot && after(m.latestReply))) fetched.push(...(await replies(root.ref)))
+  await ingest(fetched)
+  if (adapter.changedSince) {
+    // Roots older than ROOTS_BACK_MS, or whose latest reply history does not show: search names them.
+    const searched = async (): Promise<void> => {
+      const found = await untilDone(io, 'join search', () => adapter.changedSince!(from), UNCLEAR_TRIES)
+      if (found.outcome === 'stopped') throw new CatchupStopped()
+      if (found.outcome !== 'done') {
+        io.log('warn', 'join search gave up; a mention in an older thread there may be missed', { conversation, outcome: found.outcome })
+        return
+      }
+      for (const root of found.value.threads.keys()) if (conversationOf(root) === conversation) await ingest(await replies(root))
+    }
+    const searchedAt = io.now()
+    await searched()
+    await io.wait(Math.max(0, searchedAt + SEARCH_SETTLE_MS - io.now()))
+    if (io.stopped()) return
+    await searched()
+  }
+  io.log('info', 'join read done', { conversation, mentions: stored })
 }

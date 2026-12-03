@@ -13,7 +13,7 @@ import {
   type OpResultMap, type RouterStatus, type RouterToAssistant, type SendResult, type TurnOrigin, type WakeItem,
 } from '../ipc/protocol.ts'
 import type { DraftRow, InboxRow, Repo, SessionRow, WakeRow } from '../store/repo-api.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup, markBeforeConnect } from './catchup.ts'
+import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup, runJoinRead, markBeforeConnect, type CatchupIO } from './catchup.ts'
 import { classify } from './classify.ts'
 import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide } from './gate.ts'
@@ -22,7 +22,7 @@ import { type DetachGrace, nextDueAt, runDueTimers, TIMER_MS } from './inbox-tim
 import { resolveTier } from './policy.ts'
 import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type {
-  Account, ChatMessage, Classified, ClassifyContext, ConnectionState, Conversation, GateInput, NormalizedEvent,
+  Account, ChatMessage, Classified, ClassifyContext, ConnectionState, Conversation, GateInput, MessageVia, NormalizedEvent,
   SettingKey, Settings, Tier,
 } from './types.ts'
 import { buildWakePrompt, escapeAttr, escapeBody, type PromptItem } from './wake-prompt.ts'
@@ -398,6 +398,10 @@ class CoreEngineImpl implements CoreEngine {
         this.track(this.caughtUpThen(ev.workspace, this.catchUp(adapter, snapshot)))
         return
       }
+      case 'joined':
+        // Not awaited: its reads ingest through this queue, and its second search waits SEARCH_SETTLE_MS.
+        this.track(runJoinRead(this.catchupIO('joined'), adapter, ev.conversation, ev.at))
+        return
       case 'owed':
         // 6.2 Members only: not known to be joined yet, so nothing is stored; a listing decides at the next catch-up.
         oweRead(this.repo, adapter.platform, { workspace: adapter.account.workspace, conversation: ev.conversation, at: ev.at })
@@ -470,7 +474,7 @@ class CoreEngineImpl implements CoreEngine {
     return s ? (s.label ?? s.sessionId) : null
   }
 
-  private async classifyMessage(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', eventId: string): Promise<Classified> {
+  private async classifyMessage(adapter: Adapter, msg: ChatMessage, via: MessageVia, eventId: string): Promise<Classified> {
     const settings = this.repo.settings.all()
     const ev: NormalizedEvent = { type: 'message', eventId, msg, via }
     const c = classify(ev, this.classifyContext(adapter.account), settings)
@@ -507,7 +511,7 @@ class CoreEngineImpl implements CoreEngine {
   }
 
   /** handleMessage for an event; a message it could not store is owed a catch-up read (7.5 step 6). */
-  private async handleOwed(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', dedupeKey: string, answered: boolean): Promise<void> {
+  private async handleOwed(adapter: Adapter, msg: ChatMessage, via: MessageVia, dedupeKey: string, answered: boolean): Promise<void> {
     try {
       await this.handleMessage(adapter, msg, via, dedupeKey, answered)
     } catch (err) {
@@ -516,7 +520,7 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
-  private async handleMessage(adapter: Adapter, msg: ChatMessage, via: 'live' | 'catchup', dedupeKey: string, answered: boolean): Promise<void> {
+  private async handleMessage(adapter: Adapter, msg: ChatMessage, via: MessageVia, dedupeKey: string, answered: boolean): Promise<void> {
     const c = await this.classifyMessage(adapter, msg, via, dedupeKey)
     let conversation = this.conversationFor(msg)
     if (inThread(msg) && msg.thread !== undefined && (c.author === 'person' || c.author === 'agent' || this.repo.threads.get(msg.thread))) {
@@ -748,6 +752,7 @@ class CoreEngineImpl implements CoreEngine {
       return [{
         msg, reason: row.reason, tier: row.tier, ...(postedBy !== undefined && { postedBy }),
         ...(stored.via === 'catchup' && { missed: { receivedAt: row.createdAt } }),
+        ...(stored.via === 'joined' && { joined: { receivedAt: row.createdAt } }),
         ...(row.deferUntil !== null && { deferred: { at: row.deferUntil, ...(row.note !== null && { note: row.note }) } }),
       }]
     })
@@ -1242,15 +1247,19 @@ class CoreEngineImpl implements CoreEngine {
   // ---------------------------------------------------------------- catch-up
 
   private catchUp(adapter: Adapter, snapshot: ReadonlyMap<string, string>): Promise<void> {
-    return runCatchup({
+    return runCatchup(this.catchupIO(), adapter, snapshot)
+  }
+
+  private catchupIO(via: 'catchup' | 'joined' = 'catchup'): CatchupIO {
+    return {
       repo: this.repo, now: this.now, log: this.log,
       ingest: (a, m, answered) => {
-        const ev: NormalizedEvent = { type: 'message', eventId: contentKey(m.ref), msg: m, via: 'catchup' }
+        const ev: NormalizedEvent = { type: 'message', eventId: contentKey(m.ref), msg: m, via }
         let failed = false
         return this.enqueue(async () => {
           if (this.park(a, ev) || this.repo.seenEvents.has(ev.eventId) || this.repo.messages.get(m.ref)) return
           try {
-            await this.handleMessage(a, m, 'catchup', ev.eventId, answered)
+            await this.handleMessage(a, m, via, ev.eventId, answered)
           } catch (err) {
             failed = this.repo.messages.get(m.ref) === null
             throw err
@@ -1262,7 +1271,7 @@ class CoreEngineImpl implements CoreEngine {
       failed: (ws, what) => void (what === null ? this.catchupFailures.delete(ws) : this.catchupFailures.set(ws, what)),
       stopped: () => this.stopped,
       wait: (ms) => Promise.race([this.sleep(ms), this.stopSignal]),
-    }, adapter, snapshot)
+    }
   }
 
   // ---------------------------------------------------------------------- ops
@@ -1625,6 +1634,7 @@ function eventWorkspace(ev: NormalizedEvent): string | null {
     case 'gap':
       return ev.workspace
     case 'owed':
+    case 'joined':
       return workspaceOf(ev.conversation)
     case 'connection':
       return null
