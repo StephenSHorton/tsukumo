@@ -1,0 +1,20 @@
+{
+  "v": 10,
+  "user": {
+    "id": "300000000000000001",
+    "username": "tsukumo",
+    "bot": true
+  },
+  "guilds": [
+    {
+      "id": "300000000000000010",
+      "unavailable": true
+    },
+    {
+      "id": "300000000000000020",
+      "unavailable": true
+    }
+  ],
+  "session_id": "s0000000000000000000000000000000",
+  "resume_gateway_url": "wss://gateway.discord.gg"
+}
