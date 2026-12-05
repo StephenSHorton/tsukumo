@@ -8,8 +8,8 @@
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { parseArgs } from 'node:util'
-import { currentSid, profileHome, systemRoot } from '../platform/windows.ts'
-import { parseHolder, pidExists, winProcess, type LockHolder, type WinProcess } from '../router/singleton.ts'
+import { currentSid, POWERSHELL, profileHome, runSystem, systemRoot, type Runner } from '../platform/windows.ts'
+import { parseHolder, pidExists, type LockHolder } from '../router/singleton.ts'
 import { appPaths, readPointer, type Pointer } from './app.ts'
 
 /** launchd's ThrottleInterval (4.6): at most one start per this long. */
@@ -51,10 +51,23 @@ export function holdStands(raw: string | null, isWriter: (writer: LockHolder) =>
 }
 
 /** 4.3 Process identity on Windows: the pid exists and its process started no later than it wrote the hold. */
-export function writerRuns(writer: LockHolder, fx: { pidExists: (pid: number) => boolean; process: (pid: number) => WinProcess | null }): boolean {
+export function writerRuns(writer: LockHolder, fx: { pidExists: (pid: number) => boolean; created: (pid: number) => number | null }): boolean {
   if (!fx.pidExists(writer.pid)) return false
-  const p = fx.process(writer.pid)
-  return p !== null && p.created <= writer.startedAt
+  const created = fx.created(writer.pid)
+  return created !== null && created <= writer.startedAt
+}
+
+/**
+ * When a process started (Win32_Process), or null. Only the time: a deploy run
+ * elevated hides its command line from the launcher, never its start.
+ */
+export function processCreated(pid: number, run: Runner = runSystem): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  const script = `$ProgressPreference='SilentlyContinue'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') }`
+  const r = run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env: { SystemRoot: systemRoot() }, timeoutMs: 15_000 })
+  const when = r.stdout.replace(/^﻿/, '').trim()
+  const created = Date.parse(when)
+  return r.code === 0 && /(?:Z|[+-]00:00)$/.test(when) && Number.isFinite(created) ? created : null
 }
 
 /** The launcher's `held`: whether the hold stands; a left-over hold is noted once and ignored. */
@@ -147,7 +160,7 @@ async function superviseLive(home: string, tokenStore: string | undefined, errLo
   const config: LauncherConfig = { home, userHome: profileHome(currentSid()), systemRoot: systemRoot(), ...(tokenStore ? { tokenStore } : {}) }
   await supervise(config, {
     readPointer: () => readPointer(home),
-    held: holdCheck(() => readOrNull(paths.launcherHold), (writer) => writerRuns(writer, { pidExists, process: (pid) => winProcess(pid) }), note),
+    held: holdCheck(() => readOrNull(paths.launcherHold), (writer) => writerRuns(writer, { pidExists, created: (pid) => processCreated(pid) }), note),
     async run(cmd) {
       const err = openSync(errLog, 'a')
       try {

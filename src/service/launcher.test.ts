@@ -3,11 +3,12 @@
 // processes of its own.
 
 import { describe, expect, test } from 'bun:test'
-import { pidExists, winProcess } from '../router/singleton.ts'
+import { POWERSHELL, systemRoot } from '../platform/windows.ts'
+import { pidExists } from '../router/singleton.ts'
 import { join, win32 } from 'node:path'
 import type { Pointer } from './app.ts'
 import {
-  holdCheck, holdStands, launcherArgs, routerCommand, supervise, THROTTLE_MS, writerRuns, type LauncherConfig, type LauncherEffects, type RouterCommand,
+  holdCheck, holdStands, launcherArgs, processCreated, routerCommand, supervise, THROTTLE_MS, writerRuns, type LauncherConfig, type LauncherEffects, type RouterCommand,
 } from './launcher.ts'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
@@ -132,11 +133,11 @@ describe('the hold stands only while the stop that wrote it runs (4.6)', () => {
 
   test('the writer is that pid, started no later than it wrote the hold: a reused pid is not it', () => {
     const alive = (pid: number) => pid === writer.pid
-    expect(writerRuns(writer, { pidExists: alive, process: () => ({ created: 4_000, commandLine: 'bun deploy.ts' }) })).toBe(true)
-    expect(writerRuns(writer, { pidExists: alive, process: () => ({ created: 6_000, commandLine: 'notepad.exe' }) })).toBe(false)
-    expect(writerRuns(writer, { pidExists: alive, process: () => null })).toBe(false)
+    expect(writerRuns(writer, { pidExists: alive, created: () => 4_000 })).toBe(true)
+    expect(writerRuns(writer, { pidExists: alive, created: () => 6_000 })).toBe(false)
+    expect(writerRuns(writer, { pidExists: alive, created: () => null })).toBe(false)
     let asked = false
-    expect(writerRuns(writer, { pidExists: () => false, process: () => ((asked = true), null) })).toBe(false)
+    expect(writerRuns(writer, { pidExists: () => false, created: () => ((asked = true), null) })).toBe(false)
     expect(asked).toBe(false)
   })
 
@@ -163,10 +164,32 @@ describe('the hold stands only while the stop that wrote it runs (4.6)', () => {
   })
 })
 
-test.if(process.platform === 'win32')('Windows: the writer is checked on the real process table; a pid that started after the hold is not the writer', () => {
-  const real = { pidExists, process: (pid: number) => winProcess(pid) }
+test('a start time is read only as UTC, and nothing else is asked of the process', () => {
+  const asked: string[][] = []
+  const run = (out: string, code = 0) => (argv: string[]) => {
+    asked.push(argv)
+    return { code, stdout: out }
+  }
+  expect(processCreated(42, run('2026-12-05T01:02:03.4560000Z\r\n'))).toBe(Date.parse('2026-12-05T01:02:03.456Z'))
+  expect(processCreated(42, run('2026-12-05T01:02:03'))).toBeNull()
+  expect(processCreated(42, run(''))).toBeNull()
+  expect(processCreated(42, run('2026-12-05T01:02:03Z', 1))).toBeNull()
+  expect(processCreated(0, run('2026-12-05T01:02:03Z'))).toBeNull()
+  const script = Buffer.from(asked[0]!.at(-1)!, 'base64').toString('utf16le')
+  expect(script).toContain("ProcessId=42")
+  expect(script).not.toContain('CommandLine')
+})
+
+test.if(process.platform === 'win32')('Windows: the writer is checked on the real process table, an elevated one included; a pid that started after the hold is not the writer', () => {
+  const real = { pidExists, created: (pid: number) => processCreated(pid) }
   expect(writerRuns({ pid: process.pid, startedAt: Date.now() }, real)).toBe(true)
   expect(writerRuns({ pid: process.pid, startedAt: 0 }, real)).toBe(false)
+  // A process of SYSTEM, whose command line this account cannot read, as it cannot an elevated deploy's.
+  const system = Number(Bun.spawnSync([POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', '(Get-Process winlogon | Select-Object -First 1).Id'], {
+    env: { SystemRoot: systemRoot() }, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 15_000, windowsHide: true,
+  }).stdout.toString().trim())
+  expect(system).toBeGreaterThan(0)
+  expect(writerRuns({ pid: system, startedAt: Date.now() }, real)).toBe(true)
 }, 30_000)
 
 test.if(process.platform === 'win32')('Windows: ending the launcher ends the router it started, as bootout does (a kill-on-close job of Bun)', async () => {

@@ -110,11 +110,13 @@ type Setup = {
 /**
  * A path as the fake file system files it. The engine hands fs hooks the path
  * resolved on its host: on Windows `/Users/test/x` arrives as `C:\Users\test\x`
- * and `C:\h/x` as `C:\h\x`. The key drops the drive and reads either separator,
- * so a path files the same on either host; a POSIX path is its own key.
+ * and `C:\h/x` as `C:\h\x`; on a POSIX host a drive path is relative and may
+ * arrive behind the working folder. The key drops everything up to the drive
+ * and reads either separator, so a path files the same on either host; a POSIX
+ * path is its own key.
  */
 function fsKey(path: string): string {
-  return path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')
+  return path.replace(/^.*[A-Za-z]:(?=[\\/])/, '').replaceAll('\\', '/')
 }
 
 const WIN_HOME = 'C:\\Users\\test'
@@ -217,6 +219,13 @@ describe('pure parts', () => {
     const second = takeLines(`${first.rest}ke"}\n`)
     expect(second.lines).toEqual(['{"type":"wake"}'])
     expect(second.rest).toBe('')
+  })
+
+  test('the fake file system files a path the same however the host resolved it', () => {
+    for (const resolved of ['C:\\Users\\test\\.tsukumo\\state.db', 'C:\\Users\\test/.tsukumo/state.db', '/work/repo/C:\\Users\\test/.tsukumo/state.db']) {
+      expect(fsKey(resolved)).toBe('/Users/test/.tsukumo/state.db')
+    }
+    expect(fsKey('/Users/test/.tsukumo/state.db')).toBe('/Users/test/.tsukumo/state.db')
   })
 
   test('the Windows pointer names a copy only with a full sha and an absolute bun, as deploy writes it (10.4)', () => {
