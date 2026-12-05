@@ -107,9 +107,12 @@ function systemHome(): string {
   return Bun.spawnSync(['/bin/sh', '-c', 'eval echo "~$(id -un)"'], { env: { PATH: '/usr/bin:/bin' } }).stdout.toString().trim()
 }
 
-/** Runs `code` (it prints JSON) in a bun whose HOME and USERPROFILE both point at the temp folder. */
-function withHomeAt(code: string): unknown {
-  const env = WIN ? { SystemRoot: systemRoot(), ...isolatedHomeEnv(dir) } : { PATH: '/usr/bin:/bin', ...isolatedHomeEnv(dir) }
+/**
+ * Runs `code` (it prints JSON) in a bun whose HOME and USERPROFILE both point
+ * at the temp folder; `systemRootEnv` is its env SystemRoot on Windows.
+ */
+function withHomeAt(code: string, systemRootEnv: string = systemRoot()): unknown {
+  const env = WIN ? { SystemRoot: systemRootEnv, ...isolatedHomeEnv(dir) } : { PATH: '/usr/bin:/bin', ...isolatedHomeEnv(dir) }
   const app = JSON.stringify(join(import.meta.dir, 'app.ts'))
   const r = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `const app = await import(${app}); console.log(JSON.stringify(${code}))`], { env, stdin: 'ignore', windowsHide: true })
   return JSON.parse(r.stdout.toString())
@@ -128,6 +131,36 @@ test('the guard refuses the account\'s home with HOME and USERPROFILE pointed el
   expect(why).toContain('development copy')
 }, 30_000)
 
+test('W5 twin: SystemRoot pointed at a folder of its own choosing does not choose the whoami and reg the guard trusts', () => {
+  const live = join(systemHome(), '.tsukumo')
+  const why = withHomeAt(`app.devCopyRefusal({ home: ${JSON.stringify(live)}, root: ${JSON.stringify(checkout)}, env: {} })`, 'C:\\NoSuchWindows')
+  expect(why).toContain('development copy')
+}, 30_000)
+
+test('W5 twin: the registry lookup failing, with HOME and USERPROFILE pointed elsewhere, refuses whatever the home (10.4)', () => {
+  const fail = '() => ({ code: 1, stdout: "" })'
+  const guard = (h: string): string => `app.devCopyRefusal({ home: ${JSON.stringify(h)}, root: ${JSON.stringify(checkout)}, env: {}, platform: 'win32', run: ${fail} })`
+  expect(withHomeAt(guard(join(systemHome(), '.tsukumo')))).toContain('could not be read')
+  expect(withHomeAt(guard(join(dir, 'other')))).toContain('could not be read')
+}, 30_000)
+
+describe('a failed account-home lookup on Windows fails closed (10.4)', () => {
+  const fail = (): { code: number; stdout: string } => ({ code: 1, stdout: '' })
+  const guard = (over: Partial<Parameters<typeof devCopyRefusal>[0]> = {}) =>
+    devCopyRefusal({ home: join(dir, 'other'), root: checkout, env: {}, platform: 'win32', run: fail, ...over })
+
+  test('a development copy is refused on any home, naming why', () => {
+    expect(guard()).toContain('could not be read')
+    expect(guard()).toContain('whoami')
+    expect(guard({ home })).toContain('could not be read')
+  })
+
+  test('a deployed copy of the home and the exact override still run', () => {
+    expect(guard({ home, root: copy })).toBeNull()
+    expect(guard({ env: { TSUKUMO_ALLOW_DEV_HOME: '1' } })).toBeNull()
+  })
+})
+
 test('accountHome on Windows is the registry\'s ProfileImagePath for the SID whoami gives', () => {
   const sid = 'S-1-5-21-1000000001-1000000002-1000000003-1001'
   const calls: string[][] = []
@@ -138,5 +171,5 @@ test('accountHome on Windows is the registry\'s ProfileImagePath for the SID who
   })
   expect(home).toBe(`${systemRoot().slice(0, 2)}\\Users\\someone`)
   expect(calls[1]).toContain(`HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`)
-  expect(accountHome('win32', () => ({ code: 1, stdout: '' }))).toBeNull()
+  expect(() => accountHome('win32', () => ({ code: 1, stdout: '' }))).toThrow('whoami')
 })

@@ -100,13 +100,14 @@ export function readPointer(home: string): Pointer | null {
 }
 
 /**
- * The account's home folder by the user database, or null. Bun's `userInfo()`
- * and `homedir()` both follow `$HOME`, and on Windows `USERPROFILE`, so
- * Windows asks the registry (ProfileList, by the user's SID).
+ * The account's home folder by the user database. Bun's `userInfo()` and
+ * `homedir()` both follow `$HOME`, and on Windows `USERPROFILE`, so Windows
+ * asks the registry (ProfileList, by the user's SID). On Windows a lookup that
+ * fails throws (the guard then fails closed, 10.4); elsewhere it is null.
  */
 export function accountHome(platform: NodeJS.Platform = process.platform, run?: Runner): string | null {
+  if (platform === 'win32') return profileHome(currentSid(run), run)
   try {
-    if (platform === 'win32') return profileHome(currentSid(run), run)
     if (platform === 'darwin') {
       const r = Bun.spawnSync(['/usr/bin/id', '-P'], { env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5_000 })
       return r.stdout.toString().trim().split(':')[8] || null
@@ -119,9 +120,13 @@ export function accountHome(platform: NodeJS.Platform = process.platform, run?: 
   }
 }
 
-/** The default home by `$HOME`/`USERPROFILE` and by the account, so a changed one does not get round the guard. */
-export function liveHomes(): string[] {
-  const homes = [homedir(), userInfo().homedir, accountHome()]
+/**
+ * The default home by `$HOME`/`USERPROFILE` and by the account, so a changed
+ * one does not get round the guard. Throws on Windows when the account's own
+ * home cannot be read.
+ */
+export function liveHomes(opts: { platform?: NodeJS.Platform; run?: Runner } = {}): string[] {
+  const homes = [homedir(), userInfo().homedir, accountHome(opts.platform, opts.run)]
   return [...new Set(homes.filter((h) => h !== null))].map((h) => join(h, '.tsukumo'))
 }
 
@@ -131,15 +136,29 @@ export interface HomeGuard {
   env?: Record<string, string | undefined>
   /** Injected so tests never name the real live home. */
   live?: readonly string[]
+  /** Injected into the account-home lookup when `live` is not given. */
+  platform?: NodeJS.Platform
+  run?: Runner
 }
 
-/** Why this copy may not run a router on this home, or null when it may. */
+/**
+ * Why this copy may not run a router on this home, or null when it may. A
+ * deployed copy of this home, or the override, may always; for any other copy
+ * a live-home lookup that fails is a refusal, whatever the home (10.4).
+ */
 export function devCopyRefusal(g: HomeGuard): string | null {
   const root = g.root ?? COPY_ROOT
-  const home = realPath(g.home)
-  if (!(g.live ?? liveHomes()).some((l) => samePath(realPath(l), home))) return null
   if (deployedSha(g.home, root)) return null
   if ((g.env ?? process.env)[ALLOW_DEV_HOME] === '1') return null
+  let live: readonly string[]
+  try {
+    live = g.live ?? liveHomes({ platform: g.platform, run: g.run })
+  } catch (err) {
+    return `${root} is a development copy, and the account's own home could not be read (${err instanceof Error ? err.message : String(err)}), `
+      + `so it cannot tell whether ${g.home} is the live home; it does not run the router. Set ${ALLOW_DEV_HOME}=1 to override.`
+  }
+  const home = realPath(g.home)
+  if (!live.some((l) => samePath(realPath(l), home))) return null
   return `${root} is a development copy; it does not run the router on the live home ${g.home}. `
     + `Install the service with \`bun run deploy\`, use another TSUKUMO_HOME, or set ${ALLOW_DEV_HOME}=1 to override.`
 }

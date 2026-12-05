@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -167,3 +167,13 @@ describe.if(process.platform === 'win32')('on Windows, real ACLs on a temp home 
     expect(privateProblem(join(home, '.env'), { home, kind: 'file' })).not.toBeNull()
   }, REAL_MS)
 })
+
+test('the System32 programs come from Windows itself, whatever env SystemRoot says (10.4)', () => {
+  const mod = JSON.stringify(join(import.meta.dir, 'windows.ts'))
+  const code = `const w = await import(${mod}); console.log(JSON.stringify([w.systemRoot(), w.WHOAMI, w.REG, w.ICACLS, w.POWERSHELL]))`
+  const r = Bun.spawnSync([process.execPath, '--no-env-file', '-e', code], { env: { SystemRoot: 'C:\NoSuchWindows', SYSTEMROOT: 'C:\NoSuchWindows' }, stdin: 'ignore', windowsHide: true })
+  const [root, ...programs] = JSON.parse(r.stdout.toString()) as string[]
+  expect(programs).toEqual([WHOAMI, REG, ICACLS, POWERSHELL])
+  expect(root!.toLowerCase()).not.toContain('nosuchwindows')
+  if (process.platform === 'win32') for (const p of [WHOAMI, REG]) expect(existsSync(p)).toBe(true)
+}, 30_000)

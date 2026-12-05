@@ -7,18 +7,40 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { dlopen, FFIType } from 'bun:ffi'
 
 export interface RunResult { code: number; stdout: string }
 /** Runs `argv` (argv[0] an absolute path) with exactly `env`; never a shell. */
 export type Runner = (argv: string[], opts: { env: Record<string, string>; timeoutMs: number }) => RunResult
 
-/** The Windows folder, from SystemRoot only when it is a plain drive path. */
-export function systemRoot(env: Record<string, string | undefined> = process.env): string {
-  const root = env.SystemRoot ?? env.SYSTEMROOT
-  return root !== undefined && /^[A-Za-z]:\\[^"%]*$/.test(root) ? root.replace(/\\+$/, '') : 'C:\\Windows'
+/**
+ * The Windows folder, asked of Windows itself (`GetSystemDirectoryW`, through
+ * kernel32), never taken from the environment: a SystemRoot pointed at a
+ * folder of one's own would otherwise choose the whoami, reg and icacls the
+ * guards trust (10.4, 4.4). Elsewhere a fixed `C:\Windows`, never used.
+ */
+function windowsFolder(): string {
+  if (process.platform !== 'win32') return 'C:\\Windows'
+  const k = dlopen('kernel32.dll', { GetSystemDirectoryW: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 } })
+  try {
+    const buf = new Uint16Array(512)
+    const n = k.symbols.GetSystemDirectoryW(buf, buf.length)
+    const dir = n > 0 && n < buf.length ? Buffer.from(buf.buffer, 0, n * 2).toString('utf16le') : ''
+    if (!/^[A-Za-z]:\\[^"%]*\\System32$/i.test(dir)) throw new Error(`GetSystemDirectoryW gave no usable folder (${JSON.stringify(dir)})`)
+    return win32.dirname(dir)
+  } finally {
+    k.close()
+  }
 }
 
-const SYSTEM32 = win32.join(systemRoot(), 'System32')
+const WINDOWS_FOLDER = windowsFolder()
+
+/** The Windows folder, as Windows reports it (never env SystemRoot). */
+export function systemRoot(): string {
+  return WINDOWS_FOLDER
+}
+
+const SYSTEM32 = win32.join(WINDOWS_FOLDER, 'System32')
 export const WHOAMI = win32.join(SYSTEM32, 'whoami.exe')
 export const ICACLS = win32.join(SYSTEM32, 'icacls.exe')
 export const REG = win32.join(SYSTEM32, 'reg.exe')
