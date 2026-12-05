@@ -4,6 +4,9 @@
 // redaction. A FakeAdapter stands in for each Discord facade.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Invalid, RateLimited } from '../adapters/adapter.ts'
 import { FakeAdapter, type FakeAdapterOptions } from '../adapters/fake.ts'
 import type { TurnOrigin } from '../ipc/protocol.ts'
@@ -210,6 +213,41 @@ describe('a reply cut by a restart (7.4, 6.3 Unclear posts)', () => {
     // The restarted harness shares the folder: close it, then afterEach removes the first one's.
     h.cleanup()
     h = prev
+  })
+})
+
+describe('no file from the Tsukumo home is ever sent (6.1 Files, 9.1)', () => {
+  let outside: string
+  afterEach(() => rmSync(outside, { recursive: true, force: true }))
+
+  test('.env, state.db, a backup, a junction into the home and a case-changed path are refused before any platform call; a file elsewhere posts', async () => {
+    h = discordHarness(GUILD)
+    await h.start()
+    await h.live(dmsg(CH, 1))
+    // Not a token: dummy content, never read back.
+    writeFileSync(join(h.dir, '.env'), 'PLACEHOLDER=1')
+    mkdirSync(join(h.dir, 'backups'))
+    writeFileSync(join(h.dir, 'backups', 'state-x.db'), 'x')
+    outside = mkdtempSync(join(tmpdir(), 'tsk-files-'))
+    const link = join(outside, 'link')
+    symlinkSync(h.dir, link, 'junction')
+    const picture = join(outside, 'picture.png')
+    writeFileSync(picture, 'png')
+    const refused = [
+      join(h.dir, '.env'), join(h.dir, 'state.db'), join(h.dir, 'backups', 'state-x.db'), join(link, '.env'), join(h.dir, 'not-there-yet.log'),
+      ...(process.platform === 'win32' ? [join(h.dir, '.ENV').toUpperCase()] : []),
+    ]
+    const calls = () => h.adapter.calls.getMessage + h.adapter.posts.length
+    const before = calls()
+    for (const file of refused) {
+      const r = await send({ replyTo: dref(CH, 1), files: [picture, file], turnOrigin: { kind: 'person' } })
+      expect(r).toMatchObject({ status: 'refused', why: expect.stringMatching(/^private_file: /) })
+    }
+    expect(calls()).toBe(before)
+    expect(h.adapter.posts).toEqual([])
+    expect(h.repo.agentPosts.byReplyTo(dref(CH, 1))).toEqual([])
+    expect((await send({ replyTo: dref(CH, 1), files: [picture], turnOrigin: { kind: 'person' } })).status).toBe('posted')
+    expect(h.adapter.posts.map((p) => p.req.files)).toEqual([[picture]])
   })
 })
 

@@ -26,12 +26,15 @@ import type {
   Platform, SettingKey, Settings, Tier,
 } from './types.ts'
 import { buildWakePrompt, escapeAttr, escapeBody, type PromptItem } from './wake-prompt.ts'
+import { isInside } from './private-files.ts'
 import { redact } from '../secrets.ts'
 
 type Level = 'debug' | 'info' | 'warn' | 'error'
 
 export interface EngineDeps {
   repo: Repo
+  /** $TSUKUMO_HOME: no file inside it is ever sent (6.1 Files, 9.1). */
+  home: string
   adapters: Adapter[]
   version?: string
   now?: () => number
@@ -163,6 +166,7 @@ class CoreEngineImpl implements CoreEngine {
   private readonly schedule: (fn: () => void, ms: number) => () => void
   private readonly sleep: (ms: number) => Promise<void>
   private readonly version: string
+  private readonly home: string
   private readonly inbox: Inbox
   private readonly desk: DraftDesk
 
@@ -222,6 +226,7 @@ class CoreEngineImpl implements CoreEngine {
     })
     this.sleep = deps.sleep ?? ((ms) => Bun.sleep(ms))
     this.version = deps.version ?? '0.0.0'
+    this.home = deps.home
     this.pending = [...deps.adapters]
     this.retried = deps.retried ?? new Set()
     this.stopSignal = new Promise((r) => (this.signalStop = r))
@@ -1268,6 +1273,10 @@ class CoreEngineImpl implements CoreEngine {
     const origin: TurnOrigin = req.turnOrigin ?? { kind: 'other' }
     const result = (status: SendResult['status'], tier: Tier, why: string, extra: Partial<SendResult> = {}): OpResult<'send_as_me'> =>
       ok<'send_as_me'>({ status, platform: req.platform, tier, why, ...extra })
+    // 6.1 Files: before anything reaches the platform, nothing from Tsukumo's own home (its tokens, store, logs).
+    if ((req.files ?? []).some((f) => isInside(f, this.home))) {
+      return result('refused', 'draft', 'private_file: a file inside the Tsukumo home is never sent; nothing was posted')
+    }
     const adapter = this.adapterFor(req.conversation)
     if (!adapter) return result('refused', 'draft', 'not_connected')
     const found = await this.conversation(req.conversation, adapter)

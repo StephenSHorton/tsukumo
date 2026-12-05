@@ -115,6 +115,19 @@ describe('router wiring (WP5 last step)', () => {
     expect(status.data.assistant?.sessionId).toBe(SID)
   })
 
+  test('the engine is given the home: a file inside it is refused, never handed to the adapter (6.1 Files)', async () => {
+    t = tempHome()
+    const slack = fakeSlack()
+    await start(async () => [slack])
+    writeFileSync(join(t.home, 'router.log.test'), 'x')
+    const r = await op({
+      op: 'send_as_me', sessionId: SID, platform: 'slack', conversation: DM, text: 'here', files: [join(t.home, 'router.log.test')],
+      turnOrigin: { kind: 'person' },
+    })
+    expect(r.data).toMatchObject({ status: 'refused', why: expect.stringMatching(/^private_file: /) })
+    expect(slack.posts).toEqual([])
+  })
+
   test('person-op secrets live in the store: they survive a restart; a wrong one is refused (9.3)', async () => {
     t = tempHome()
     const first = await start(async () => [])

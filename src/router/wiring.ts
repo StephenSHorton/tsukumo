@@ -328,7 +328,7 @@ export function createRouterDeps(opts: WiringOptions): RouterDeps {
     engine: engineAfterLoad(async () => {
       const loaded = await opts.loadAdapters()
       const { adapters, retried } = Array.isArray(loaded) ? { adapters: loaded, retried: undefined } : loaded
-      return createEngine({ repo, adapters, retried, version: opts.version, now, log: opts.log })
+      return createEngine({ repo, home: opts.home, adapters, retried, version: opts.version, now, log: opts.log })
     }),
     secrets: repoSessionSecrets(repo, now),
     prune: () => void repo.prune(now()),
