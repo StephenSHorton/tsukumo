@@ -27,6 +27,7 @@ import {
   manifestProblems,
   runSetup,
   SetupError,
+  startLines,
   stopRouter,
   verifyTokens,
   slackTokenEntries,
@@ -321,7 +322,10 @@ describe('runSetup', () => {
     expect(output).toContain('a session you give the role with /tsukumo assistant here does not')
     expect(output).not.toContain('CLAUDE_CODE_PLUGIN_DIR')
     expect(output).toContain('bun run deploy')
-    expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)
+    if (WIN) {
+      expect(output).toContain(`  cd '${join(home, 'assistant')}'\n  claude`)
+      expect(output).not.toContain('&&')
+    } else expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)
     expect(output).not.toContain(TOKENS.appToken)
     expect(output).not.toContain(TOKENS.userToken)
   }, SLOW_MS)
@@ -355,6 +359,16 @@ describe('runSetup', () => {
     expect(output).not.toContain('it starts on demand')
     expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
   }, SLOW_MS)
+})
+
+describe('the closing text on each shell (10.2)', () => {
+  test('Windows PowerShell 5.1 has no &&: the assistant is started with two lines, the path quoted its way', () => {
+    const dir = "C:/Users/a b/it's/.tsukumo/assistant"
+    const lines = startLines('win32', dir)
+    expect(lines.join(' ')).not.toContain('&&')
+    expect(lines.slice(1)).toEqual(["  cd 'C:/Users/a b/it''s/.tsukumo/assistant'", '  claude'])
+    expect(startLines('darwin', '/Users/a/.tsukumo/assistant')).toEqual(['Then start the assistant: cd /Users/a/.tsukumo/assistant && claude'])
+  })
 })
 
 describe('stopRouter', () => {

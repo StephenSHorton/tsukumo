@@ -50,11 +50,19 @@ export function appPaths(home: string): AppPaths {
   }
 }
 
+/**
+ * `arg` as one word for the person's shell: POSIX single quotes, or on Windows
+ * PowerShell's (README: setup and deploy run in PowerShell), where a `'` is doubled.
+ */
+export function shellWord(arg: string, platform: string = process.platform): string {
+  if (/^[\w@%+=:,./-]+$/.test(arg)) return arg
+  return platform === 'win32' ? `'${arg.replaceAll("'", "''")}'` : `'${arg.replaceAll("'", "'\\''")}'`
+}
+
 /** The commands that install the plugin from the deployed copy, once (10.4). The person runs them: they write `~/.claude`. */
-export function pluginCommands(marketplace: string): string[] {
-  const path = /^[\w@%+=:,./-]+$/.test(marketplace) ? marketplace : `'${marketplace.replaceAll("'", "'\\''")}'`
+export function pluginCommands(marketplace: string, platform: string = process.platform): string[] {
   // tsukumo-look draws the wakes: Claude Code never lets the plugin that submitted a prompt draw it.
-  return [`claude plugin marketplace add ${path}`, 'claude plugin install tsukumo@tsukumo', 'claude plugin install tsukumo-look@tsukumo']
+  return [`claude plugin marketplace add ${shellWord(marketplace, platform)}`, 'claude plugin install tsukumo@tsukumo', 'claude plugin install tsukumo-look@tsukumo']
 }
 
 /**

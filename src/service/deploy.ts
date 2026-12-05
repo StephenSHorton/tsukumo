@@ -676,7 +676,7 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
     fx.say([
       `${short} is running as ${c.service.label}.`,
       'The Claude Code plugin loads from this copy. If it is not installed yet, run these once (deploy does not touch ~/.claude):',
-      ...pluginCommands(c.app.current).map((line) => `  ${line}`),
+      ...pluginCommands(c.app.current, c.t.platform).map((line) => `  ${line}`),
       'A CLAUDE_CODE_PLUGIN_DIRS line in ~/.claude/settings.json that names this plugin wins over the installed one: remove it.',
       PLUGIN_OPTIONS_NOTE,
       'Sessions open now keep their plugin until /reload-plugins or a restart.',

@@ -10,7 +10,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isValidId } from '../core/refs.ts'
 import { request, routerPaths, routerPid } from '../ipc/client.ts'
-import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
+import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands, shellWord } from '../service/app.ts'
 import { ASSISTANT_FILES, fillTemplate, recordFile } from '../service/assistant-files.ts'
 import { checkPrivate, makePrivateDir } from '../platform/windows.ts'
 import { keychainAccount, envName, type TokenKey } from '../secrets.ts'
@@ -265,16 +265,22 @@ function sayNextSteps(io: SetupIo, tsukumoHome: string, checkout: string, platfo
       serviceLine(platform, tsukumoHome, checkout),
       '',
       'After the deploy, install the Claude Code plugin from the deployed copy (setup does not touch ~/.claude):',
-      ...pluginCommands(appPaths(tsukumoHome).current).map((line) => `  ${line}`),
+      ...pluginCommands(appPaths(tsukumoHome).current, platform).map((line) => `  ${line}`),
       PLUGIN_OPTIONS_NOTE,
       '',
       'In ~/.claude/settings.json: the same deny rules for your other sessions. The assistant folder has them already; a session you give the role with /tsukumo assistant here does not, unless you add them:',
       JSON.stringify(otherSessions, null, 2),
       '',
-      `Then start the assistant: cd ${join(tsukumoHome, 'assistant')} && claude`,
+      ...startLines(platform, join(tsukumoHome, 'assistant')),
       closing,
     ].join('\n'),
   )
+}
+
+/** How to start the assistant, as the person's shell takes it: Windows PowerShell 5.1 has no `&&`. */
+export function startLines(platform: NodeJS.Platform, dir: string): string[] {
+  if (platform === 'win32') return ['Then start the assistant, in PowerShell:', `  cd ${shellWord(dir, platform)}`, '  claude']
+  return [`Then start the assistant: cd ${shellWord(dir, platform)} && claude`]
 }
 
 function sayAssistantFiles(io: SetupIo, r: { written: string[]; kept: string[] }): void {

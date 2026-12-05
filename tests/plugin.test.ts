@@ -30,7 +30,11 @@ describe('the installed plugin (10.4)', () => {
   })
 
   test('a path the shell would split is quoted', () => {
-    expect(pluginCommands("/Users/a b/it's/app/current")[0]).toBe(`claude plugin marketplace add '/Users/a b/it'\\''s/app/current'`)
+    expect(pluginCommands("/Users/a b/it's/app/current", 'darwin')[0]).toBe(`claude plugin marketplace add '/Users/a b/it'\\''s/app/current'`)
+  })
+
+  test('on Windows the path is quoted for PowerShell, where a quote is doubled', () => {
+    expect(pluginCommands("C:/Users/a b/it's/app/current", 'win32')[0]).toBe("claude plugin marketplace add 'C:/Users/a b/it''s/app/current'")
   })
 
   test('the plugin has its icon: a square PNG of at least 512', () => {
