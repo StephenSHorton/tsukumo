@@ -1,6 +1,7 @@
 // HTTP over the router's unix socket (design v2, 4.3 and 4.4): status, the
 // assistant's attach stream with heartbeats, one-shot ops, stop.
 
+import { randomUUID } from 'node:crypto'
 import { renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -22,7 +23,7 @@ export interface RouterServerOptions {
   version: string
   /** The deployed commit, or null in a development copy (10.4). */
   sha?: string | null
-  /** Started by launchd (4.6). */
+  /** Started by the service (4.6). */
   service?: boolean
   startedAt: number
   /** Router → assistant ping interval (4.3). */
@@ -31,6 +32,7 @@ export interface RouterServerOptions {
   silenceMs?: number
   /** POST /stop. */
   onStop: () => void
+  platform?: NodeJS.Platform
 }
 
 export interface RouterServer {
@@ -44,11 +46,17 @@ export interface RouterServer {
   assistantAttached(): boolean
   /** `unlink`: also removes the socket file, if it is still ours. */
   stop(opts?: { unlink: boolean }): Promise<void>
-  /** The socket file is still ours. */
-  reachable(): boolean
+  /**
+   * The socket file is still ours (4.3 Socket identity): on POSIX the inode we
+   * bound; on Windows, where a socket file cannot be stat'ed, a fresh
+   * connection to it answers with our boot nonce.
+   */
+  reachable(): Promise<boolean>
 }
 
 const STOP_GRACE_MS = 1_000
+/** For the Windows reachability check's answer. */
+const REACH_TIMEOUT_MS = 5_000
 
 /** The session id the router uses for its own engine calls. */
 const ROUTER_SESSION = 'router'
@@ -82,7 +90,9 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   let ready = false
   let stopping = false
 
-  const build = { version: opts.version, service: opts.service ?? false, ...(opts.sha ? { sha: opts.sha } : {}) }
+  // Names this router on its socket (4.3 Socket identity); it is no secret.
+  const nonce = randomUUID()
+  const build = { version: opts.version, service: opts.service ?? false, nonce, ...(opts.sha ? { sha: opts.sha } : {}) }
 
   async function status(): Promise<OpResult<'status'>> {
     let r: OpResult<'status'>
@@ -272,17 +282,8 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   } finally {
     process.umask(previousUmask)
   }
-  const inode = (path: string): string | null => {
-    try {
-      const s = statSync(path, { bigint: true })
-      return `${s.dev}:${s.ino}:${s.birthtimeNs}`
-    } catch {
-      return null
-    }
-  }
   renameSync(bound, opts.sock)
-  const ours = inode(opts.sock)
-  const reachable = (): boolean => inode(opts.sock) === ours
+  const reachable = (opts.platform ?? process.platform) === 'win32' ? nonceAnswers(opts.sock, nonce) : sameInode(opts.sock)
 
   return {
     reachable,
@@ -291,10 +292,45 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
     assistantAttached: () => streams.size > 0,
     async stop({ unlink } = { unlink: true }) {
       for (const s of [...streams.values()]) s.close('router_stop')
+      // Asked while we still listen: on Windows only a listening router can answer for its file.
+      const ours = unlink && (await reachable())
       // Graceful first, so in-flight answers (including /stop's own) are flushed.
       await Promise.race([server.stop(), Bun.sleep(STOP_GRACE_MS)])
       await server.stop(true)
-      if (unlink && reachable()) rmSync(opts.sock, { force: true })
+      if (ours) rmSync(opts.sock, { force: true })
     },
+  }
+}
+
+/** POSIX: the socket file is the one we bound while its inode is. */
+function sameInode(sock: string): () => Promise<boolean> {
+  const inode = (): string | null => {
+    try {
+      const s = statSync(sock, { bigint: true })
+      return `${s.dev}:${s.ino}:${s.birthtimeNs}`
+    } catch {
+      return null
+    }
+  }
+  const ours = inode()
+  return async () => ours !== null && inode() === ours
+}
+
+/**
+ * Windows: `stat` on an AF_UNIX socket fails (EACCES), so the file is ours
+ * while a new connection to it answers /status with our nonce. Never a pooled
+ * connection: one opened before the file went would still answer.
+ */
+function nonceAnswers(sock: string, nonce: string): () => Promise<boolean> {
+  return async () => {
+    try {
+      const res = await fetch('http://router/status', {
+        unix: sock, keepalive: false, headers: { connection: 'close' }, signal: AbortSignal.timeout(REACH_TIMEOUT_MS),
+      })
+      const body = (await res.json()) as { nonce?: unknown }
+      return body.nonce === nonce
+    } catch {
+      return false
+    }
   }
 }

@@ -1,8 +1,10 @@
 // The macOS LaunchAgent that keeps the router running (design v2, 4.6): its
-// plist, the launchctl calls, and the marker that tells clients it exists.
+// plist and the launchctl calls, behind the ServiceBackend interface.
 
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { appPaths } from './app.ts'
+import { writeAtomic, type ServiceBackend, type ServiceSpec, type ServiceWaits } from './service-backend.ts'
 
 export const SERVICE_LABEL = 'dev.tsukumo.router'
 /** launchd's environment has no shell profile; the router only runs /usr/bin/security. */
@@ -13,14 +15,7 @@ export const EXIT_TIMEOUT_SECONDS = 20
 /** Runs `/bin/launchctl` with these arguments; injected so tests never reach launchd. */
 export type Launchctl = (args: string[]) => Promise<{ code: number; output: string }>
 
-export interface PlistInput {
-  home: string
-  userHome: string
-  /** Absolute path. */
-  bun: string
-  errLog: string
-  tokenStore?: string
-}
+export type PlistInput = ServiceSpec
 
 const xml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -69,15 +64,6 @@ export function plistHome(text: string): string | null {
 export const guiDomain = (uid: number): string => `gui/${uid}`
 export const serviceTarget = (uid: number): string => `${guiDomain(uid)}/${SERVICE_LABEL}`
 
-/** Whether deploy installed the service for this home. */
-export function serviceInstalled(home: string): boolean {
-  try {
-    return (JSON.parse(readFileSync(appPaths(home).marker, 'utf8')) as { label?: unknown }).label === SERVICE_LABEL
-  } catch {
-    return false
-  }
-}
-
 /** Deadline for one launchctl call. */
 const LAUNCHCTL_TIMEOUT_MS = 30_000
 
@@ -88,4 +74,62 @@ export const runLaunchctl: Launchctl = async (args) => {
   })
   const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
   return { code: await proc.exited, output: (out + err).trim() }
+}
+
+export interface LaunchdEffects {
+  launchctl: Launchctl
+  uid: number
+  /** `~/Library/LaunchAgents`. */
+  agents: string
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+}
+
+/** The LaunchAgent as a ServiceBackend: the plist on disk is its definition. */
+export function launchdBackend(fx: LaunchdEffects): ServiceBackend {
+  const plist = join(fx.agents, `${SERVICE_LABEL}.plist`)
+  const target = serviceTarget(fx.uid)
+  const print = () => fx.launchctl(['print', target])
+  const loaded = async (): Promise<boolean> => (await print()).code === 0
+  return {
+    label: SERVICE_LABEL,
+    where: plist,
+    definition: plistFor,
+    read: () => (existsSync(plist) ? readFileSync(plist, 'utf8') : null),
+    write(text) {
+      mkdirSync(fx.agents, { recursive: true })
+      writeAtomic(plist, text)
+    },
+    ownerHome: async () => (existsSync(plist) ? { home: plistHome(readFileSync(plist, 'utf8')) } : null),
+    isRegistered: loaded,
+    async isRunning() {
+      const r = await print()
+      return r.code === 0 && /state = running/.test(r.output)
+    },
+    async install(w: ServiceWaits = {}) {
+      // A label the person disabled once stays disabled until enabled; harmless otherwise.
+      await fx.launchctl(['enable', target])
+      const until = fx.now() + (w.deadlineMs ?? 10_000)
+      for (;;) {
+        const r = await fx.launchctl(['bootstrap', guiDomain(fx.uid), plist])
+        if (r.code === 0) return
+        // launchd can still be removing the old instance just after a bootout.
+        if (fx.now() >= until) throw new Error(`launchctl bootstrap failed: ${r.output || `exit ${r.code}`}`)
+        await fx.sleep(w.pollMs ?? 200)
+      }
+    },
+    /** bootout is the graceful stop (SIGTERM, ExitTimeOut); then wait until launchd has let go of it. */
+    async stop(w: ServiceWaits = {}) {
+      if (!(await loaded())) return
+      const r = await fx.launchctl(['bootout', target])
+      const until = fx.now() + (w.deadlineMs ?? 40_000)
+      while (await loaded()) {
+        if (fx.now() >= until) throw new Error(`launchctl bootout did not unload the service: ${r.output || `exit ${r.code}`}`)
+        await fx.sleep(w.pollMs ?? 200)
+      }
+    },
+    uninstall: async () => rmSync(plist, { force: true }),
+    // Without -k: nothing happens when it runs already.
+    start: () => fx.launchctl(['kickstart', target]),
+  }
 }

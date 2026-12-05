@@ -2,11 +2,16 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
 import { ATTACH_EXIT, type RouterToAssistant } from '../ipc/protocol.ts'
+import { makePrivateDir } from '../platform/windows.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
+import { pidExists } from '../router/singleton.ts'
+import { killQuiet } from '../router/takeover.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type FakeEngine, type TempHome } from '../router/testkit.ts'
 import { runAttach, type AttachOptions } from './attach.ts'
 
 const SID = 'sess-0001'
+const WIN = process.platform === 'win32'
+const CWD = WIN ? 'C:\\home\\x' : '/home/x'
 const ATTACH = join(import.meta.dir, 'attach.ts')
 
 let t: TempHome
@@ -17,9 +22,12 @@ afterEach(async () => {
   for (const r of running.splice(0)) r.stop()
   await router?.stop()
   router = null
-  if (t && (await probeStatus(t.paths.sock))) {
+  // A router started by a spawned process: POST /stop (on Windows the only graceful stop), then wait until its process is gone.
+  const spawned = t ? await probeStatus(t.paths.sock) : null
+  if (spawned && spawned.pid !== process.pid) {
     await request(t.paths.sock, 'POST', '/stop', undefined).catch(() => {})
-    for (let i = 0; i < 50 && (await probeStatus(t.paths.sock)); i++) await Bun.sleep(20)
+    for (let i = 0; i < 250 && pidExists(spawned.pid); i++) await Bun.sleep(20)
+    killQuiet(spawned.pid, 'SIGKILL')
   }
   t?.cleanup()
 })
@@ -36,7 +44,7 @@ function attachOpts(over: Partial<AttachOptions> = {}): AttachOptions & { lines:
   const lines: string[] = []
   return {
     lines,
-    paths: t.paths, sessionId: SID, cwd: '/home/x', modVersion: 't', pid: 1,
+    paths: t.paths, sessionId: SID, cwd: CWD, modVersion: 't', pid: 1,
     out: (l) => (lines.push(l), true),
     parentAlive: () => true,
     spawner: () => {},
@@ -126,7 +134,9 @@ describe('runAttach', () => {
 describe('attach.ts process', () => {
   test('starts the router on demand and prints only ndjson event lines', async () => {
     t = tempHome()
-    const p = Bun.spawn([process.execPath, ATTACH, '--session', SID, '--cwd', '/home/x'], {
+    // 4.4: the router it starts runs only on a private home.
+    if (WIN) makePrivateDir(t.home)
+    const p = Bun.spawn([process.execPath, ATTACH, '--session', SID, '--cwd', CWD], {
       stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' }, // never the real Keychain
     })
     running.push({ stop: () => p.kill() })

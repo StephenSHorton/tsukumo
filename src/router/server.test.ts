@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { statSync } from 'node:fs'
+import { existsSync, renameSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { request } from '../ipc/client.ts'
+import { makePrivateDir, privateProblem } from '../platform/windows.ts'
 import type { OpResult, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
 import { hashSecret, verifySecret } from './person-op.ts'
 import { startRouterServer, type RouterServer, type RouterServerOptions } from './server.ts'
@@ -8,6 +10,9 @@ import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type Fa
 
 const SID = 'sess-0001'
 const OTHER = 'sess-0002'
+const WIN = process.platform === 'win32'
+/** An absolute folder as ops take it on this platform (4.4). */
+const CWD = WIN ? 'C:\\home\\x' : '/home/x'
 
 let t: TempHome
 let server: RouterServer | undefined
@@ -45,7 +50,7 @@ async function op(body: unknown): Promise<OpResult & { data?: any }> {
 }
 
 async function register(sessionId = SID, previous?: { sessionId: string; secret: string }): Promise<string> {
-  const r = await op({ op: 'register_session', sessionId, cwd: '/home/x', ...(previous ? { previous } : {}) })
+  const r = await op({ op: 'register_session', sessionId, cwd: CWD, ...(previous ? { previous } : {}) })
   expect(r.ok).toBe(true)
   return r.data.secret as string
 }
@@ -56,7 +61,7 @@ function attach(sessionId = SID) {
   const events: RouterToAssistant[] = []
   let ended = false
   const ready = request(t.paths.sock, 'POST', '/attach',
-    { sessionId, role: 'assistant', cwd: '/home/x', pid: 1, modVersion: 't' }, abort.signal)
+    { sessionId, role: 'assistant', cwd: CWD, pid: 1, modVersion: 't' }, abort.signal)
   const done = ready.then(async (res) => {
     if (res.status !== 200) return res
     const decoder = new TextDecoder()
@@ -101,7 +106,24 @@ describe('endpoints (4.4)', () => {
 
   test('the socket file is mode 600', () => {
     start()
-    expect(statSync(t.paths.sock).mode & 0o777).toBe(0o600)
+    if (!WIN) expect(statSync(t.paths.sock).mode & 0o777).toBe(0o600)
+    // Windows: mode bits mean nothing; the socket inherits the private home's ACL (4.4).
+    else {
+      makePrivateDir(t.home)
+      expect(privateProblem(t.paths.sock, { home: t.home, kind: 'file' })).toBeNull()
+    }
+  }, 30_000)
+
+  test('GET /status carries a boot nonce, the same on every answer, another for each router (4.3 Socket identity)', async () => {
+    start()
+    const nonce = async () => ((await (await request(t.paths.sock, 'GET', '/status', undefined)).json()) as { nonce?: string }).nonce
+    const first = await nonce()
+    expect(first).toMatch(/^[0-9a-f-]{36}$/)
+    expect(await nonce()).toBe(first!)
+    await server!.stop()
+    t.cleanup()
+    start()
+    expect(await nonce()).not.toBe(first!)
   })
 
   test('POST /op validates before the engine sees anything', async () => {
@@ -154,6 +176,33 @@ describe('endpoints (4.4)', () => {
     const res = await request(t.paths.sock, 'GET', '/status', undefined)
     expect(res.status).toBe(503)
     expect(((await res.json()) as { pid: number }).pid).toBe(process.pid)
+  })
+
+  test('the socket is reachable while it is ours; once removed it is not, and stop leaves the path alone', async () => {
+    start()
+    expect(await server!.reachable()).toBe(true)
+    rmSync(t.paths.sock)
+    expect(await server!.reachable()).toBe(false)
+    await server!.stop()
+    server = undefined
+    expect(existsSync(t.paths.sock)).toBe(false)
+  })
+
+  test('a successor\'s socket at the path is never ours: not reachable, and never unlinked at stop', async () => {
+    start()
+    // Another router bound its own name and renamed it into place; it answers with its own nonce.
+    const other = join(t.home, 'r.other')
+    const successor = Bun.serve({ unix: other, fetch: () => Response.json({ pid: 1, nonce: 'another-router' }) })
+    try {
+      renameSync(other, t.paths.sock)
+      expect(await server!.reachable()).toBe(false)
+      await server!.stop()
+      server = undefined
+      const res = await request(t.paths.sock, 'GET', '/status', undefined)
+      expect(((await res.json()) as { nonce: string }).nonce).toBe('another-router')
+    } finally {
+      successor.stop(true)
+    }
   })
 
   test('POST /stop calls onStop', async () => {

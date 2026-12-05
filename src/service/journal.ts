@@ -10,8 +10,10 @@ export interface Journal {
   previous: string | null
   schemaBefore: number | null
   started: number
-  /** The plist there was, or null. */
+  /** The plist there was (Windows: the task XML), or null. */
   plist: string | null
+  /** Windows: the bun path the pointer named, which a rollback puts back with the sha (10.4). */
+  bun?: string
 }
 
 const SHA = /^[0-9a-f]{40}$/

@@ -1,11 +1,13 @@
 // Deploy, roll back and uninstall the live router (design v2, 10.4). Installs a
-// committed ref into $TSUKUMO_HOME/app/<sha> and runs the LaunchAgent from it.
-// Every effect on git, launchd and other processes is injected; files are only
-// touched under the home and the LaunchAgents folder it is given.
+// committed ref into $TSUKUMO_HOME/app/<sha> and runs the service from it: the
+// LaunchAgent on macOS, the scheduled task and its launcher on Windows, both
+// through ServiceBackend. Every effect on git, the service and other processes
+// is injected; files are only touched under the home and where the service
+// keeps its definition.
 
 import { Database } from 'bun:sqlite'
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync,
   renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -15,10 +17,10 @@ import { lockEffects } from '../router/main.ts'
 import type { Logger } from '../router/log.ts'
 import { takeOver } from '../router/takeover.ts'
 import { BACKUP_RE, fileTime, schemaVersion, soundAt } from '../store/db.ts'
-import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands, type AppPaths } from './app.ts'
+import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands, readPointer, samePath, type AppPaths } from './app.ts'
 import { updateAssistantFiles } from './assistant-files.ts'
 import { readJournal, type Journal } from './journal.ts'
-import { guiDomain, plistFor, plistHome, SERVICE_LABEL, serviceTarget, type Launchctl } from './launchd.ts'
+import { writeAtomic, type ServiceBackend } from './service-backend.ts'
 
 export const KEEP_VERSIONS = 3
 export const KEEP_BACKUPS = 5
@@ -30,7 +32,8 @@ export type Run = (argv: string[], cwd: string) => Promise<{ code: number; outpu
 
 export interface DeployEffects {
   run: Run
-  launchctl: Launchctl
+  /** The LaunchAgent or the scheduled task (4.6). */
+  service: ServiceBackend
   kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
   pidExists: (pid: number) => boolean
   say: (text: string) => void
@@ -44,14 +47,14 @@ export interface DeployTarget {
   home: string
   /** The git checkout deployed from. */
   repo: string
+  /** The account home (on Windows the registry's, never USERPROFILE: 10.4). */
   userHome: string
-  /** `~/Library/LaunchAgents`. */
-  agents: string
-  uid: number
   pid: number
   platform: string
   /** Absolute path of the bun the service runs. */
   bun: string
+  /** Absolute path of tar: /usr/bin/tar, on Windows %SystemRoot%\System32\tar.exe, never another on PATH. */
+  tar: string
   tokenStore?: string
 }
 
@@ -73,10 +76,10 @@ interface Deployed { sha: string; ref: string; installedAt: number; schema: numb
 const SHA = /^[0-9a-f]{40}$/
 const SHORT = 7
 
-interface Ctx { t: DeployTarget; fx: DeployEffects; o: DeployOptions; app: AppPaths; paths: RouterPaths; plist: string }
+interface Ctx { t: DeployTarget; fx: DeployEffects; o: DeployOptions; app: AppPaths; paths: RouterPaths; service: ServiceBackend; win: boolean }
 
 function context(t: DeployTarget, fx: DeployEffects, o: DeployOptions): Ctx {
-  return { t, fx, o, app: appPaths(t.home), paths: routerPaths(t.home), plist: join(t.agents, `${SERVICE_LABEL}.plist`) }
+  return { t, fx, o, app: appPaths(t.home), paths: routerPaths(t.home), service: fx.service, win: t.platform === 'win32' }
 }
 
 // ---------- checks (read only) ----------
@@ -87,13 +90,11 @@ async function git(c: Ctx, ...args: string[]): Promise<string> {
   return r.output.trim()
 }
 
-/** One service per machine: a plist of another home is not ours to replace. */
-function checkPlistOwner(c: Ctx): void {
-  if (!existsSync(c.plist)) return
-  const owner = plistHome(readFileSync(c.plist, 'utf8'))
-  if (owner !== c.t.home) {
-    throw new DeployError(`${c.plist} belongs to ${owner ?? 'something else'}, not to ${c.t.home}; uninstall it with that TSUKUMO_HOME first`)
-  }
+/** One service per machine: a plist (a task) of another home is not ours to replace. */
+async function checkServiceOwner(c: Ctx): Promise<void> {
+  const owner = await c.service.ownerHome()
+  if (owner === null || (owner.home !== null && samePath(owner.home, c.t.home, c.t.platform as NodeJS.Platform))) return
+  throw new DeployError(`${c.service.where} belongs to ${owner.home ?? 'something else'}, not to ${c.t.home}; uninstall it with that TSUKUMO_HOME first`)
 }
 
 /** state.db's schema, or null with no file. Never writes beside it. */
@@ -108,6 +109,23 @@ export function dbSchema(home: string): number | null {
       db.close()
     }
   }
+  // Windows opens such a file read-only all the same, and makes the side files beside it; and
+  // Bun there takes no URI names, so no `immutable`. A copy in memory, marked as not WAL, reads
+  // just the file.
+  if (process.platform === 'win32' && !existsSync(`${path}-shm`) && (!existsSync(`${path}-wal`) || statSync(`${path}-wal`).size === 0)) {
+    try {
+      const bytes = readFileSync(path)
+      if (bytes.length >= 20 && bytes[18] === 2 && bytes[19] === 2) bytes[18] = bytes[19] = 1
+      const db = Database.deserialize(bytes, true)
+      try {
+        return schemaVersion(db)
+      } finally {
+        db.close()
+      }
+    } catch (err) {
+      throw unreadable(home, path, err)
+    }
+  }
   try {
     return read(path)
   } catch (err) {
@@ -119,10 +137,14 @@ export function dbSchema(home: string): number | null {
     } catch {
       // not a database at all: reported below
     }
-    const why = err instanceof Error ? err.message : String(err)
-    throw new DeployError(`${path} cannot be read (${why}), so its schema is not known and nothing was done. `
-      + `If it is damaged, move it aside and copy the newest sound file from ${appPaths(home).backups} in its place, then run bun run deploy again`)
+    throw unreadable(home, path, err)
   }
+}
+
+function unreadable(home: string, path: string, err: unknown): DeployError {
+  const why = err instanceof Error ? err.message : String(err)
+  return new DeployError(`${path} cannot be read (${why}), so its schema is not known and nothing was done. `
+    + `If it is damaged, move it aside and copy the newest sound file from ${appPaths(home).backups} in its place, then run bun run deploy again`)
 }
 
 /** The highest migration number in a commit. */
@@ -132,10 +154,6 @@ async function schemaOf(c: Ctx, sha: string): Promise<number> {
 }
 
 interface Plan { sha: string; ref: string; schema: number; schemaBefore: number | null; previous: string | null }
-
-function readPlist(c: Ctx): string | null {
-  return existsSync(c.plist) ? readFileSync(c.plist, 'utf8') : null
-}
 
 /**
  * The point a failure of this deploy goes back to. An earlier deploy that was
@@ -149,12 +167,15 @@ async function baseline(c: Ctx, p: Plan): Promise<Journal> {
     c.fx.say(`An earlier deploy of ${left.sha.slice(0, SHORT)}, begun ${new Date(left.started).toISOString()}, did not finish; if this one fails, ${left.previous ? `${left.previous.slice(0, SHORT)} is what comes back` : 'the service is removed'}`)
     return { ...left, sha: p.sha }
   }
-  return { sha: p.sha, previous: p.previous, schemaBefore: p.schemaBefore, started: c.fx.now(), plist: readPlist(c) }
+  const bun = c.win ? readPointer(c.t.home)?.bun : undefined
+  return { sha: p.sha, previous: p.previous, schemaBefore: p.schemaBefore, started: c.fx.now(), plist: c.service.read(), ...(bun ? { bun } : {}) }
 }
 
 async function makePlan(c: Ctx): Promise<Plan> {
-  if (c.t.platform !== 'darwin') throw new DeployError('the service is a macOS LaunchAgent; deploy needs macOS')
-  checkPlistOwner(c)
+  if (c.t.platform !== 'darwin' && c.t.platform !== 'win32') {
+    throw new DeployError('the service is a macOS LaunchAgent or a Windows scheduled task; deploy needs macOS or Windows')
+  }
+  await checkServiceOwner(c)
   const ref = c.o.ref ?? 'HEAD'
   if (ref.startsWith('-')) throw new DeployError(`not a ref: ${ref}`)
   const dirty = await git(c, 'status', '--porcelain')
@@ -173,14 +194,20 @@ async function makePlan(c: Ctx): Promise<Plan> {
   return { sha, ref, schema, schemaBefore, previous: currentSha(c) }
 }
 
-/** The installed copy `current` points at, or null. */
-function currentSha(c: Ctx): string | null {
+/** The live copy: on Windows by the pointer (10.4), else where `current` points. Null when there is none. */
+function liveSha(home: string, platform: string): string | null {
+  if (platform === 'win32') return readPointer(home)?.sha ?? null
   try {
-    const sha = basename(readlinkSync(c.app.current))
-    return SHA.test(sha) && readDeployed(c, sha) ? sha : null
+    return basename(readlinkSync(appPaths(home).current))
   } catch {
     return null
   }
+}
+
+/** The installed copy that is live, or null. */
+function currentSha(c: Ctx): string | null {
+  const sha = liveSha(c.t.home, c.t.platform)
+  return sha !== null && SHA.test(sha) && readDeployed(c, sha) ? sha : null
 }
 
 function readDeployed(c: Ctx, name: string): Deployed | null {
@@ -207,8 +234,12 @@ async function install(c: Ctx, p: Plan): Promise<void> {
   const tar = `${staging}.tar`
   try {
     await git(c, 'archive', '--format=tar', '-o', tar, p.sha)
-    await must(c, ['/usr/bin/tar', '-xf', tar, '-C', staging], staging)
+    await must(c, [c.t.tar, '-xf', tar, '-C', staging], staging)
     await must(c, [c.t.bun, 'install', '--frozen-lockfile'], staging)
+    // The service's launcher (4.6): a GUI-subsystem program, so no console window ever opens.
+    if (c.win) {
+      await must(c, [c.t.bun, 'build', '--compile', '--windows-hide-console', '--outfile', join(staging, 'launcher.exe'), join(staging, 'src', 'service', 'launcher.ts')], staging)
+    }
     const record: Deployed = { sha: p.sha, ref: p.ref, installedAt: c.fx.now(), schema: p.schema }
     writeFileSync(join(staging, 'deployed.json'), JSON.stringify(record) + '\n')
     renameSync(staging, target)
@@ -224,64 +255,113 @@ async function must(c: Ctx, argv: string[], cwd: string): Promise<void> {
   if (r.code !== 0) throw new DeployError(`${basename(argv[0]!)} ${argv[1]} failed: ${r.output.trim()}`)
 }
 
-/** Points `current` at a copy in one rename; null removes it. */
-function flip(c: Ctx, sha: string | null): void {
-  if (sha === null) {
-    rmSync(c.app.current, { force: true })
+/**
+ * Points `current` at a copy in one rename; null removes it. On Windows (10.4
+ * The pointer and the junction) the copy's launcher and the pointer `{sha, bun}`
+ * come first, the pointer in one rename, so it is never missing; then the
+ * junction, which cannot be renamed over another, by two renames.
+ */
+function flip(c: Ctx, sha: string | null, bun: string = c.t.bun): void {
+  if (!c.win) {
+    if (sha === null) {
+      rmSync(c.app.current, { force: true })
+      return
+    }
+    const tmp = `${c.app.current}.new`
+    rmSync(tmp, { force: true })
+    symlinkSync(sha, tmp)
+    renameSync(tmp, c.app.current)
     return
   }
-  const tmp = `${c.app.current}.new`
-  rmSync(tmp, { force: true })
-  symlinkSync(sha, tmp)
-  renameSync(tmp, c.app.current)
+  if (sha === null) {
+    // The launcher may still run: removeService takes it once the task is stopped.
+    rmSync(c.app.pointer, { force: true })
+    unlinkLink(c.app.current)
+    return
+  }
+  const launcher = join(c.app.app, sha, 'launcher.exe')
+  if (existsSync(launcher)) replaceLauncher(c, launcher)
+  writeAtomic(c.app.pointer, JSON.stringify({ sha, bun }) + '\n')
+  const next = `${c.app.current}.new`
+  const old = `${c.app.current}.old`
+  unlinkLink(next)
+  unlinkLink(old)
+  symlinkSync(join(c.app.app, sha), next, 'junction')
+  if (lstatSync(c.app.current, { throwIfNoEntry: false })) renameSync(c.app.current, old)
+  renameSync(next, c.app.current)
+  unlinkLink(old)
 }
 
-function writeAtomic(path: string, text: string): void {
-  writeFileSync(`${path}.new`, text)
-  renameSync(`${path}.new`, path)
+/**
+ * Puts the copy's launcher in place. Windows refuses a rename over a running
+ * program but lets it be renamed away, and a rollback runs while the launcher
+ * of the failed version still runs: so the live one goes aside under its own
+ * name first, and every one set aside is removed once nothing runs it.
+ */
+function replaceLauncher(c: Ctx, from: string): void {
+  const dir = c.app.app
+  for (const name of readdirSync(dir)) {
+    if (!/^launcher\.\d+\.old$/.test(name)) continue
+    try {
+      rmSync(join(dir, name), { force: true })
+    } catch {
+      // still running: the next deploy removes it
+    }
+  }
+  copyFileSync(from, `${c.app.launcher}.new`)
+  if (existsSync(c.app.launcher)) renameSync(c.app.launcher, join(dir, `launcher.${c.fx.now()}.old`))
+  renameSync(`${c.app.launcher}.new`, c.app.launcher)
 }
 
-// ---------- launchd ----------
+/** Removes a link (a junction), never what it points at; nothing when there is none. */
+function unlinkLink(path: string): void {
+  const st = lstatSync(path, { throwIfNoEntry: false })
+  if (st === undefined) return
+  if (!st.isSymbolicLink()) throw new DeployError(`${path} is not a link; it was left alone`)
+  unlinkSync(path)
+}
 
-const loaded = async (c: Ctx): Promise<boolean> => (await c.fx.launchctl(['print', serviceTarget(c.t.uid)])).code === 0
+// ---------- the service ----------
 
-function plistText(c: Ctx): string {
+function definition(c: Ctx): string {
   const { home, userHome, bun, tokenStore } = c.t
-  return plistFor({ home, userHome, bun, errLog: c.paths.err, ...(tokenStore ? { tokenStore } : {}) })
+  return c.service.definition({ home, userHome, bun, errLog: c.paths.err, ...(tokenStore ? { tokenStore } : {}) })
 }
 
 function writeService(c: Ctx): void {
-  mkdirSync(c.t.agents, { recursive: true })
-  writeAtomic(c.plist, plistText(c))
-  writeAtomic(c.app.marker, JSON.stringify({ label: SERVICE_LABEL }) + '\n')
+  c.service.write(definition(c))
+  writeAtomic(c.app.marker, JSON.stringify({ label: c.service.label }) + '\n')
 }
 
-function removeService(c: Ctx): void {
-  rmSync(c.plist, { force: true })
+/** Nothing starts at the next login, and clients spawn again; on Windows the launcher goes too. */
+async function removeService(c: Ctx): Promise<void> {
+  await c.service.uninstall()
   rmSync(c.app.marker, { force: true })
+  if (!c.win || !existsSync(c.app.app)) return
+  for (const name of readdirSync(c.app.app).filter((n) => n === 'launcher.exe' || /^launcher\.\d+\.old$/.test(n))) {
+    try {
+      rmSync(join(c.app.app, name), { force: true })
+    } catch {
+      // still running: the next deploy removes it
+    }
+  }
+  rmSync(c.app.launcherPid, { force: true })
 }
 
-/** Unloads the service (a graceful stop) and waits until launchd has let go of it. */
+/** Stops the service (gracefully) and waits until it is gone. */
 async function unload(c: Ctx): Promise<void> {
-  if (!(await loaded(c))) return
-  const r = await c.fx.launchctl(['bootout', serviceTarget(c.t.uid)])
-  const until = c.fx.now() + (c.o.unloadMs ?? 40_000)
-  while (await loaded(c)) {
-    if (c.fx.now() >= until) throw new DeployError(`launchctl bootout did not unload the service: ${r.output || `exit ${r.code}`}`)
-    await c.fx.sleep(c.o.pollMs ?? 200)
+  try {
+    await c.service.stop({ deadlineMs: c.o.unloadMs ?? 40_000, pollMs: c.o.pollMs ?? 200 })
+  } catch (err) {
+    throw new DeployError(err instanceof Error ? err.message : String(err))
   }
 }
 
 async function load(c: Ctx): Promise<void> {
-  // A label the person disabled once stays disabled until enabled; harmless otherwise.
-  await c.fx.launchctl(['enable', serviceTarget(c.t.uid)])
-  const until = c.fx.now() + (c.o.bootstrapMs ?? 10_000)
-  for (;;) {
-    const r = await c.fx.launchctl(['bootstrap', guiDomain(c.t.uid), c.plist])
-    if (r.code === 0) return
-    // launchd can still be removing the old instance just after a bootout.
-    if (c.fx.now() >= until) throw new DeployError(`launchctl bootstrap failed: ${r.output || `exit ${r.code}`}`)
-    await c.fx.sleep(c.o.pollMs ?? 200)
+  try {
+    await c.service.install({ deadlineMs: c.o.bootstrapMs ?? 10_000, pollMs: c.o.pollMs ?? 200 })
+  } catch (err) {
+    throw new DeployError(err instanceof Error ? err.message : String(err))
   }
 }
 
@@ -339,7 +419,8 @@ export function restore(home: string, backup: string, schemaBefore: number, now:
   const tmp = `${db}.restoring`
   copyFileSync(from, tmp)
   chmodSync(tmp, 0o600)
-  const fd = openSync(tmp, 'r')
+  // Writable: Windows syncs only a writable handle (10.4).
+  const fd = openSync(tmp, 'r+')
   fsyncSync(fd)
   closeSync(fd)
   // Into the file itself, so one rename swaps all of it. A WAL that cannot be folded in is set aside with it.
@@ -362,7 +443,7 @@ export function restore(home: string, backup: string, schemaBefore: number, now:
 /** Rollback up to loading the previous copy. Throws with the service unloaded; the caller keeps it from coming back. */
 async function putBack(c: Ctx, j: Journal): Promise<void> {
   const { say } = c.fx
-  flip(c, j.previous)
+  flip(c, j.previous, j.bun)
   await unload(c)
   // No router may start while the database is looked at: deploy holds the lock itself.
   const lock = await takeOver({
@@ -388,7 +469,7 @@ async function putBack(c: Ctx, j: Journal): Promise<void> {
         + `state.db was left as it is and the service is not loaded; deploy a commit that knows schema ${schemaNow ?? 0}`)
     }
     // The bun path, or the token store, may be what broke.
-    if (j.plist !== null) writeAtomic(c.plist, j.plist)
+    if (j.plist !== null) c.service.write(j.plist)
   } finally {
     lock.release()
   }
@@ -401,13 +482,13 @@ async function rollback(c: Ctx, j: Journal, why: string): Promise<void> {
   try {
     await putBack(c, j)
   } catch (err) {
-    // Without a plist launchd does not start at the next login what cannot run. The journal stays: the next deploy knows where this one began.
-    if (j.previous) rmSync(c.plist, { force: true })
-    else removeService(c)
+    // Without a plist (a task) nothing starts at the next login what cannot run. The journal stays: the next deploy knows where this one began.
+    if (j.previous) await c.service.uninstall()
+    else await removeService(c)
     throw err
   }
   if (!j.previous) {
-    removeService(c)
+    await removeService(c)
     rmSync(c.app.journal, { force: true })
     say('No copy is installed now. A development copy does not run the router on the default home, so none runs there until bun run deploy succeeds.')
     return
@@ -421,19 +502,14 @@ async function rollback(c: Ctx, j: Journal, why: string): Promise<void> {
 // ---------- prune ----------
 
 /** Removes old copies and backups; never `current`, the copy before it, or a database set aside. */
-export function prune(home: string, previous: string | null): string[] {
+export function prune(home: string, previous: string | null, platform: string = process.platform): string[] {
   const app = appPaths(home)
   const removed: string[] = []
   const drop = (path: string): void => {
     rmSync(path, { recursive: true, force: true })
     removed.push(path)
   }
-  let current = ''
-  try {
-    current = basename(readlinkSync(app.current))
-  } catch {
-    // nothing deployed
-  }
+  const current = liveSha(home, platform) ?? ''
   const installedAt = (name: string): number => {
     try {
       return (JSON.parse(readFileSync(join(app.app, name, 'deployed.json'), 'utf8')) as Deployed).installedAt
@@ -508,8 +584,8 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
     fx.say([
       'Dry run, nothing changed. It would:',
       `  install ${join(c.app.app, p.sha)} (git archive, bun install --frozen-lockfile)`,
-      `  write ${c.plist} and ${c.app.marker}, then unload ${SERVICE_LABEL} if it is loaded`,
-      `  point ${c.app.current} at ${p.sha}, then load ${SERVICE_LABEL}, which takes over from any router running now`,
+      `  write ${c.service.where} and ${c.app.marker}, then stop ${c.service.label} if it runs`,
+      `  point ${c.win ? c.app.pointer : c.app.current} at ${p.sha}, then load ${c.service.label}, which takes over from any router running now`,
       `  wait until the router answers as ${short}, else roll back`,
     ].join('\n'))
     await assistantFiles(c, p.sha)
@@ -522,7 +598,8 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
     await install(c, p)
     if (fx.interrupted?.()) throw new DeployError('interrupted; nothing live was changed')
     const j = await baseline(c, p)
-    const samePlist = j.plist === plistText(c)
+    // On Windows the bun is the pointer's, not the task's: a new bun is a new definition too.
+    const samePlist = j.plist === definition(c) && (!c.win || j.bun === c.t.bun)
     writeAtomic(c.app.journal, JSON.stringify(j) + '\n')
     let failure: string | null = null
     try {
@@ -542,14 +619,14 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
         throw new DeployError(`${failure}. ${short} was already the live version, so there is nothing to roll back to; it stays installed`)
       }
       await rollback(c, j, failure)
-      for (const path of prune(t.home, j.previous)) fx.say(`Removed ${path}`)
+      for (const path of prune(t.home, j.previous, t.platform)) fx.say(`Removed ${path}`)
       return false
     }
     rmSync(c.app.journal, { force: true })
-    for (const path of prune(t.home, j.previous)) fx.say(`Removed ${path}`)
+    for (const path of prune(t.home, j.previous, t.platform)) fx.say(`Removed ${path}`)
     await assistantFiles(c, p.sha)
     fx.say([
-      `${short} is running as ${SERVICE_LABEL}.`,
+      `${short} is running as ${c.service.label}.`,
       'The Claude Code plugin loads from this copy. If it is not installed yet, run these once (deploy does not touch ~/.claude):',
       ...pluginCommands(c.app.current).map((line) => `  ${line}`),
       'A CLAUDE_CODE_PLUGIN_DIRS line in ~/.claude/settings.json that names this plugin wins over the installed one: remove it.',
@@ -564,20 +641,20 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
 
 export async function uninstall(t: DeployTarget, fx: DeployEffects, o: DeployOptions = {}): Promise<void> {
   const c = context(t, fx, o)
-  checkPlistOwner(c)
-  if (!existsSync(c.plist) && !existsSync(c.app.marker)) {
+  await checkServiceOwner(c)
+  if (c.service.read() === null && (await c.service.ownerHome()) === null && !existsSync(c.app.marker)) {
     fx.say('The service is not installed for this home.')
     return
   }
   if (o.dryRun) {
-    fx.say(`Dry run, nothing changed. It would unload ${SERVICE_LABEL} and remove ${c.plist} and ${c.app.marker}; the copies, state.db and the backups stay`)
+    fx.say(`Dry run, nothing changed. It would stop ${c.service.label} and remove ${c.service.where}${c.win ? ` and ${c.app.launcher}` : ''} and ${c.app.marker}; the copies, state.db and the backups stay`)
     return
   }
   const unlock = lockDeploy(c)
   try {
-    // Marker and plist last: while launchd still has the service, clients must not spawn beside it.
+    // Marker and plist last: while the service still runs, clients must not spawn beside it.
     await unload(c)
-    removeService(c)
+    await removeService(c)
     rmSync(c.app.journal, { force: true })
   } finally {
     unlock()

@@ -1,16 +1,17 @@
+// The LaunchAgent is macOS only; its Windows twin is winsched.test.ts.
+
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tempHome, type TempHome } from '../router/testkit.ts'
-import { appPaths } from './app.ts'
-import { plistFor, plistHome, SERVICE_LABEL, serviceInstalled } from './launchd.ts'
+import { launchdBackend, plistFor, plistHome, SERVICE_LABEL } from './launchd.ts'
 
 const input = { home: '/h', userHome: '/Users/x', bun: '/opt/bun', errLog: '/h/router.err.log' }
 
 let t: TempHome | null = null
 afterEach(() => t?.cleanup())
 
-describe('plist (4.6)', () => {
+describe.if(process.platform === 'darwin')('plist (4.6)', () => {
   test('starts at login, restarts, and needs nothing from a shell', () => {
     const p = plistFor(input)
     expect(SERVICE_LABEL).toBe('dev.tsukumo.router')
@@ -40,7 +41,7 @@ describe('plist (4.6)', () => {
     expect(plistHome('junk')).toBeNull()
   })
 
-  test.if(process.platform === 'darwin')('is a plist macOS reads', () => {
+  test('is a plist macOS reads', () => {
     t = tempHome()
     const file = join(t.home, 'x.plist')
     writeFileSync(file, plistFor({ ...input, home: '/a&b' }))
@@ -48,12 +49,38 @@ describe('plist (4.6)', () => {
   })
 })
 
-test('serviceInstalled reads the marker in the home, and only ours', () => {
-  t = tempHome()
-  expect(serviceInstalled(t.home)).toBe(false)
-  writeFileSync(appPaths(t.home).marker, '{"label":"other"}')
-  expect(serviceInstalled(t.home)).toBe(false)
-  mkdirSync(t.home, { recursive: true })
-  writeFileSync(appPaths(t.home).marker, JSON.stringify({ label: SERVICE_LABEL }))
-  expect(serviceInstalled(t.home)).toBe(true)
+describe.if(process.platform === 'darwin')('the LaunchAgent backend (4.6)', () => {
+  function backend(answers: Record<string, { code: number; output: string }>) {
+    t = tempHome()
+    const calls: string[][] = []
+    let clock = 0
+    const b = launchdBackend({
+      launchctl: async (args) => (calls.push(args), answers[args[0]!] ?? { code: 0, output: '' }),
+      uid: 501, agents: join(t.home, 'agents'), now: () => clock, sleep: async (ms) => void (clock += ms),
+    })
+    return { b, calls }
+  }
+
+  test('the plist on disk is the definition, and names the home it runs on', async () => {
+    const { b } = backend({})
+    expect(b.read()).toBeNull()
+    expect(await b.ownerHome()).toBeNull()
+    b.write(plistFor({ ...input, home: '/a&b' }))
+    expect(await b.ownerHome()).toEqual({ home: '/a&b' })
+    writeFileSync(b.where, 'junk')
+    expect(await b.ownerHome()).toEqual({ home: null })
+    await b.uninstall()
+    expect(b.read()).toBeNull()
+  })
+
+  test('install enables and bootstraps, retried; start kickstarts without -k; running is what launchd says', async () => {
+    const { b, calls } = backend({ print: { code: 0, output: 'state = running' } })
+    await b.install()
+    expect(calls).toEqual([['enable', 'gui/501/dev.tsukumo.router'], ['bootstrap', 'gui/501', b.where]])
+    expect(await b.start()).toEqual({ code: 0, output: '' })
+    expect(calls.at(-1)).toEqual(['kickstart', 'gui/501/dev.tsukumo.router'])
+    expect(await b.isRunning()).toBe(true)
+    const refused = backend({ bootstrap: { code: 5, output: 'Bootstrap failed' } })
+    await expect(refused.b.install({ deadlineMs: 1_000, pollMs: 100 })).rejects.toThrow('Bootstrap failed')
+  })
 })
