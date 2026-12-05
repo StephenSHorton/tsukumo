@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { PolicyScope } from '../ipc/protocol.ts'
-import { resolveTier, type PolicyTarget, type Resolution } from './policy.ts'
+import { resolveTier, senderRuleMatches, type PolicyTarget, type Resolution } from './policy.ts'
 import type { PolicyRule, Tier } from './types.ts'
 
 const WS = 'slack:T0123ABCD'
@@ -39,6 +39,20 @@ describe('policy resolution (15.2, G2)', () => {
 
   test('a sender rule applies only in its own workspace (R23)', () => {
     expect(resolveTier([sender], { ...target, workspace: WS2, conversation: `${WS2}/D0456EFGH` })).toEqual({ tier: 'draft', from: 'builtin' })
+  })
+
+  test('a Discord sender rule set in a guild applies in @me and in other guilds, and the other way round (G2)', () => {
+    const user = '300000000000000777'
+    const fromGuild = rule({ kind: 'sender', platform: 'discord', workspace: 'discord:300000000000000010', userId: user }, 'ignore')
+    const dm: PolicyTarget = { platform: 'discord', workspace: 'discord:@me', conversation: 'discord:@me/300000000000000101', kind: 'dm', senderId: user }
+    const otherGuild: PolicyTarget = { platform: 'discord', workspace: 'discord:300000000000000020', conversation: 'discord:300000000000000020/300000000000000201', kind: 'channel', senderId: user }
+    expect(resolveTier([fromGuild], dm)).toEqual({ tier: 'ignore', from: 'sender' })
+    expect(resolveTier([fromGuild], otherGuild)).toEqual({ tier: 'ignore', from: 'sender' })
+    const fromDm = rule({ kind: 'sender', platform: 'discord', workspace: 'discord:@me', userId: user }, 'notify')
+    expect(resolveTier([fromDm], otherGuild)).toEqual({ tier: 'notify', from: 'sender' })
+    // Another user, or the same id on Slack, is not matched.
+    expect(resolveTier([fromGuild], { ...dm, senderId: '300000000000000778' })?.from).toBe('builtin')
+    expect(senderRuleMatches(fromGuild.scope, 'slack', 'discord:300000000000000010', user)).toBe(false)
   })
 
   test('a sender rule does not apply to a new post (no sender)', () => {

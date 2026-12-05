@@ -50,8 +50,9 @@ export interface ChatMessage {
   /** Conversation ref. */
   conversation: string
   conversationKind: ConversationKind
-  /** Root message ref when this is a reply (or the root itself has replies). */
+  /** Root message ref when this is a reply (or the root itself has replies). Never set on Discord (5.1). */
   thread?: string
+  /** Always false on Discord. */
   isThreadRoot: boolean
   /** On a thread root read from history: message id of its newest reply (Slack `latest_reply`). Not stored. */
   latestReply?: string
@@ -65,7 +66,7 @@ export interface ChatMessage {
   text: string
   /** User ids mentioned. */
   mentions: string[]
-  /** Message ref this replies to (Discord replies; always undefined on Slack). */
+  /** Message ref this replies to (Discord replies of type DEFAULT in the same channel; always undefined on Slack). Stored (5.4). */
   replyTo?: string
   files: Attachment[]
   /** Epoch ms, from the ts or snowflake. */
@@ -113,7 +114,7 @@ export interface ClassifyContext {
   isAgentPost(ref: string): { sessionLabel: string } | null
   /** The threads row for a root ref, or null when not tracked. */
   thread(root: string): { personIn: boolean; agentIn: boolean; checked: boolean } | null
-  /** The person's sender rule for this user, if any (rule 4: bots wake only with a non-ignore rule). */
+  /** The person's sender rule for this user, if any (rule 4: on Slack bots wake only with a non-ignore rule). */
   senderRule(platform: Platform, workspace: string, userId: string): Tier | null
 }
 
@@ -130,6 +131,8 @@ export interface GateInput {
     needsApproval: boolean; reason?: string; allowDuplicate: boolean
   }
   accountUp: boolean
+  /** The adapter has placeDraft (Slack). False on Discord: nothing is held there, 15.6's Discord column (U17). */
+  canDraft: boolean
   isSelfDm: boolean
   /** For replyTo, an agent_posts row posting|posted|unknown, or a draft placed or pending (rule 2). */
   hasAgentReply: boolean
@@ -155,8 +158,11 @@ export interface GateInput {
 export type GateDecision =
   | { result: 'posted' }
   | { result: 'queued_draft'; why: string }
-  /** post_failed / timeout come later, from the post path. */
-  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' }
+  /**
+   * no_reply_tier: a send at tier notify or ignore where nothing can be held (15.6 row 5a).
+   * post_failed / timeout / files_not_supported come later, from the post path.
+   */
+  | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' | 'no_reply_tier' }
 
 /**
  * Behaviour settings (2.3) with their defaults. Stored in the `settings` table

@@ -10,10 +10,12 @@ export type ClassifySettings = Pick<Settings, 'wake.groupDm' | 'wake.bots'>
 
 /**
  * The one place AuthorKind is assigned. Agent first, so a user-token post that
- * carries `bot_id`/`app_id` is still ours (A1).
+ * carries `bot_id`/`app_id` is still ours (A1). On Discord self is the bot, so
+ * every post of self is `agent`, in agent_posts or not (one by another process
+ * with the same token, such as v1): there is no person post there (5.2, A33).
  */
 export function labelAuthor(msg: ChatMessage, ctx: ClassifyContext): AuthorKind {
-  if (msg.fromSelf && ctx.isAgentPost(msg.ref) !== null) return 'agent'
+  if (msg.fromSelf && (msg.platform === 'discord' || ctx.isAgentPost(msg.ref) !== null)) return 'agent'
   if (msg.fromSelf) return 'person'
   if (msg.isBot) return 'bot'
   return 'other'
@@ -57,8 +59,9 @@ function classifyMessage(ev: NormalizedEvent, msg: ChatMessage, ctx: ClassifyCon
   // Rule 3: the person typed it. The engine runs the 15.7 side effects.
   if (author === 'person') return feed
 
-  // Rule 4: bots are feed (Q8) unless a sender rule raises this one.
-  if (author === 'bot' && !settings['wake.bots']) {
+  // Rule 4 (Slack only): bots are feed (Q8) unless a sender rule raises this one.
+  // On Discord bots are senders like anyone else; a sender rule `ignore` silences one (15.2).
+  if (author === 'bot' && msg.platform === 'slack' && !settings['wake.bots']) {
     const rule = ctx.senderRule(msg.platform, msg.workspace, msg.authorId)
     if (rule === null || rule === 'ignore') return feed
   }
@@ -67,15 +70,28 @@ function classifyMessage(ev: NormalizedEvent, msg: ChatMessage, ctx: ClassifyCon
   if (msg.conversationKind === 'dm') return { ...feed, wake: 'dm' }
   if (msg.conversationKind === 'group_dm' && settings['wake.groupDm']) return { ...feed, wake: 'group_dm' }
 
-  // Rule 6.
-  if (msg.mentions.includes(ctx.account.selfUserId)) return { ...feed, wake: 'mention' }
+  // Rule 7 before rule 6 on Discord: a reply to a recorded agent post also
+  // mentions self there, and must keep its postedBy.
+  const replyToAgent = (): Classified | null => {
+    for (const target of [isReply(msg) ? msg.thread : undefined, msg.replyTo]) {
+      if (target === undefined) continue
+      const post = ctx.isAgentPost(target)
+      if (post !== null) return { ...feed, wake: 'reply_to_agent', postedBy: post.sessionLabel }
+    }
+    return null
+  }
+  if (msg.platform === 'discord') {
+    const r = replyToAgent()
+    if (r !== null) return r
+  }
+
+  // Rule 6. A Discord message with no text (attachments only) never mentions.
+  const mentions = msg.platform === 'slack' || msg.text.trim() !== ''
+  if (mentions && msg.mentions.includes(ctx.account.selfUserId)) return { ...feed, wake: 'mention' }
 
   // Rule 7: a reply to one of our posts, by thread root or (Discord) replyTo.
-  for (const target of [isReply(msg) ? msg.thread : undefined, msg.replyTo]) {
-    if (target === undefined) continue
-    const post = ctx.isAgentPost(target)
-    if (post !== null) return { ...feed, wake: 'reply_to_agent', postedBy: post.sessionLabel }
-  }
+  const r = replyToAgent()
+  if (r !== null) return r
 
   // Rule 8: a reply in a thread self or the agent is in. Unknown or unchecked
   // threads ask the engine to look once; a checked thread with neither is feed,

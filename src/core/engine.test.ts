@@ -108,6 +108,9 @@ describe('adapter start failures (4.3)', () => {
     await h.start()
     const s = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(s.accounts).toMatchObject([{ workspace: WS, state: 'down', detail: expect.stringContaining('tokens') }])
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -128,6 +131,9 @@ describe('adapter start failures (4.3)', () => {
     h = harness({ dir, noAdapter: true, retried: new Set([WS]) })
     await h.start()
     expect((await h.data({ op: 'status', sessionId: ASSISTANT })).accounts).toMatchObject([{ workspace: WS, state: 'down' }])
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -153,6 +159,9 @@ describe('adapter start failures (4.3)', () => {
     const up = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(up.accounts).toMatchObject([{ workspace: WS, state: 'up' }])
     expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[ref(DM, 1)]])
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -370,6 +379,9 @@ describe('attach, detach and take-over (4.3)', () => {
     await h.advance(2 * 60_000)
     expect(h.wakes()).toHaveLength(1)
     expect(h.wakes()[0]!.items.map((i) => i.msg.ref)).toEqual([ref(DM, 1)])
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -416,6 +428,9 @@ describe('attach, detach and take-over (4.3)', () => {
     expect(() => h.attach('sess-folder')).toThrow('assistant_attached')
     h.attach()
     expect(h.repo.sessions.assistant()!.sessionId).toBe(ASSISTANT)
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -443,6 +458,9 @@ describe('attach, detach and take-over (4.3)', () => {
     const s = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(s.assistant).toBeNull()
     expect(s.roleHolder).toEqual({ sessionId: ASSISTANT, held: true })
+    // Windows cannot remove a folder whose database is still open (EBUSY).
+    await h.engine.stop()
+    h.cleanup()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -768,6 +786,9 @@ describe('send_as_me through the gate (15.6)', () => {
       expect(await notices()).toHaveLength(1)
       h.repo.prune(h.clock.t + 7 * 86_400_000 + 1)
       expect(await notices()).toEqual([])
+      // Windows cannot remove a folder whose database is still open (EBUSY).
+      await h.engine.stop()
+      h.cleanup()
       rmSync(dir, { recursive: true, force: true })
     })
   })

@@ -131,3 +131,45 @@ describe('rule 10 and non-message events', () => {
     }
   })
 })
+
+describe('Discord rows (5.2, G1, A33, A34)', () => {
+  const BOT = '300000000000000001'
+  const GUILD = 'discord:300000000000000010'
+  const CH = `${GUILD}/300000000000000100`
+  const DDM = 'discord:@me/300000000000000101'
+  const bot: Account = { platform: 'discord', workspace: GUILD, workspaceName: 'Guild', selfUserId: BOT }
+  const dmsg = (over: Partial<ChatMessage> = {}, id = '300000000000000500'): ChatMessage => ({
+    ref: `${CH}/${id}`, platform: 'discord', workspace: GUILD, conversation: CH, conversationKind: 'channel', isThreadRoot: false,
+    authorId: '300000000000000777', authorName: 'Alice', fromSelf: false, isBot: false, text: 'hello', mentions: [], files: [],
+    at: 1_700_000_100_000, ...over,
+  })
+  const dctx = (f: Facts = {}): ClassifyContext => ({ ...ctx(f), account: bot, senderRule: (_p, _ws, userId) => f.senderRules?.[userId] ?? null })
+  const OUR_POST = `${CH}/300000000000000400`
+  const V1_POST = `${CH}/300000000000000401`
+
+  test('self is always agent, whether or not it is in agent_posts (A33)', () => {
+    expect(labelAuthor(dmsg({ fromSelf: true, isBot: true }), dctx())).toBe('agent')
+    const dm = dmsg({ fromSelf: true, isBot: true, ref: `${DDM}/300000000000000501`, workspace: 'discord:@me', conversation: DDM, conversationKind: 'dm' })
+    expect(classify(ev(dm), dctx())).toMatchObject({ author: 'agent', wake: null })
+  })
+
+  test('another bot that mentions or DMs ours wakes it; a sender rule ignore is left to the gate (rule 4 is Slack only)', () => {
+    expect(classify(ev(dmsg({ isBot: true, mentions: [BOT] })), dctx())).toMatchObject({ author: 'bot', wake: 'mention' })
+    const dm = dmsg({ isBot: true, ref: `${DDM}/300000000000000502`, workspace: 'discord:@me', conversation: DDM, conversationKind: 'dm' })
+    expect(classify(ev(dm), dctx()).wake).toBe('dm')
+    // On Slack the same bot is feed.
+    expect(classify(ev(msg({ isBot: true, mentions: [SELF] })), ctx()).wake).toBeNull()
+  })
+
+  test('a reply to a bot post not in agent_posts, with text, mentions; attachments only never does', () => {
+    // The adapter puts self in mentions for a reply to the bot's message (6.3 Normalize).
+    expect(classify(ev(dmsg({ replyTo: V1_POST, mentions: [BOT] })), dctx()).wake).toBe('mention')
+    const bare = dmsg({ replyTo: V1_POST, mentions: [BOT], text: ' ', files: [{ name: 'a.png' }] })
+    expect(classify(ev(bare), dctx()).wake).toBeNull()
+  })
+
+  test('a reply to a recorded agent post is reply_to_agent with postedBy, though it also mentions self', () => {
+    const out = classify(ev(dmsg({ replyTo: OUR_POST, mentions: [BOT] })), dctx({ agentPosts: { [OUR_POST]: 'lead' } }))
+    expect(out).toMatchObject({ wake: 'reply_to_agent', postedBy: 'lead' })
+  })
+})

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SETTING_DEFAULTS, type ChatMessage, type Conversation } from '../core/types.ts'
 import { openRepo } from './repo.ts'
+import { SCHEMA_VERSION } from './schema.ts'
 import type { DraftRow, InboxRow, NewAgentPost, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
 
 const T0 = 1_800_000_000_000
@@ -61,7 +62,7 @@ describe('meta', () => {
     repo.meta.set('k', 'v1')
     repo.meta.set('k', 'v2')
     expect(repo.meta.get('k')).toBe('v2')
-    expect(repo.meta.get('schema_version')).toBe('5')
+    expect(repo.meta.get('schema_version')).toBe(String(SCHEMA_VERSION))
   })
 })
 
@@ -125,6 +126,13 @@ describe('messages.upsertWithWatermark (7.5 step 6)', () => {
     expect(repo.conversations.get(DM)?.watermark).toBe(ts(2))
     expect(repo.seenEvents.has(`slack:key:${m(DM, 2)}`)).toBe(true)
     expect(repo.inbox.get(m(DM, 2))?.updatedAt).toBe(T0)
+  })
+
+  test('replyTo is stored and read back (migration 006); none is null', () => {
+    store(m(DM, 2), {}, { replyTo: m(DM, 1) })
+    store(m(DM, 3))
+    expect(repo.messages.get(m(DM, 2))?.replyTo).toBe(m(DM, 1))
+    expect(repo.messages.get(m(DM, 3))?.replyTo).toBeNull()
   })
 
   test('the watermark only moves forward', () => {

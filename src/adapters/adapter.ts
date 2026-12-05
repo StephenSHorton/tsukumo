@@ -1,5 +1,5 @@
 // Platform adapter contract (design v2, section 6.1). Implemented by the Slack
-// adapter (WP4), the fake adapter for tests (WP3a) and later Discord (WP13).
+// adapter (WP4), the fake adapter for tests (WP3a) and the Discord facades (WP13).
 
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
 
@@ -13,6 +13,8 @@ export interface AdapterContext {
    * such refs and refuses any other before the platform call (9.3).
    */
   isOwnPost(ref: string): boolean
+  /** The stored conversations of a workspace (ref): Discord `@me` lists its DMs from them, since a bot cannot list its DMs. */
+  knownConversations(workspace: string): Conversation[]
 }
 
 export interface PostRequest {
@@ -23,9 +25,16 @@ export interface PostRequest {
   /** Message ref being answered. */
   replyTo?: string
   text: string
-  /** Absolute local paths. */
+  /**
+   * Absolute local paths, from send_as_me, on the first part only. An adapter
+   * that cannot upload refuses the post with `Invalid('files_not_supported')`
+   * before any platform call (6.1 Files).
+   */
   files?: string[]
-  /** Discord nonce; Slack has none (7.4). */
+  /**
+   * Discord nonce: set by the engine only on the first part of a reply that is
+   * not allow_duplicate, as 'r' + the replied-to message id. Slack has none (7.4).
+   */
   dedupeKey?: string
   /** This part's agent_posts id; Slack sends it as message metadata so findOwnPost can match it (6.2, 7.4). */
   postId: string
@@ -85,11 +94,22 @@ export interface Adapter {
    * agent_posts row (6.2).
    */
   readonly maxPostChars: number
+  /**
+   * Threads live under root messages of a conversation (Slack true). False on
+   * Discord, where a thread is a conversation of its own: catch-up reads no
+   * roots 7 days back (7.5 step 4).
+   */
+  readonly threadRoots: boolean
   /** Connect; resolves once the first 'up', or throws. */
   start(ctx: AdapterContext): Promise<void>
   stop(): Promise<void>
 
-  post(req: PostRequest): Promise<{ ref: string }>
+  /**
+   * `duplicate`: the platform answered with a message already posted (Discord
+   * nonce, 6.3 Dedupe); nothing new was posted, and the core never records
+   * `ref` as a new post of ours (6.1 Duplicates).
+   */
+  post(req: PostRequest): Promise<{ ref: string; duplicate?: true }>
   /** Edit one of our own messages. Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
   update(ref: string, text: string): Promise<void>
   /**
@@ -99,12 +119,13 @@ export interface Adapter {
    */
   placeDraft?(req: DraftRequest): Promise<DraftPlacement>
   /**
-   * Adds or removes a reaction. Resolves true when the platform changed
-   * something; false when it was already there or already gone (on Slack the
-   * person's own 👀, which the core must not record as its own, 6.2).
+   * Adds or removes a reaction. Slack: resolves true when the platform changed
+   * something; false when it was already there or already gone (the person's
+   * own 👀, which the core must not record as its own, 6.2). Discord, on=true:
+   * true when the bot's own reaction is there afterwards, added now or before.
    */
   react(ref: string, emoji: string, on: boolean): Promise<boolean>
-  /** Discord only. */
+  /** Discord only: starts or stops the typing loop of a conversation (6.3 Working indicator). */
   typing?(conversation: string, on: boolean): Promise<void>
 
   /** Every conversation the person is in, with no per-conversation call: a name that needs one is `namePending` (6.2 Names). */

@@ -1,12 +1,12 @@
-// Test doubles for the Slack adapter: a fake clock, scheduler, WebSocket and
-// Web API (fetch). No network. Ids are made up.
+// Test doubles for the Slack adapter: a fake WebSocket and Web API (fetch),
+// plus the shared clock, scheduler and context (../fakes-common.ts). No
+// network. Ids are made up.
 
 import { readFileSync } from 'node:fs'
-import type { AdapterContext } from '../../../src/adapters/adapter.ts'
-import type { NormalizedEvent } from '../../../src/core/types.ts'
-import type { Clock } from '../../../src/adapters/slack/rate.ts'
-import type { Scheduler, SocketLike } from '../../../src/adapters/slack/socket.ts'
+import type { SocketLike } from '../../../src/adapters/slack/socket.ts'
 import type { Fetch } from '../../../src/adapters/slack/web.ts'
+
+export { FakeClock, FakeScheduler, RecordingContext, settle } from '../fakes-common.ts'
 
 export const TEAM = 'T0123ABCD'
 export const SELF = 'U0789XYZ'
@@ -18,44 +18,6 @@ export const PRIVATE = 'G0222BBBB'
 
 export function fixture(name: string): Record<string, unknown> {
   return JSON.parse(readFileSync(`${import.meta.dir}/${name}.json`, 'utf8')) as Record<string, unknown>
-}
-
-export class FakeClock implements Clock {
-  t = 1_700_000_000_000
-  readonly sleeps: number[] = []
-  now(): number {
-    return this.t
-  }
-  async sleep(ms: number): Promise<void> {
-    this.sleeps.push(ms)
-    this.t += ms
-  }
-}
-
-export class FakeScheduler implements Scheduler {
-  readonly timers: { fn: () => void; ms: number; dueAt: number; cleared: boolean }[] = []
-  /** Scheduler time: advanced to each timer's due time as it runs. */
-  private elapsed = 0
-  setTimeout(fn: () => void, ms: number): unknown {
-    const t = { fn, ms, dueAt: this.elapsed + ms, cleared: false }
-    this.timers.push(t)
-    return t
-  }
-  clearTimeout(handle: unknown): void {
-    ;(handle as { cleared: boolean }).cleared = true
-  }
-  pending() {
-    return this.timers.filter((t) => !t.cleared)
-  }
-  /** Runs and removes the pending timer due first; returns its delay. */
-  runNext(): number {
-    const t = this.pending().reduce<(typeof this.timers)[number] | undefined>((a, b) => (a === undefined || b.dueAt < a.dueAt ? b : a), undefined)
-    if (!t) throw new Error('no pending timer')
-    t.cleared = true
-    this.elapsed = t.dueAt
-    t.fn()
-    return t.ms
-  }
 }
 
 export class FakeSocket implements SocketLike {
@@ -158,39 +120,10 @@ export class FakeSlackApi {
   }
 }
 
-/** Collects what an adapter emits. */
-export class RecordingContext implements AdapterContext {
-  readonly events: NormalizedEvent[] = []
-  readonly logs: { level: string; msg: string }[] = []
-  readonly ownPosts = new Set<string>()
-  constructor(private readonly clock: Clock) {}
-  emit(ev: NormalizedEvent): void {
-    this.events.push(ev)
-  }
-  log(level: 'debug' | 'info' | 'warn' | 'error', msg: string): void {
-    this.logs.push({ level, msg })
-  }
-  now(): number {
-    return this.clock.now()
-  }
-  isOwnPost(ref: string): boolean {
-    return this.ownPosts.has(ref)
-  }
-  of<T extends NormalizedEvent['type']>(type: T): Extract<NormalizedEvent, { type: T }>[] {
-    return this.events.filter((e): e is Extract<NormalizedEvent, { type: T }> => e.type === type)
-  }
-}
-
 export function slackError(error: string): Record<string, unknown> {
   return { ok: false, error }
 }
 
 export function fetchError(code: string): Error {
   return Object.assign(new Error(code), { code })
-}
-
-/** Lets queued microtasks and promise chains run. */
-export async function settle(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Promise.resolve()
-  await Bun.sleep(0)
 }

@@ -424,6 +424,7 @@ export function chatMessageOf(s: StoredMessage, conversation: Conversation): Cha
   return {
     ref: s.ref, platform: conversation.platform, workspace: conversation.workspace, conversation: s.conversation,
     conversationKind: conversation.kind, ...(s.thread !== null && { thread: s.thread }), isThreadRoot: s.thread === s.ref,
+    ...(s.replyTo !== null && { replyTo: s.replyTo }),
     authorId: s.authorId, authorName: s.authorName, fromSelf: s.authorKind === 'person' || s.authorKind === 'agent',
     isBot: s.authorKind === 'bot', text: s.text, mentions: [], files: s.files, at: s.at,
     ...(s.editedAt !== null && { editedAt: s.editedAt }),

@@ -140,6 +140,8 @@ export interface StoredMessage {
   ref: string
   conversation: string
   thread: string | null
+  /** Message ref this replies to (Discord replies; null on Slack), migration 006. */
+  replyTo: string | null
   authorId: string
   authorName: string
   authorKind: AuthorKind

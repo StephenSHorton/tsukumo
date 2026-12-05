@@ -1,9 +1,11 @@
 // The speak-for-me gate's decision for one send_as_me (design v2, section
 // 15.6). Pure: the router gathers every fact into GateInput first. Rows are
-// checked in order and the first match wins.
+// checked in order and the first match wins. Where the adapter can draft
+// (Slack) the Slack column applies; where it cannot (Discord) nothing is held:
+// a send is posted, or refused (U17).
 
 import { conversationOf, parseRef, workspaceOf } from './refs.ts'
-import type { GateDecision, GateInput, Settings } from './types.ts'
+import type { GateDecision, GateInput, Settings, Tier } from './types.ts'
 import { SETTING_DEFAULTS } from './types.ts'
 
 /** The settings the gate reads (Q14). GateInput does not carry them. */
@@ -13,8 +15,8 @@ const BROADCAST_RE = /<!(?:channel|here|everyone)(?:\|[^>]*)?>|<!subteam\^[^>]+>
 
 /**
  * Rule 1's ref check. On Slack, thread and replyTo are message refs in the
- * target conversation. On Discord threads are channels (5.1), so they only
- * have to be in the same workspace.
+ * target conversation. On Discord a thread is a conversation of its own (5.1),
+ * so any `thread` is refused, and replyTo only has to be in the same workspace.
  */
 function refsValid(req: GateInput['req']): boolean {
   const conv = req.conversation.ref
@@ -24,10 +26,26 @@ function refsValid(req: GateInput['req']): boolean {
     workspaceOf(ref) === req.conversation.workspace && (!slack || conversationOf(ref) === conv)
   if (req.replyTo !== undefined && (parseRef(req.replyTo, 'message') === null || !belongs(req.replyTo))) return false
   if (req.thread !== undefined) {
-    const t = parseRef(req.thread)
-    if (t === null || t.kind === 'workspace' || (slack && t.kind !== 'message') || !belongs(req.thread)) return false
+    if (!slack) return false
+    const t = parseRef(req.thread, 'message')
+    if (t === null || !belongs(req.thread)) return false
   }
   return true
+}
+
+const NO_REPLY: readonly Tier[] = ['notify', 'ignore']
+
+/**
+ * Row 5a (Discord column): the tier that refuses this send, or null. A wake's
+ * own tier decides for its turn (an ignored item the person Delivered wakes at
+ * auto, 8.5, and its reply posts), the resolved tier for any other turn, and an
+ * appended item's own tier for a post that answers it.
+ */
+export function noReplyTier(input: GateInput): Tier | null {
+  const { origin, wake } = input
+  const own = origin.kind === 'wake' && wake !== null && wake.id === origin.wakeId ? wake.tier : input.resolvedTier
+  for (const t of [input.appendedItemTier, own]) if (t !== null && NO_REPLY.includes(t)) return t
+  return null
 }
 
 /**
@@ -53,7 +71,11 @@ function escalation(req: GateInput['req']): string | null {
   return null
 }
 
-/** Rows 1-11 of 15.6. One draft per destination is Slack's rule, not the gate's (U12). */
+/**
+ * Rows 1-11 of 15.6. One draft per destination is Slack's rule, not the gate's
+ * (U12). Without `canDraft` (Discord) rows 4, 4a and 6-10 post, and row 5a
+ * refuses a send at tier notify or ignore.
+ */
 export function decide(input: GateInput, settings: GateSettings = SETTING_DEFAULTS): GateDecision {
   const { origin, req, wake } = input
 
@@ -68,6 +90,13 @@ export function decide(input: GateInput, settings: GateSettings = SETTING_DEFAUL
   // 3
   if (input.sourceDeleted) return { result: 'refused', why: 'deleted' }
   if (input.personRepliedAfter && origin.kind !== 'person') return { result: 'refused', why: 'person_replied' }
+
+  if (!input.canDraft) {
+    // 5, then 5a; everything else posts as the bot (U17).
+    if (origin.kind === 'person') return { result: 'posted' }
+    if (noReplyTier(input) !== null) return { result: 'refused', why: 'no_reply_tier' }
+    return { result: 'posted' }
+  }
 
   // 4
   if (req.needsApproval) return { result: 'queued_draft', why: `needs approval: ${req.reason ?? 'no reason given'}` }

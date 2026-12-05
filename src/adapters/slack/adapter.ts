@@ -50,6 +50,7 @@ interface Started {
 export class SlackAdapter implements Adapter {
   readonly platform = 'slack' as const
   readonly maxPostChars = SLACK_MAX_POST_CHARS
+  readonly threadRoots = true
   private readonly web: SlackWeb
   private readonly directory: Directory
   private readonly membership: Membership

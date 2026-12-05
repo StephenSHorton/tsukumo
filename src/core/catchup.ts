@@ -122,17 +122,20 @@ const inThread = (m: ChatMessage): boolean => m.thread !== undefined && m.thread
  * Refs among `fetched` that are already answered, so catch-up stores them
  * without waking (7.5 step 5): in a DM, group DM or thread, a message from self
  * (agent or person) follows it there; at the top level of a channel, a message
- * from self exists in its thread. `fetched` is one read's messages plus any
- * replies read for its roots.
+ * from self exists in its thread; anywhere, a message from self replies to it
+ * (`replyTo`: Discord, so mentions v1 or an earlier run answered do not wake
+ * again). `fetched` is one read's messages plus any replies read for its roots.
  */
 export function answeredInCatchup(fetched: readonly ChatMessage[]): Set<string> {
   const lastSelfAt = new Map<string, number>()
   const threadsWithSelf = new Set<string>()
+  const repliedTo = new Set<string>()
   const scope = (m: ChatMessage): string => (inThread(m) ? `t:${m.thread}` : `c:${m.conversation}`)
   for (const m of fetched) {
     if (!m.fromSelf) continue
     lastSelfAt.set(scope(m), Math.max(lastSelfAt.get(scope(m)) ?? -Infinity, m.at))
     if (inThread(m)) threadsWithSelf.add(m.thread!)
+    if (m.replyTo !== undefined) repliedTo.add(m.replyTo)
   }
   const out = new Set<string>()
   for (const m of fetched) {
@@ -140,7 +143,7 @@ export function answeredInCatchup(fetched: readonly ChatMessage[]): Set<string> 
     const repliedUnder = !inThread(m) && threadsWithSelf.has(m.ref)
     const channelTop = !inThread(m) && (m.conversationKind === 'channel' || m.conversationKind === 'private')
     const followed = !channelTop && (lastSelfAt.get(scope(m)) ?? -Infinity) > m.at
-    if (repliedUnder || followed) out.add(m.ref)
+    if (repliedUnder || followed || repliedTo.has(m.ref)) out.add(m.ref)
   }
   return out
 }
@@ -314,10 +317,12 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   const named = (c: Changed): RepliesRead[] => planNamedThreads({
     platform, threads: c.threads, kinds, since, isStored: (ref) => io.repo.messages.get(ref) !== null,
   })
+  // 7.5 step 4, full listing: roots back ROOTS_BACK_MS, only where threads live under roots (not Discord).
   const rootsFrom = messageIdAt(platform, now - ROOTS_BACK_MS)
+  const roots = (r: CatchupRead): CatchupRead => (adapter.threadRoots ? withRoots(r, rootsFrom) : r)
   const first = full.filter((r) => r.kind === 'replies' || picked(r.conversation))
   const run = new CatchupRun(io, adapter, starts)
-  if (await run.reads(changed === null ? first.map((r) => withRoots(r, rootsFrom)) : first)) return
+  if (await run.reads(changed === null ? first.map(roots) : first)) return
   if (await run.threads(owedThreadReads(io.repo, ws, new Set(starts.keys())))) return
   if (changed === null) return finished(io, run, ws, 'full listing', now)
   if (await run.threads(named(changed))) return
@@ -329,7 +334,7 @@ export async function runCatchup(io: CatchupIO, adapter: Adapter, snapshot: Read
   if (last === 'ended') return
   const again = last.changed
   const unread = full.filter((r) => r.kind === 'history' && !run.historyRead.has(r.conversation))
-  const late = again === null ? unread.map((r) => withRoots(r, rootsFrom)) : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again.newest))
+  const late = again === null ? unread.map(roots) : unread.filter((r) => newerThanStart(platform, r.conversation, starts, again.newest))
   if (await run.reads(late)) return
   if (again !== null && (await run.threads(named(again)))) return
   // Neither search names the rest, and no message without text is expected there (14.1).
@@ -849,7 +854,8 @@ async function joinRead(io: CatchupIO, adapter: Adapter, conversation: string, a
     threadsRead.add(root)
     return (await read('join replies', (o) => adapter.replies(root, { oldest: o, limit }), oldest)).filter((m) => m.ref !== root)
   }
-  const fetched = await read('join history', (o) => adapter.history(conversation, { oldest: o, limit }), messageIdAt(platform, at - ROOTS_BACK_MS))
+  const historyFrom = adapter.threadRoots ? messageIdAt(platform, at - ROOTS_BACK_MS) : oldest
+  const fetched = await read('join history', (o) => adapter.history(conversation, { oldest: o, limit }), historyFrom)
   const after = (id: string | undefined): boolean => id !== undefined && compareMessageIds(platform, id, oldest) > 0
   // Replies first, so a top-level mention answered in its thread is known answered.
   for (const root of fetched.filter((m) => m.isThreadRoot && after(m.latestReply))) fetched.push(...(await replies(root.ref)))

@@ -80,10 +80,15 @@ export const PERSON = { secret: 'test-secret', via: 'pane' } as const
 let eventSeq = 0
 
 /** `noAdapter`: the router started with none, as when the token store did not answer at login. */
-export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?: boolean; retried?: ReadonlySet<string> | 'all' } = {}): Harness {
+export function harness(opts: {
+  adapter?: FakeAdapter; dir?: string; noAdapter?: boolean; retried?: ReadonlySet<string> | 'all'
+  /** Started after `adapter`, as more Discord facades are. */
+  more?: FakeAdapter[]
+} = {}): Harness {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'tsk-core-'))
   const clock = { t: T0 }
   const repo = openRepo(join(dir, 'state.db'), { now: () => clock.t })
+  let closed = false
   const adapter = opts.adapter ?? new FakeAdapter(account)
   for (const c of [DM, GDM, CHAN, SELF_DM]) adapter.seedConversation(conv(c))
   const events: RouterToAssistant[] = []
@@ -92,7 +97,7 @@ export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?:
   const h: Harness = {
     dir, repo, adapter, clock, events, sleeps, logs, timer: null,
     engine: createEngine({
-      repo, adapters: opts.noAdapter ? [] : [adapter], retried: opts.retried, now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
+      repo, adapters: opts.noAdapter ? [] : [adapter, ...(opts.more ?? [])], retried: opts.retried, now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
       schedule: (fn, ms) => {
         const entry = { fn, at: clock.t + ms }
         h.timer = entry
@@ -143,6 +148,9 @@ export function harness(opts: { adapter?: FakeAdapter; dir?: string; noAdapter?:
       return r.origin
     },
     cleanup() {
+      // Twice is harmless: a test that reopens a folder closes its last harness before removing it.
+      if (closed) return
+      closed = true
       repo.close()
       if (!opts.dir) rmSync(dir, { recursive: true, force: true })
     },

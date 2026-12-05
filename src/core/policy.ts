@@ -19,10 +19,20 @@ export const BUILTIN_DEFAULT_TIER: Readonly<Record<Platform, Tier>> = { slack: '
 
 export type Resolution = { tier: Tier; from: PolicyScope['kind'] | 'builtin' }
 
+/**
+ * Step 1's match. A Discord user id is global, so a Discord sender rule holds
+ * in every guild and in `@me`, whichever workspace it was set from; a Slack one
+ * only in its own workspace (15.2, G2).
+ */
+export function senderRuleMatches(scope: PolicyScope, platform: Platform, workspace: string, userId: string): boolean {
+  if (scope.kind !== 'sender' || scope.platform !== platform || scope.userId !== userId) return false
+  return platform === 'discord' || scope.workspace === workspace
+}
+
 function matches(scope: PolicyScope, t: PolicyTarget): boolean {
   switch (scope.kind) {
     case 'sender':
-      return t.senderId !== undefined && scope.platform === t.platform && scope.workspace === t.workspace && scope.userId === t.senderId
+      return t.senderId !== undefined && senderRuleMatches(scope, t.platform, t.workspace, t.senderId)
     case 'conversation':
       return scope.ref === t.conversation
     case 'kind':

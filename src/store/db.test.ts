@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { BACKUP_RE, migrate, openDb, prune, RETENTION, schemaVersion } from './db.ts'
 import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts'
+import { makePrivateDir, privateProblem } from '../platform/windows.ts'
 
 const NOW = 1_800_000_000_000
 const CONV = 'slack:T0123ABCD/D0456EFGH'
@@ -40,8 +41,17 @@ describe('openDb / migrate', () => {
   test('WAL, busy_timeout 5000, and a file only the owner can read', () => {
     expect(db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()!.journal_mode).toBe('wal')
     expect(db.query<{ timeout: number }, []>('PRAGMA busy_timeout').get()!.timeout).toBe(5000)
-    expect(statSync(path).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600)
   })
+
+  // Windows (4.4): mode bits mean nothing; the file is private because the home's ACL is inherited.
+  test.if(process.platform === 'win32')('on Windows the file in a private home inherits its owner-only ACL', () => {
+    const home = join(dir, 'private')
+    makePrivateDir(home)
+    const file = join(home, 'state.db')
+    openDb(file).close()
+    expect(privateProblem(file, { home, kind: 'file' })).toBeNull()
+  }, 60_000)
 
   test('reopening keeps data and does not re-run migrations', () => {
     db.query("INSERT INTO meta (key, value) VALUES ('probe', 'kept')").run()
@@ -271,19 +281,24 @@ describe('backup before a newer schema (5.4, 10.4)', () => {
 
   test('an older file is copied first, WAL rows included, private and at the old schema', () => {
     const { old, file } = older()
+    if (process.platform === 'win32') makePrivateDir(dirname(file))
     openDb(file, { now: () => NOW, buildLabel: LABEL }).close()
     old.close()
     const names = backups()
     expect(names).toEqual([`state-20270115T080000000Z-s${SCHEMA_VERSION - 1}-to-s${SCHEMA_VERSION}-${LABEL}.db`])
     expect(BACKUP_RE.test(names[0]!)).toBe(true)
     const copyPath = join(dirname(file), 'backups', names[0]!)
-    expect(statSync(copyPath).mode & 0o777).toBe(0o600)
-    expect(statSync(dirname(copyPath)).mode & 0o777).toBe(0o700)
+    if (process.platform === 'win32') {
+      expect(privateProblem(copyPath, { home: dirname(file), kind: 'file' })).toBeNull()
+    } else {
+      expect(statSync(copyPath).mode & 0o777).toBe(0o600)
+      expect(statSync(dirname(copyPath)).mode & 0o777).toBe(0o700)
+    }
     const copy = new Database(copyPath, { readonly: true })
     expect(schemaVersion(copy)).toBe(SCHEMA_VERSION - 1)
     expect(copy.query("SELECT value FROM meta WHERE key = 'in_wal'").get()).toEqual({ value: 'yes' })
     copy.close()
-  })
+  }, 60_000)
 
   test('a new or current file makes no backup', () => {
     db.close()

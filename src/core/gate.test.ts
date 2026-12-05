@@ -26,7 +26,7 @@ function input(over: Over = {}): GateInput {
   return {
     origin: wakeOrigin,
     req: { conversation: DM, replyTo: SRC, text: 'Sure, here you go.', files: 0, needsApproval: false, allowDuplicate: false, ...req },
-    accountUp: true, isSelfDm: false, hasAgentReply: false, personRepliedAfter: false, sourceDeleted: false,
+    accountUp: true, canDraft: true, isSelfDm: false, hasAgentReply: false, personRepliedAfter: false, sourceDeleted: false,
     wake: wake(), appendedItemTier: null, sessionId: SESSION, resolvedTier: 'auto',
     ...rest,
   }
@@ -107,16 +107,46 @@ describe('Q14 lenient', () => {
   })
 })
 
-describe('Discord refs and escalations', () => {
+describe('Discord column: nothing is held (15.6, U17, A32)', () => {
   const DWS = 'discord:123456789012345678'
   const DCHAN: Conversation = { ref: `${DWS}/223456789012345678`, platform: 'discord', workspace: DWS, kind: 'channel', name: '#general' }
+  const DOTHER: Conversation = { ref: `${DWS}/223456789012345679`, platform: 'discord', workspace: DWS, kind: 'channel', name: '#random' }
   const dsrc = `${DWS}/223456789012345678/323456789012345678`
-  const base: Over = { wake: wake({ conversation: DCHAN.ref, refs: [dsrc] }), req: { conversation: DCHAN, replyTo: dsrc } }
-  test('a Discord reply (replyTo, no thread) is not a new top-level post', () => {
-    expect(decide(input(base))).toEqual(posted)
+  const base: Over = { canDraft: false, wake: wake({ conversation: DCHAN.ref, refs: [dsrc] }), req: { conversation: DCHAN, replyTo: dsrc } }
+  const d = (over: Over): GateDecision => decide(input({ ...base, ...over, req: { ...base.req, ...over.req } }))
+
+  const posts: Array<[string, Over]> = [
+    ['a reply (replyTo, no thread)', {}],
+    ['4 needs_approval', { req: { needsApproval: true, reason: 'agrees to a date' } }],
+    ['4a appended draft-tier item', { appendedItemTier: 'draft' }],
+    ['6 other turn', { origin: { kind: 'other' }, wake: null }],
+    ['7 wake downgraded', { wake: wake({ conversation: DCHAN.ref, refs: [dsrc], downgraded: true }) }],
+    ['7 wake expired', { wake: wake({ conversation: DCHAN.ref, refs: [dsrc], state: 'expired' }) }],
+    ['8 another conversation', { req: { conversation: DOTHER, replyTo: `${DOTHER.ref}/323456789012345678` } }],
+    ['9 tier draft', { resolvedTier: 'draft', wake: wake({ conversation: DCHAN.ref, refs: [dsrc], tier: 'draft' }) }],
+    ['10 @everyone, files, a new top-level post', { req: { text: 'ping @everyone <@&323456789012345600>', files: 2, replyTo: undefined } }],
+  ]
+  for (const [name, over] of posts) test(`${name} → posted`, () => expect(d(over)).toEqual(posted))
+
+  const refusedNoReply: Array<[string, Over]> = [
+    ['a notify wake', { wake: wake({ conversation: DCHAN.ref, refs: [dsrc], tier: 'notify' }), resolvedTier: 'notify' }],
+    ['an other turn to a target that resolves to ignore', { origin: { kind: 'other' }, wake: null, resolvedTier: 'ignore' }],
+    ['an other turn to a target that resolves to notify', { origin: { kind: 'other' }, wake: null, resolvedTier: 'notify' }],
+    ['an answer to an appended notify item, from a wake at auto', { appendedItemTier: 'notify' }],
+  ]
+  for (const [name, over] of refusedNoReply) test(`${name} → refused no_reply_tier`, () => expect(d(over)).toEqual(refused('no_reply_tier')))
+
+  test("the reply to an ignored item the person Delivered posts: the wake's own tier (auto) decides, not the sender rule", () => {
+    expect(d({ resolvedTier: 'ignore' })).toEqual(posted)
   })
-  test('@everyone escalates', () => {
-    expect(decide(input({ ...base, req: { ...base.req, text: 'ping @everyone' } }))).toEqual(draft('needs approval: mentions a whole channel or group'))
+  test('a person-typed turn posts whatever the tier', () => {
+    expect(d({ origin: { kind: 'person' }, wake: null, resolvedTier: 'ignore', appendedItemTier: 'notify' })).toEqual(posted)
+  })
+  test('rows 1-3 still apply: a thread is invalid_ref, a second answer is duplicate, a deleted source is refused', () => {
+    expect(d({ req: { thread: dsrc } })).toEqual(refused('invalid_ref'))
+    expect(d({ req: { thread: DOTHER.ref } })).toEqual(refused('invalid_ref'))
+    expect(d({ hasAgentReply: true })).toEqual(refused('duplicate'))
+    expect(d({ sourceDeleted: true })).toEqual(refused('deleted'))
   })
 })
 
@@ -153,6 +183,31 @@ describe('gate matrix (G1)', () => {
             const w = o.wake && { ...o.wake, tier }
             const d = decide(input({ origin: o.origin, wake: w, resolvedTier: tier, appendedItemTier: appended, req: { conversation: o.conversation, replyTo, needsApproval } }))
             expect(d.result).toBe(expectedResult(o, tier, needsApproval, appended))
+          })
+        }
+      }
+    }
+  }
+})
+
+// G1 again for the Discord column (no canDraft): posted, or refused at notify
+// and ignore; never queued_draft.
+function expectedDiscord(o: OriginCase, tier: Tier, appended: Tier | null): 'posted' | 'refused' {
+  if (o.name === 'person') return 'posted'
+  if (appended === 'notify' || appended === 'ignore') return 'refused'
+  return tier === 'notify' || tier === 'ignore' ? 'refused' : 'posted'
+}
+
+describe('gate matrix without drafts (G1, Discord column)', () => {
+  for (const o of origins) {
+    for (const tier of tiers) {
+      for (const needsApproval of [false, true]) {
+        for (const appended of [null, 'draft', 'notify'] as const) {
+          test(`${o.name} · tier ${tier} · needs_approval ${needsApproval} · appended ${appended ?? 'none'}`, () => {
+            const replyTo = `${o.conversation.ref}/1700000100.000100`
+            const w = o.wake && { ...o.wake, tier }
+            const d = decide(input({ canDraft: false, origin: o.origin, wake: w, resolvedTier: tier, appendedItemTier: appended, req: { conversation: o.conversation, replyTo, needsApproval } }))
+            expect(d.result).toBe(expectedDiscord(o, tier, appended))
           })
         }
       }

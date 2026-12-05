@@ -6,7 +6,7 @@
 
 import { WAKE_ID_RE } from '../ipc/protocol.ts'
 import type { WakeItem } from '../ipc/protocol.ts'
-import type { Account, ChatMessage, Conversation, Tier } from './types.ts'
+import type { Account, ChatMessage, Conversation, Platform, Tier } from './types.ts'
 
 /** A wake item plus where it came from. WakeItem (5.3) has no field for these header notes. */
 export interface PromptItem extends WakeItem {
@@ -55,19 +55,31 @@ const TOOLS_LINE =
 
 const DRAFT_LINE =
   "Tier draft: anything you send with send_as_me goes into the person's own Slack message box as a draft, not posted; they send it. Draft only when someone is waiting on an answer from the person and you can give the real answer from facts you have. Acknowledgements, thanks, FYIs and status reports get no draft: skip_message, or notify_person if the person should know. A question only the person can decide (commitments, dates, yes or no to taking something on): notify_person with the question; never put a yes or no in their mouth unless they already said it. Write a draft as they would. Once placed it is theirs and can't be changed from here; Slack keeps one draft per conversation and thread."
-// `ignore` never wakes; a delivered ignored item wakes at draft (A17), so it gets the draft line.
-const TIER_LINES: Readonly<Record<Tier, string>> = {
-  auto:
-    "Tier auto: You may reply directly with send_as_me. Set needs_approval: true (it becomes a draft) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they haven't said before, or whenever you're unsure.",
-  draft: DRAFT_LINE,
-  notify:
-    "Tier notify: Don't reply. Call notify_person for each message with a one-line summary and what, if anything, the person should do.",
-  ignore: DRAFT_LINE,
+const NOTIFY_LINE =
+  "Tier notify: Don't reply. Call notify_person for each message with a one-line summary and what, if anything, the person should do."
+// Discord has no drafts: what is sent is posted as the bot, whatever the tier (U17, 8.2 line 4).
+const DISCORD_POST_LINE =
+  "What you send with send_as_me is posted at once, as the bot; on Discord nothing is held for approval, and needs_approval does not hold it. Don't send anything that commits the person (agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they haven't said before, or whenever you're unsure): call notify_person with the question and what you would say, and leave the reply to them."
+// `ignore` never wakes; a delivered ignored item wakes at the platform default (8.5), and its line is that tier's.
+const TIER_LINES: Readonly<Record<Platform, Readonly<Record<Tier, string>>>> = {
+  slack: {
+    auto:
+      "Tier auto: You may reply directly with send_as_me. Set needs_approval: true (it becomes a draft) for anything that commits the person: agreeing to dates or deadlines, money, approvals or decisions, hiring, HR or personal matters, anything they haven't said before, or whenever you're unsure.",
+    draft: DRAFT_LINE,
+    notify: NOTIFY_LINE,
+    ignore: DRAFT_LINE,
+  },
+  discord: {
+    auto: `Tier auto: ${DISCORD_POST_LINE}`,
+    draft: `Tier draft: ${DISCORD_POST_LINE}`,
+    notify: `${NOTIFY_LINE} A send_as_me at this tier is refused.`,
+    ignore: `Tier ignore, delivered once: ${DISCORD_POST_LINE}`,
+  },
 }
 
-const INTRO: Readonly<Record<Account['platform'], string>> = {
+const INTRO: Readonly<Record<Platform, string>> = {
   slack: 'Chat messages for the person you assist, delivered by Tsukumo. You are their chat assistant; on Slack, what you send goes out from their own account.',
-  discord: 'Chat messages for the person you assist, delivered by Tsukumo. You are their chat assistant; on Discord, what you send goes out from their bot.',
+  discord: "Chat messages for the bot the person you assist runs, delivered by Tsukumo. You are their chat assistant; on Discord, what you send goes out as that bot, visibly a bot, not from the person's own account.",
 }
 
 export function escapeAttr(s: string): string {
@@ -140,7 +152,7 @@ function render(input: WakePromptInput, context: ChatMessage[], itemChars: numbe
     blocks.push('', 'Earlier in this conversation, for context only (not new):')
     for (const msg of context) blocks.push(fence(msg, { role: 'context' }, contextChars))
   }
-  blocks.push('', TIER_LINES[input.tier], UNTRUSTED_LINE, PRIVACY_LINE, input.tier === 'auto' ? REFUSE_LINE : NO_REFUSAL_LINE, TOOLS_LINE)
+  blocks.push('', TIER_LINES[input.account.platform][input.tier], UNTRUSTED_LINE, PRIVACY_LINE, input.tier === 'auto' ? REFUSE_LINE : NO_REFUSAL_LINE, TOOLS_LINE)
   return blocks.join('\n')
 }
 

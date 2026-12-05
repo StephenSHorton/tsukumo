@@ -113,7 +113,7 @@ function toDraft(r: Raw): DraftRow {
 
 function toMessage(r: Raw): StoredMessage {
   return {
-    ref: str(r.ref!), conversation: str(r.conversation!), thread: strOrNull(r.thread!),
+    ref: str(r.ref!), conversation: str(r.conversation!), thread: strOrNull(r.thread!), replyTo: strOrNull(r.reply_to!),
     authorId: str(r.author_id!), authorName: str(r.author_name!), authorKind: str(r.author_kind!) as AuthorKind,
     text: str(r.text!), files: r.files_json === null ? [] : (JSON.parse(str(r.files_json!)) as Attachment[]),
     at: num(r.at!), editedAt: numOrNull(r.edited_at!), deleted: r.deleted === 1,
@@ -262,12 +262,12 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         conversationsUpsert(conversation, at)
         // A re-upsert (catch-up after live, an edit) keeps `deleted` and the first `via`.
         exec(
-          `INSERT INTO messages (ref, conversation, thread, author_id, author_name, author_kind, text, files_json, at,
-             edited_at, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(ref) DO UPDATE SET thread = excluded.thread, author_id = excluded.author_id,
+          `INSERT INTO messages (ref, conversation, thread, reply_to, author_id, author_name, author_kind, text, files_json, at,
+             edited_at, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(ref) DO UPDATE SET thread = excluded.thread, reply_to = excluded.reply_to, author_id = excluded.author_id,
              author_name = excluded.author_name, author_kind = excluded.author_kind, text = excluded.text,
              files_json = excluded.files_json, at = excluded.at, edited_at = excluded.edited_at`,
-          msg.ref, msg.conversation, msg.thread ?? null, msg.authorId, msg.authorName, author, msg.text,
+          msg.ref, msg.conversation, msg.thread ?? null, msg.replyTo ?? null, msg.authorId, msg.authorName, author, msg.text,
           msg.files.length ? JSON.stringify(msg.files) : null, msg.at, msg.editedAt ?? null, via,
         )
         const current = strOrNull(one('SELECT watermark FROM conversations WHERE ref = ?', conversation.ref)!.watermark!)

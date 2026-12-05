@@ -108,6 +108,15 @@ describe('answeredInCatchup (7.5 step 5)', () => {
     const inItsThread = m(CHAN, 'channel', { thread: mention.ref, fromSelf: true })
     expect(answeredInCatchup([mention, inItsThread]).has(mention.ref)).toBe(true)
   })
+
+  test('anywhere: a self message that replies to it (replyTo) answers it, even at the top level of a channel (A36)', () => {
+    const mention = m(CHAN, 'channel', { mentions: ['U0111SELF'] })
+    const other = m(CHAN, 'channel', { mentions: ['U0111SELF'] })
+    const reply = m(CHAN, 'channel', { fromSelf: true, replyTo: mention.ref })
+    const answered = answeredInCatchup([mention, other, reply])
+    expect(answered.has(mention.ref)).toBe(true)
+    expect(answered.has(other.ref)).toBe(false)
+  })
 })
 
 describe('messageIdMs (7.5 step 3)', () => {

@@ -2,7 +2,9 @@
 // NormalizedEvents through it, seed conversations and messages, and read back
 // every post/update/react/placeDraft call. A post can be held open so a test
 // emits the echo before post() returns (A1, G7), and can fail before or after
-// it lands (R20). A draft placement answers as scripted, else placed (U11).
+// it lands (R20), or answer `duplicate` (6.3 Dedupe). A draft placement
+// answers as scripted, else placed (U11); built with `drafts: false` it has no
+// placeDraft, as Discord (U17). A Discord fake records typing calls.
 // No timers: everything is driven by the test.
 
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
@@ -20,6 +22,8 @@ export type PostScript =
   | { kind: 'fail_after' }
   /** Records the post, then waits for `release()` before returning. */
   | { kind: 'hold' }
+  /** Posts nothing new and answers a message already posted, `duplicate: true` (6.3 Dedupe); `ref` defaults to a fresh id. */
+  | { kind: 'duplicate'; ref?: string }
 
 /** How the next placeDraft() answers: a failure, or a throw (as an adapter bug would). */
 export type DraftScript = Exclude<DraftPlacement, { ok: true }> | { throw: Error }
@@ -30,16 +34,35 @@ export interface HeldPost {
   release(): void
 }
 
+export interface FakeAdapterOptions {
+  maxPostChars?: number
+  /** Default: true on Slack, false on Discord (7.5 step 4). */
+  threadRoots?: boolean
+  /** False: no placeDraft, as on Discord (U17). Default true on Slack, false on Discord. */
+  drafts?: boolean
+  /** False: a post with files is refused `Invalid('files_not_supported')` before anything is recorded (6.1 Files). */
+  files?: boolean
+  /** Lists the core's stored conversations of its workspace (`ctx.knownConversations`), as Discord's `@me` facade does. */
+  listsKnown?: boolean
+}
+
 export class FakeAdapter implements Adapter {
   readonly platform: Platform
   readonly account: Account
   readonly maxPostChars: number
+  readonly threadRoots: boolean
+  /** Present unless built with `drafts: false`. */
+  readonly placeDraft?: (req: DraftRequest) => Promise<DraftPlacement>
+  /** Present on a Discord fake (6.3 Working indicator). */
+  readonly typing?: (conversation: string, on: boolean) => Promise<void>
 
   readonly posts: FakePost[] = []
   readonly updates: Array<{ ref: string; text: string }> = []
   readonly reactions: Array<{ ref: string; emoji: string; on: boolean }> = []
   /** Every placeDraft() call, whatever it answered. */
   readonly draftCalls: DraftRequest[] = []
+  /** Every typing() call, in order. */
+  readonly typingCalls: Array<{ conversation: string; on: boolean }> = []
   readonly calls = { history: 0, replies: 0, getMessage: 0, listConversations: 0 }
   started = false
 
@@ -52,10 +75,26 @@ export class FakeAdapter implements Adapter {
   private readonly heldWaiters: Array<(h: HeldPost) => void> = []
   private seq = 0
 
-  constructor(account: Account, opts: { maxPostChars?: number } = {}) {
+  private readonly filesOk: boolean
+  private readonly listsKnown: boolean
+
+  constructor(account: Account, opts: FakeAdapterOptions = {}) {
     this.platform = account.platform
     this.account = account
-    this.maxPostChars = opts.maxPostChars ?? 3_500
+    const slack = account.platform === 'slack'
+    this.maxPostChars = opts.maxPostChars ?? (slack ? 3_500 : 2_000)
+    this.threadRoots = opts.threadRoots ?? slack
+    this.filesOk = opts.files ?? true
+    this.listsKnown = opts.listsKnown ?? false
+    if (opts.drafts ?? slack) this.placeDraft = (req) => this.place(req)
+    if (!slack) {
+      this.typing = async (conversation, on) => void this.typingCalls.push({ conversation, on })
+    }
+  }
+
+  /** Whether a typing loop is on for `conversation`, by the last call. */
+  typingOn(conversation: string): boolean {
+    return this.typingCalls.findLast((c) => c.conversation === conversation)?.on ?? false
   }
 
   // --- test controls ---
@@ -130,10 +169,12 @@ export class FakeAdapter implements Adapter {
     this.ctx = null
   }
 
-  async post(req: PostRequest): Promise<{ ref: string }> {
+  async post(req: PostRequest): Promise<{ ref: string; duplicate?: true }> {
     const script = this.scripts.shift()
     if (script?.kind === 'fail_before') throw script.error
     if (parseRef(req.conversation, 'conversation') === null) throw new Invalid('invalid conversation ref')
+    if (!this.filesOk && (req.files?.length ?? 0) > 0) throw new Invalid('files_not_supported')
+    if (script?.kind === 'duplicate') return { ref: script.ref ?? `${req.conversation}/${this.mintId()}`, duplicate: true }
     const ref = `${req.conversation}/${this.mintId()}`
     this.posts.push({ req, ref, at: this.ctx?.now() ?? 0 })
     if (script?.kind === 'fail_after') throw new Unknown('connection lost after send')
@@ -146,7 +187,7 @@ export class FakeAdapter implements Adapter {
     this.updates.push({ ref, text })
   }
 
-  async placeDraft(req: DraftRequest): Promise<DraftPlacement> {
+  private async place(req: DraftRequest): Promise<DraftPlacement> {
     this.draftCalls.push(req)
     const script = this.draftScripts.shift()
     if (script && 'throw' in script) throw script.throw
@@ -163,7 +204,8 @@ export class FakeAdapter implements Adapter {
     const changed = on !== this.present.has(key)
     if (on) this.present.add(key)
     else this.present.delete(key)
-    return changed
+    // Discord: true when the bot's own reaction is there afterwards, added now or before (6.1).
+    return this.platform === 'discord' && on ? true : changed
   }
 
   async isMember(conversation: string): Promise<boolean> {
@@ -173,6 +215,7 @@ export class FakeAdapter implements Adapter {
 
   async listConversations(): Promise<Conversation[]> {
     this.calls.listConversations++
+    if (this.listsKnown) return this.ctx?.knownConversations(this.account.workspace) ?? []
     return this.conversations.filter((c) => !this.notIn.has(c.ref))
   }
 

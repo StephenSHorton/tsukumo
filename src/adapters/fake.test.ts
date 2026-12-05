@@ -11,7 +11,7 @@ const account: Account = { platform: 'slack', workspace: WS, workspaceName: 'Exa
 function harness() {
   const events: NormalizedEvent[] = []
   const own = new Set<string>()
-  const ctx: AdapterContext = { emit: (e) => events.push(e), log: () => {}, now: () => 0, isOwnPost: (r) => own.has(r) }
+  const ctx: AdapterContext = { emit: (e) => events.push(e), log: () => {}, now: () => 0, isOwnPost: (r) => own.has(r), knownConversations: () => [] }
   const a = new FakeAdapter(account)
   return { a, ctx, events, own }
 }
@@ -108,5 +108,47 @@ describe('FakeAdapter', () => {
     expect(await collect(a.history(DM, { oldest: '1700000001.000100', limit: 10 }))).toEqual(['1700000003.000100'])
     expect(await collect(a.replies(root.ref, { limit: 10 }))).toEqual(['1700000001.000100', '1700000002.000100'])
     expect(a.calls).toMatchObject({ history: 2, replies: 1 })
+  })
+
+  describe('as Discord (6.3, U17)', () => {
+    const DWS = 'discord:@me'
+    const DDM = `${DWS}/300000000000000101`
+    const bot: Account = { platform: 'discord', workspace: DWS, workspaceName: 'Direct messages', selfUserId: '300000000000000001' }
+    const started = async (opts: ConstructorParameters<typeof FakeAdapter>[1] = {}) => {
+      const a = new FakeAdapter(bot, opts)
+      await a.start({ emit: () => {}, log: () => {}, now: () => 0, isOwnPost: () => false, knownConversations: () => [] })
+      return a
+    }
+
+    test('no placeDraft, no thread roots, 2,000 chars a post; typing is recorded', async () => {
+      const a = await started()
+      expect(a.placeDraft).toBeUndefined()
+      expect(a.threadRoots).toBe(false)
+      expect(a.maxPostChars).toBe(2_000)
+      await a.typing!(DDM, true)
+      await a.typing!(DDM, false)
+      expect(a.typingCalls).toEqual([{ conversation: DDM, on: true }, { conversation: DDM, on: false }])
+      expect(a.typingOn(DDM)).toBe(false)
+    })
+
+    test('a scripted duplicate posts nothing new and says so', async () => {
+      const a = await started()
+      a.scriptPost({ kind: 'duplicate', ref: `${DDM}/300000000000000555` })
+      expect(await a.post({ conversation: DDM, text: 'hi', postId: 'p_1' })).toEqual({ ref: `${DDM}/300000000000000555`, duplicate: true })
+      expect(a.posts).toHaveLength(0)
+    })
+
+    test('without file support a post with files is refused before anything is recorded', async () => {
+      const a = await started({ files: false })
+      await expect(a.post({ conversation: DDM, text: 'x', files: ['C:/tmp/a.png'], postId: 'p_1' })).rejects.toThrow('files_not_supported')
+      expect(a.posts).toHaveLength(0)
+    })
+
+    test('react on=true answers true when the reaction is there afterwards, added now or before', async () => {
+      const a = await started()
+      const ref = `${DDM}/300000000000000201`
+      expect(await a.react(ref, '👀', true)).toBe(true)
+      expect(await a.react(ref, '👀', true)).toBe(true)
+    })
   })
 })

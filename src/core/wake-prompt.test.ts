@@ -71,6 +71,29 @@ describe('header and framing (8.1)', () => {
     expect(build({ tier: 'notify' })).toContain("Don't reply. Call notify_person")
   })
 
+  test('Discord tier lines (8.2 line 4, U17): auto, draft and a delivered ignored item post as the bot; notify does not reply', () => {
+    const GUILD = 'discord:300000000000000010'
+    const CH = `${GUILD}/300000000000000100`
+    const bot: Account = { platform: 'discord', workspace: GUILD, workspaceName: 'Guild', selfUserId: '300000000000000001' }
+    const chan: Conversation = { ref: CH, platform: 'discord', workspace: GUILD, kind: 'channel', name: '#general' }
+    const dmsg = msg('ping', { ref: `${CH}/300000000000000500`, platform: 'discord', workspace: GUILD, conversation: CH, conversationKind: 'channel' })
+    const d = (tier: 'auto' | 'draft' | 'notify' | 'ignore') =>
+      buildWakePrompt({ wakeId: WAKE_ID, account: bot, conversation: chan, tier, items: [{ msg: dmsg, reason: 'mention', tier }], context: [] })
+    const posts = 'What you send with send_as_me is posted at once, as the bot; on Discord nothing is held for approval, and needs_approval does not hold it.'
+    for (const tier of ['auto', 'draft', 'ignore'] as const) {
+      const text = d(tier)
+      expect(text).toContain(posts)
+      expect(text).toContain('call notify_person with the question and what you would say, and leave the reply to them.')
+      expect(text).not.toContain('Slack message box')
+      expect(text).not.toContain('it becomes a draft')
+    }
+    expect(d('notify')).toContain("Don't reply. Call notify_person")
+    expect(d('notify')).not.toContain(posts)
+    expect(d('auto')).toContain('what you send goes out as that bot, visibly a bot')
+    // The design says the same.
+    expect(readFileSync(join(import.meta.dir, '../..', 'docs/design/v2.md'), 'utf8')).toContain(posts)
+  })
+
   const FEWER = [
     'Draft only when someone is waiting on an answer from the person and you can give the real answer from facts you have.',
     'Acknowledgements, thanks, FYIs and status reports get no draft: skip_message, or notify_person if the person should know.',
