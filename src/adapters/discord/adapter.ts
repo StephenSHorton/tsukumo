@@ -7,7 +7,7 @@ import { basename } from 'node:path'
 import { fileId, type SendableFile } from '../../core/private-files.ts'
 import { compareMessageIds, formatRef, parseRef } from '../../core/refs.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind, NormalizedEvent } from '../../core/types.ts'
-import { Invalid, NotInConversation, Unknown, type Adapter, type AdapterContext, type PostRequest } from '../adapter.ts'
+import { AuthRevoked, Invalid, NotInConversation, RateLimited, Unknown, type Adapter, type AdapterContext, type PostRequest } from '../adapter.ts'
 import type { DiscordHub } from './hub.ts'
 import { toPlain } from './markup.ts'
 import { eventIds, toChatMessage } from './normalize.ts'
@@ -256,11 +256,15 @@ export class DiscordFacade implements Adapter {
     try {
       kind = await this.kindOf(raw.channel_id)
     } catch (err) {
-      // Cannot tell what it is yet: nothing is emitted, the core keeps a read owed (6.1) in case the router
-      // stops first, and the event waits here while the lookup is asked again.
-      ctx.log('warn', 'could not look up a Discord channel; its events wait and the lookup is retried', { err })
+      // Cannot tell what it is: nothing is emitted, and the core keeps a read owed (6.1). A failure that
+      // may pass (not an answer such as unknown channel or no access) waits here while the lookup is asked again.
       ctx.emit({ type: 'owed', conversation: this.conversationRef(raw.channel_id), at: ctx.now() })
-      this.waitForLookup(raw.channel_id, { t, raw })
+      if (isAnswer(err)) {
+        ctx.log('warn', 'could not look up a Discord channel; its read is owed', { err })
+        return
+      }
+      ctx.log('warn', 'could not look up a Discord channel; its events wait and the lookup is retried', { err })
+      this.waitForLookup(raw.channel_id, { t, raw }, err)
       return
     }
     this.emitLive(t, raw, kind)
@@ -276,8 +280,8 @@ export class DiscordFacade implements Adapter {
   }
 
   /** Holds `first` and the channel's later events; asks the lookup again (1 s doubling to 60 s) until it answers, then emits them in order. */
-  private waitForLookup(channel: string, first: { t: string; raw: RawMessage }): void {
-    const w = { events: [first], delay: LOOKUP_RETRY_MS, timer: null as unknown }
+  private waitForLookup(channel: string, first: { t: string; raw: RawMessage }, err: unknown): void {
+    const w = { events: [first], delay: Math.max(LOOKUP_RETRY_MS, err instanceof RateLimited ? err.retryAfterMs : 0), timer: null as unknown }
     const arm = (): void => {
       w.timer = this.hub.timers.setTimeout(() => void retry(), w.delay)
     }
@@ -288,8 +292,13 @@ export class DiscordFacade implements Adapter {
         kind = await this.kindOf(channel)
       } catch (err) {
         if (this.waiting.get(channel) !== w) return
+        if (isAnswer(err)) {
+          this.waiting.delete(channel)
+          this.ctx?.log('warn', 'a Discord channel lookup was answered with an error; its waiting events are dropped and its read stays owed', { err })
+          return
+        }
         this.ctx?.log('warn', 'a Discord channel lookup failed again; retrying', { err })
-        w.delay = Math.min(w.delay * 2, LOOKUP_RETRY_MAX_MS)
+        w.delay = Math.max(Math.min(w.delay * 2, LOOKUP_RETRY_MAX_MS), err instanceof RateLimited ? err.retryAfterMs : 0)
         arm()
         return
       }
@@ -372,6 +381,11 @@ export class DiscordFacade implements Adapter {
     if (/^\d{17,20}$/.test(oldest)) return oldest
     return this.messageRef(oldest).id
   }
+}
+
+/** A lookup failure that is Discord's answer (unknown channel, no access, a revoked token), not one that may pass. */
+function isAnswer(err: unknown): boolean {
+  return err instanceof NotInConversation || err instanceof AuthRevoked || err instanceof Invalid
 }
 
 function ascending(page: RawMessage[]): RawMessage[] {

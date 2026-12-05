@@ -551,6 +551,38 @@ describe('live events', () => {
     expect(ctx.of('message')).toHaveLength(3)
   })
 
+  test('a lookup Discord answers (unknown channel) is not asked again: the read is owed, nothing waits, a later message looks again', async () => {
+    const { k, ctx } = await started()
+    const mention = await fixture('mention')
+    const GONE = '300000000000000198'
+    k.api.on('GET', `/channels/${GONE}`, () => discordError(404, 10003))
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000310', channel_id: GONE })
+    await settle()
+    expect(ctx.of('owed').map((e) => e.conversation)).toEqual([`discord:${GUILD_A}/${GONE}`])
+    expect(k.sched.pending()).toEqual([])
+    const lookups = k.api.count('GET', `/channels/${GONE}`)
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000311', channel_id: GONE })
+    await settle()
+    expect(k.api.count('GET', `/channels/${GONE}`)).toBeGreaterThan(lookups)
+    expect(ctx.of('message')).toEqual([])
+  })
+
+  test('a waiting channel whose retry is answered (no access) drops its events and stops asking', async () => {
+    const { k, ctx } = await started()
+    const mention = await fixture('mention')
+    const CH = '300000000000000197'
+    let answer = discordError(503, 0)
+    k.api.on('GET', `/channels/${CH}`, () => answer)
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000320', channel_id: CH })
+    await settle()
+    expect(k.sched.pending()).toHaveLength(1)
+    answer = discordError(403, 50001)
+    k.sched.runNext()
+    await settle()
+    expect(k.sched.pending()).toEqual([])
+    expect(ctx.of('message')).toEqual([])
+  })
+
   test('toPlain names people the facade has seen', async () => {
     const { k, f } = await started()
     k.gateway.dispatch('MESSAGE_CREATE', await fixture('mention'))

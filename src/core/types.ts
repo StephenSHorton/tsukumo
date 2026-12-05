@@ -161,7 +161,7 @@ export type GateDecision =
   /**
    * no_reply_tier: a send at tier notify or ignore where nothing can be held (15.6 row 5a).
    * post_failed / timeout / files_not_supported come later, from the post path.
-   * private_file (a file inside the home, 6.1 Files) comes before the gate, from send_as_me itself.
+   * private_file (a file inside the home, one with more than one hard link, or on Windows one not on a drive letter; 6.1 Files) comes before the gate, from send_as_me itself.
    */
   | { result: 'refused'; why: 'self_dm' | 'invalid_ref' | 'not_connected' | 'duplicate' | 'person_replied' | 'deleted' | 'no_reply_tier' }
 
