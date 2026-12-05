@@ -3,10 +3,12 @@
 // processes of its own.
 
 import { describe, expect, test } from 'bun:test'
-import { pidExists } from '../router/singleton.ts'
+import { pidExists, winProcess } from '../router/singleton.ts'
 import { join, win32 } from 'node:path'
 import type { Pointer } from './app.ts'
-import { launcherArgs, routerCommand, supervise, THROTTLE_MS, type LauncherConfig, type LauncherEffects, type RouterCommand } from './launcher.ts'
+import {
+  holdCheck, holdStands, launcherArgs, routerCommand, supervise, THROTTLE_MS, writerRuns, type LauncherConfig, type LauncherEffects, type RouterCommand,
+} from './launcher.ts'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
 const HOME = 'D:\\Homes\\Sam Example\\.tsukumo'
@@ -115,6 +117,57 @@ describe('keeping it running (4.6, launchd\'s KeepAlive and ThrottleInterval)', 
     expect(w.notes[0]).toContain('current.json is missing')
   })
 })
+
+describe('the hold stands only while the stop that wrote it runs (4.6)', () => {
+  const writer = { pid: 4242, startedAt: 5_000 }
+  const hold = JSON.stringify(writer)
+
+  test('a hold whose writer runs stands; one whose writer is gone, empty (an older build) or unreadable does not', () => {
+    expect(holdStands(hold, () => true)).toBe(true)
+    expect(holdStands(hold, () => false)).toBe(false)
+    expect(holdStands('', () => true)).toBe(false)
+    expect(holdStands('not json', () => true)).toBe(false)
+    expect(holdStands(null, () => true)).toBe(false)
+  })
+
+  test('the writer is that pid, started no later than it wrote the hold: a reused pid is not it', () => {
+    const alive = (pid: number) => pid === writer.pid
+    expect(writerRuns(writer, { pidExists: alive, process: () => ({ created: 4_000, commandLine: 'bun deploy.ts' }) })).toBe(true)
+    expect(writerRuns(writer, { pidExists: alive, process: () => ({ created: 6_000, commandLine: 'notepad.exe' }) })).toBe(false)
+    expect(writerRuns(writer, { pidExists: alive, process: () => null })).toBe(false)
+    let asked = false
+    expect(writerRuns(writer, { pidExists: () => false, process: () => ((asked = true), null) })).toBe(false)
+    expect(asked).toBe(false)
+  })
+
+  test('a deploy that died between stop and install leaves its hold: the next logon or /Run starts the router, saying why once', async () => {
+    const notes: string[] = []
+    const w = world([0, 0, 0])
+    const held = holdCheck(() => hold, () => false, (text) => notes.push(text))
+    await supervise(config, { ...w.fx, held })
+    expect(w.starts).toHaveLength(3)
+    expect(notes).toEqual([expect.stringContaining('launcher.hold was left by a stop whose process is gone')])
+  })
+
+  test('while the stop that wrote it runs, the launcher (or one a /Run started) starts nothing and ends', async () => {
+    const notes: string[] = []
+    const w = world([0, 0])
+    await supervise(config, { ...w.fx, held: holdCheck(() => hold, () => true, (text) => notes.push(text)) })
+    expect(w.starts).toEqual([])
+    expect(notes).toEqual([])
+    expect(w.notes).toEqual([expect.stringContaining('the service is stopped')])
+    const none = world([0])
+    await supervise(config, { ...none.fx, held: holdCheck(() => null, () => true, (text) => notes.push(text)) })
+    expect(none.starts).toHaveLength(1)
+    expect(notes).toEqual([])
+  })
+})
+
+test.if(process.platform === 'win32')('Windows: the writer is checked on the real process table; a pid that started after the hold is not the writer', () => {
+  const real = { pidExists, process: (pid: number) => winProcess(pid) }
+  expect(writerRuns({ pid: process.pid, startedAt: Date.now() }, real)).toBe(true)
+  expect(writerRuns({ pid: process.pid, startedAt: 0 }, real)).toBe(false)
+}, 30_000)
 
 test.if(process.platform === 'win32')('Windows: ending the launcher ends the router it started, as bootout does (a kill-on-close job of Bun)', async () => {
   // Stands in for the launcher: starts a long-lived child as it does (not detached), says its pid.
