@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
 import { fakeEngine, isolatedHomeEnv, memorySessionSecrets, tempHome } from '../router/testkit.ts'
 import { PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
-import { readRecord, recordPath } from '../service/assistant-files.ts'
+import { readRecord, recordPath, ruleHome } from '../service/assistant-files.ts'
 import { ICACLS, privateProblem } from '../platform/windows.ts'
 import {
   checkDiscordTokenShape,
@@ -249,12 +249,14 @@ describe('assistant folder', () => {
     expect(claudeMd).not.toContain('{{')
     const settings = JSON.parse(readFileSync(join(home, 'assistant/.claude/settings.json'), 'utf8'))
     const deny: string[] = settings.permissions.deny
-    expect(deny).toContain(`Read(/${home}/.env)`)
-    expect(deny).toContain(`Read(/${home}/state.db*)`)
-    expect(deny).toContain(`Read(/${home}/backups/**)`)
-    expect(deny).toContain(`Edit(/${home}/app/**)`)
-    expect(deny).toContain(`Read(/${home}/router.sock)`)
-    expect(deny).toContain(`Bash(*${home}/.env*)`)
+    // Rules spell the home as Claude Code reads it: a Windows drive as a folder (10.2).
+    const h = ruleHome(home)
+    expect(deny).toContain(`Read(/${h}/.env)`)
+    expect(deny).toContain(`Read(/${h}/state.db*)`)
+    expect(deny).toContain(`Read(/${h}/backups/**)`)
+    expect(deny).toContain(`Edit(/${h}/app/**)`)
+    expect(deny).toContain(`Read(/${h}/router.sock)`)
+    expect(deny).toContain(`Bash(*${h}/.env*)`)
     expect(deny).toContain('Bash(*src/cli/call.ts*)')
     expect(deny).toContain('Bash(*src/cli/attach.ts*)')
     expect(deny.some((rule) => rule.includes('{{'))).toBe(false)

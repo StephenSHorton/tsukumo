@@ -15,7 +15,6 @@ import { openRepo } from '../store/repo.ts'
 import { makePrivateDir } from '../platform/windows.ts'
 import { runChatRouter, runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
-import { loadDiscord } from '../adapters/discord/index.ts'
 import {
   createRouterDeps, loadDiscordWorkspaces, loadSlackAdapters, loadSlackWorkspaces, loadWorkspaces, watchForWorkspaces, type LoadedWorkspaces,
 } from './wiring.ts'
@@ -445,10 +444,6 @@ describe('Discord beside Slack (6.3, 11)', () => {
     expect(failed).toEqual({ adapters: [], retried: [], waits: false })
     expect(lines.join('')).toContain('Discord did not load')
     expect(lines.join('')).not.toContain(DTOKEN)
-  })
-
-  test('the stub loader says the adapter is not built yet (T2 replaces its body)', async () => {
-    await expect(loadDiscord(DTOKEN, { log: memoryLog().log, signal: AbortSignal.timeout(1_000), now: Date.now })).rejects.toThrow('Discord adapter not built')
   })
 
   test('both platforms merge; Slack\'s all becomes slack:* only; no Slack warning when Discord is set up', async () => {
