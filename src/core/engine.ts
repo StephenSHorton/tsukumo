@@ -1594,7 +1594,11 @@ class CoreEngineImpl implements CoreEngine {
       : req.action === 'wake_again' ? this.inbox.move(req.ref, ['unanswered', 'skipped', 'notified'], 'queued')
       : this.inbox.move(req.ref, ['queued', 'delivered', 'appended', 'unanswered', 'deferred', 'notified'], 'skipped')
     if (!moved) return fail('not_actionable', item.state)
-    if (req.action === 'dismiss') this.withdrawFromBatch(moved.before)
+    if (req.action === 'dismiss') {
+      this.withdrawFromBatch(moved.before)
+      // As skip_message: the router's own 👀 goes now (7.6), not at the hard stop.
+      this.track(this.clearWorking(req.ref))
+    }
     this.pump()
     return ok<'inbox_action'>({ state: moved.after.state })
   }

@@ -226,6 +226,16 @@ describe('working indicator: 👀 at insert, typing from ack_wake started (6.3, 
     expect(eyesOn(1)).toEqual([true, false])
   })
 
+  test('Dismiss in the pane takes the 👀 off at once, not at the 15 min hard stop (7.2, 7.6)', async () => {
+    h.attach()
+    await h.live(dmsg(CH, 1))
+    expect(eyesOn(1)).toEqual([true])
+    const r = await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: dref(CH, 1), action: 'dismiss' })
+    expect(r).toEqual({ state: 'skipped' })
+    await h.engine.idle()
+    expect(eyesOn(1)).toEqual([true, false])
+  })
+
   test('typing stays while another item there is open; stops at ack_wake completed', async () => {
     h.attach()
     await h.live(dmsg(CH, 1))
