@@ -2,8 +2,9 @@
 // go out as the bot: never a draft, never a role or @everyone ping, a nonce only
 // from the core's dedupeKey; edits and reaction removals touch only our own.
 
-import { stat } from 'node:fs/promises'
+import { open, type FileHandle } from 'node:fs/promises'
 import { basename } from 'node:path'
+import { fileId, type SendableFile } from '../../core/private-files.ts'
 import { compareMessageIds, formatRef, parseRef } from '../../core/refs.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind, NormalizedEvent } from '../../core/types.ts'
 import { Invalid, NotInConversation, Unknown, type Adapter, type AdapterContext, type PostRequest } from '../adapter.ts'
@@ -327,21 +328,31 @@ function ascending(page: RawMessage[]): RawMessage[] {
   return page.filter((m) => typeof m.id === 'string' && /^\d{17,20}$/.test(m.id)).sort((a, b) => compareMessageIds('discord', a.id, b.id))
 }
 
-/** At most 10 files of at most 10 MB each (6.3 Posting), read before any Discord call. */
-async function readFiles(paths: readonly string[]): Promise<RawFile[]> {
-  if (paths.length > MAX_FILES) throw new Invalid(`at most ${MAX_FILES} files per post`)
+/**
+ * At most 10 files of at most 10 MB each (6.3 Posting), read before any Discord
+ * call. Each is opened once and read from that handle only if it is still the
+ * file the core checked (6.1 Files), so a path swapped since is not read.
+ */
+async function readFiles(files: readonly SendableFile[]): Promise<RawFile[]> {
+  if (files.length > MAX_FILES) throw new Invalid(`at most ${MAX_FILES} files per post`)
   const out: RawFile[] = []
-  for (const path of paths) {
-    let size: number
+  for (const f of files) {
+    const name = basename(f.path)
+    let handle: FileHandle
     try {
-      const st = await stat(path)
-      if (!st.isFile()) throw new Error('not a file')
-      size = st.size
+      handle = await open(f.path, 'r')
     } catch {
-      throw new Invalid(`file not readable: ${basename(path)}`)
+      throw new Invalid(`file not readable: ${name}`)
     }
-    if (size > MAX_FILE_BYTES) throw new Invalid(`file larger than 10 MB: ${basename(path)}`)
-    out.push({ name: basename(path), data: new Uint8Array(await Bun.file(path).arrayBuffer()) })
+    try {
+      const st = await handle.stat({ bigint: true })
+      if (f.id === null || fileId(st) !== f.id) throw new Invalid(`file changed since it was checked: ${name}`)
+      if (!st.isFile()) throw new Invalid(`file not readable: ${name}`)
+      if (st.size > BigInt(MAX_FILE_BYTES)) throw new Invalid(`file larger than 10 MB: ${name}`)
+      out.push({ name, data: new Uint8Array(await handle.readFile()) })
+    } finally {
+      await handle.close()
+    }
   }
   return out
 }

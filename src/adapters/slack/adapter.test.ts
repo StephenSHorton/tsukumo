@@ -251,7 +251,7 @@ describe('post (6.2 Posting)', () => {
   test('refuses over-long text, files, and conversations of another workspace before calling Slack', async () => {
     const { adapter, api } = await started((a) => a.on('chat.postMessage', ok))
     expect(await adapter.post({ conversation: conv(DM), text: 'x'.repeat(3501), postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
-    expect(await adapter.post({ conversation: conv(DM), text: 'x', files: ['/tmp/a'], postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
+    expect(await adapter.post({ conversation: conv(DM), text: 'x', files: [{ path: '/tmp/a', id: null }], postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(await adapter.post({ conversation: 'slack:T0999ZZZZ/D0111AAAA', text: 'x', postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(api.count('chat.postMessage')).toBe(0)
   })

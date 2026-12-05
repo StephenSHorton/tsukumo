@@ -1,6 +1,7 @@
 // Platform adapter contract (design v2, section 6.1). Implemented by the Slack
 // adapter (WP4), the fake adapter for tests (WP3a) and the Discord facades (WP13).
 
+import type { SendableFile } from '../core/private-files.ts'
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
 
 export interface AdapterContext {
@@ -26,11 +27,14 @@ export interface PostRequest {
   replyTo?: string
   text: string
   /**
-   * Absolute local paths, from send_as_me, on the first part only. An adapter
-   * that cannot upload refuses the post with `Invalid('files_not_supported')`
-   * before any platform call (6.1 Files).
+   * Local files from send_as_me, on the first part only: each absolute path
+   * with the identity (`dev:ino`) the core checked it with (6.1 Files). An
+   * adapter reads a file only through one open handle whose identity is that
+   * one, so a path swapped after the check is not read. An adapter that cannot
+   * upload refuses the post with `Invalid('files_not_supported')` before any
+   * platform call.
    */
-  files?: string[]
+  files?: SendableFile[]
   /**
    * Discord nonce: set by the engine only on the first part of a reply that is
    * not allow_duplicate, as 'r' + the replied-to message id. Slack has none (7.4).

@@ -26,7 +26,7 @@ import type {
   Platform, SettingKey, Settings, Tier,
 } from './types.ts'
 import { buildWakePrompt, escapeAttr, escapeBody, type PromptItem } from './wake-prompt.ts'
-import { isInside } from './private-files.ts'
+import { sendableFile, type SendableFile } from './private-files.ts'
 import { redact } from '../secrets.ts'
 
 type Level = 'debug' | 'info' | 'warn' | 'error'
@@ -99,7 +99,7 @@ interface Attached { sessionId: string; sink: (e: RouterToAssistant) => void; at
 interface Source { ref: string; thread: string | null; authorId: string; deleted: boolean }
 /** Where a post goes. thread null = top level. */
 interface PostTarget { conversation: string; thread: string | null; replyTo: string | null }
-interface PostMeta { sessionId: string; allowDup: boolean; files?: readonly string[] }
+interface PostMeta { sessionId: string; allowDup: boolean; files?: readonly SendableFile[] }
 type PostOutcome =
   | { ok: true; refs: string[] }
   | { ok: false; why: 'duplicate' | 'files_not_supported' }
@@ -1274,8 +1274,11 @@ class CoreEngineImpl implements CoreEngine {
     const result = (status: SendResult['status'], tier: Tier, why: string, extra: Partial<SendResult> = {}): OpResult<'send_as_me'> =>
       ok<'send_as_me'>({ status, platform: req.platform, tier, why, ...extra })
     // 6.1 Files: before anything reaches the platform, nothing from Tsukumo's own home (its tokens, store, logs).
-    if ((req.files ?? []).some((f) => isInside(f, this.home))) {
-      return result('refused', 'draft', 'private_file: a file inside the Tsukumo home is never sent; nothing was posted')
+    const checked: SendableFile[] = []
+    for (const path of req.files ?? []) {
+      const c = sendableFile(path, this.home)
+      if (!c.ok) return result('refused', 'draft', `private_file: ${c.why}; nothing was posted`)
+      checked.push(c.file)
     }
     const adapter = this.adapterFor(req.conversation)
     if (!adapter) return result('refused', 'draft', 'not_connected')
@@ -1335,7 +1338,7 @@ class CoreEngineImpl implements CoreEngine {
         return result(r.status, tier, r.why, { draftId: placed.id })
       }
       const posted = await this.postLocked(adapter, { conversation: conversation.ref, thread, replyTo }, req.text, {
-        sessionId: req.sessionId, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files,
+        sessionId: req.sessionId, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files: checked,
       })
       if (!posted.ok) return result('refused', tier, posted.why === 'post_failed' ? `post_failed: ${posted.detail}` : posted.why)
       if (replyTo !== null) this.answered(replyTo)

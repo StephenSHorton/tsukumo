@@ -4,7 +4,7 @@
 // redaction. A FakeAdapter stands in for each Discord facade.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Invalid, RateLimited } from '../adapters/adapter.ts'
@@ -170,7 +170,7 @@ describe('posting on Discord (6.1, 6.3, 7.4)', () => {
 
   test('files go on the first part only', async () => {
     await send({ replyTo: dref(CH, 1), text: 'first paragraph\n\nsecond paragraph', files: ['C:/x/a.png'], turnOrigin: { kind: 'person' } })
-    expect(h.adapter.posts.map((p) => p.req.files)).toEqual([['C:/x/a.png'], undefined])
+    expect(h.adapter.posts.map((p) => p.req.files?.map((f) => f.path))).toEqual([['C:/x/a.png'], undefined])
   })
 })
 
@@ -220,7 +220,7 @@ describe('no file from the Tsukumo home is ever sent (6.1 Files, 9.1)', () => {
   let outside: string
   afterEach(() => rmSync(outside, { recursive: true, force: true }))
 
-  test('.env, state.db, a backup, a junction into the home and a case-changed path are refused before any platform call; a file elsewhere posts', async () => {
+  test('.env, state.db, a backup, a junction into the home, a hard link to .env and a case-changed path are refused before any platform call; a file elsewhere posts', async () => {
     h = discordHarness(GUILD)
     await h.start()
     await h.live(dmsg(CH, 1))
@@ -233,8 +233,11 @@ describe('no file from the Tsukumo home is ever sent (6.1 Files, 9.1)', () => {
     symlinkSync(h.dir, link, 'junction')
     const picture = join(outside, 'picture.png')
     writeFileSync(picture, 'png')
+    // No path into the home at all: only its identity gives it away.
+    const hardlink = join(outside, 'copy.txt')
+    linkSync(join(h.dir, '.env'), hardlink)
     const refused = [
-      join(h.dir, '.env'), join(h.dir, 'state.db'), join(h.dir, 'backups', 'state-x.db'), join(link, '.env'), join(h.dir, 'not-there-yet.log'),
+      join(h.dir, '.env'), join(h.dir, 'state.db'), join(h.dir, 'backups', 'state-x.db'), join(link, '.env'), join(h.dir, 'not-there-yet.log'), hardlink,
       ...(process.platform === 'win32' ? [join(h.dir, '.ENV').toUpperCase()] : []),
     ]
     const calls = () => h.adapter.calls.getMessage + h.adapter.posts.length
@@ -247,7 +250,7 @@ describe('no file from the Tsukumo home is ever sent (6.1 Files, 9.1)', () => {
     expect(h.adapter.posts).toEqual([])
     expect(h.repo.agentPosts.byReplyTo(dref(CH, 1))).toEqual([])
     expect((await send({ replyTo: dref(CH, 1), files: [picture], turnOrigin: { kind: 'person' } })).status).toBe('posted')
-    expect(h.adapter.posts.map((p) => p.req.files)).toEqual([[picture]])
+    expect(h.adapter.posts.map((p) => p.req.files?.map((f) => f.path))).toEqual([[picture]])
   })
 })
 

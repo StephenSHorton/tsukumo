@@ -140,7 +140,7 @@ describe('FakeAdapter', () => {
 
     test('without file support a post with files is refused before anything is recorded', async () => {
       const a = await started({ files: false })
-      await expect(a.post({ conversation: DDM, text: 'x', files: ['C:/tmp/a.png'], postId: 'p_1' })).rejects.toThrow('files_not_supported')
+      await expect(a.post({ conversation: DDM, text: 'x', files: [{ path: 'C:/tmp/a.png', id: null }], postId: 'p_1' })).rejects.toThrow('files_not_supported')
       expect(a.posts).toHaveLength(0)
     })
 

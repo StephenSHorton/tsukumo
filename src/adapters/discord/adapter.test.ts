@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Invalid, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapter.ts'
@@ -8,6 +8,7 @@ import {
   ALICE, BOT_ID, DM_CHANNEL, FakeGateway, GENERAL, GUILD_A, NEWS, PRIVATE_THREAD, THREAD, discordError, fixture, hubKit, idAt, reply,
   type ApiCall,
 } from '../../../tests/fixtures/discord/fakes.ts'
+import { fileId, type SendableFile } from '../../core/private-files.ts'
 import { ALLOWED_MENTIONS, CLOCK_SKEW_MS, MAX_FILE_BYTES } from './adapter.ts'
 import { snowflakeAt } from './rest.ts'
 import { TYPING_INTERVAL_MS, TYPING_MAX_MS } from './typing.ts'
@@ -44,6 +45,9 @@ async function started(workspace = GUILD_A) {
 function answerPosts(k: ReturnType<typeof hubKit>, id = () => idAt(k.clock.t + 50)) {
   k.api.on('POST', POSTS, () => ({ id: id(), channel_id: GENERAL, author: { id: BOT_ID, username: 'tsukumo', bot: true } }))
 }
+
+/** A file as the core passes it after its check (6.1 Files). */
+const checked = (path: string): SendableFile => ({ path, id: fileId(statSync(path, { bigint: true })) })
 
 const posts = (k: ReturnType<typeof hubKit>): ApiCall[] => k.api.calls.filter((c) => c.method === 'POST' && c.path === POSTS)
 
@@ -184,14 +188,33 @@ describe('post (6.3 Posting, Dedupe)', () => {
     dirs.push(dir)
     const small = join(dir, 'note.txt')
     writeFileSync(small, 'hello')
-    await f.post({ conversation: CONV, text: 'see file', files: [small], postId: 'f1' })
+    await f.post({ conversation: CONV, text: 'see file', files: [checked(small)], postId: 'f1' })
     expect(posts(k)[0]).toMatchObject({ files: ['note.txt'], body: { content: 'see file' } })
-    await expect(f.post({ conversation: CONV, text: 'x', files: Array(11).fill(small), postId: 'f2' })).rejects.toBeInstanceOf(Invalid)
+    await expect(f.post({ conversation: CONV, text: 'x', files: Array(11).fill(checked(small)), postId: 'f2' })).rejects.toBeInstanceOf(Invalid)
     const big = join(dir, 'big.bin')
     writeFileSync(big, new Uint8Array(MAX_FILE_BYTES + 1))
-    await expect(f.post({ conversation: CONV, text: 'x', files: [big], postId: 'f3' })).rejects.toBeInstanceOf(Invalid)
-    await expect(f.post({ conversation: CONV, text: 'x', files: [join(dir, 'missing.txt')], postId: 'f4' })).rejects.toBeInstanceOf(Invalid)
+    await expect(f.post({ conversation: CONV, text: 'x', files: [checked(big)], postId: 'f3' })).rejects.toBeInstanceOf(Invalid)
+    await expect(f.post({ conversation: CONV, text: 'x', files: [{ path: join(dir, 'missing.txt'), id: null }], postId: 'f4' })).rejects.toBeInstanceOf(Invalid)
     expect(posts(k)).toHaveLength(1)
+  })
+
+  test('6.1 Files: a path that is no longer the file the core checked is not read, and nothing is posted', async () => {
+    const { k, f } = await started()
+    answerPosts(k)
+    const dir = mkdtempSync(join(tmpdir(), 'tsk-dfiles-'))
+    dirs.push(dir)
+    const picture = join(dir, 'picture.png')
+    writeFileSync(picture, 'png')
+    const approved = checked(picture)
+    // Swapped after the check: another file now answers to the same path.
+    const other = join(dir, 'other.txt')
+    writeFileSync(other, 'PLACEHOLDER=1')
+    rmSync(picture)
+    renameSync(other, picture)
+    await expect(f.post({ conversation: CONV, text: 'x', files: [approved], postId: 'f5' })).rejects.toThrow('file changed since it was checked: picture.png')
+    // A file not there at the check is not read if it turns up later.
+    await expect(f.post({ conversation: CONV, text: 'x', files: [{ path: picture, id: null }], postId: 'f6' })).rejects.toBeInstanceOf(Invalid)
+    expect(posts(k)).toHaveLength(0)
   })
 })
 
