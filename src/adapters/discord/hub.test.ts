@@ -192,6 +192,30 @@ describe('one login per process (6.3)', () => {
     expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `discord:${GUILD_A}`, since: gaveUpAt, why: 'reconnect' }])
   })
 
+  test("the hub's timed retry logs in even when its timer fires before the wall clock reaches the wait (the clock stepped back)", async () => {
+    const k = kit()
+    await budget(k)
+    const ctx = k.ctx()
+    const starting = k.hub.facade(GUILD_A, 'A').start(ctx)
+    await settle()
+    k.sched.advance(START_GIVE_UP_MS)
+    await starting
+    k.gateway.failLogin(new Error('socket hang up'))
+    await settle()
+    // The 1 s timer runs while the wall clock has moved only 995 ms.
+    k.clock.t += 995
+    k.sched.advance(1_000)
+    await settle()
+    expect(k.gateway.connects).toBe(2)
+    // And it carries on after a further failure.
+    k.gateway.failLogin(new Error('socket hang up'))
+    await settle()
+    k.clock.t += 1_990
+    k.sched.advance(2_000)
+    await settle()
+    expect(k.gateway.connects).toBe(3)
+  })
+
   test('a 4014 after start gave up is not retried: disabled with the reason', async () => {
     const k = kit()
     await budget(k)

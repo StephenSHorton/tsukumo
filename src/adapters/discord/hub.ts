@@ -141,11 +141,16 @@ export class DiscordHub {
 
   // ------------------------------------------------------------------ login
 
-  private login(): Promise<void> {
+  /**
+   * `timed`: the hub's own retry, already held for the wait by its timer. It
+   * skips the wall-clock cooldown check, so a timer that fires just before the
+   * clock reaches `until` (the clock stepped back) never ends the retries.
+   */
+  private login(timed = false): Promise<void> {
     if (this.permanent) return Promise.reject(this.permanent)
     if (this.up) return Promise.resolve()
     if (this.attempt) return this.attempt.promise
-    if (this.cooldown && this.now() < this.cooldown.until) {
+    if (!timed && this.cooldown && this.now() < this.cooldown.until) {
       const left = this.cooldown.until - this.now()
       return Promise.reject(new RateLimited(left, `Discord login waits ${Math.ceil(left / 1000)} s: ${this.cooldown.error.message}`))
     }
@@ -215,7 +220,7 @@ export class DiscordHub {
       this.clearRetry()
       this.retryTimer = this.timers.setTimeout(() => {
         this.retryTimer = null
-        void this.login().catch(() => {})
+        void this.login(true).catch(() => {})
       }, wait)
     }
   }
