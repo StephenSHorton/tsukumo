@@ -40,7 +40,7 @@ describe('the router it runs (4.6)', () => {
 })
 
 /** A clock, a router that exits after `lives[i]` ms each time, and the pointer as given. */
-function world(lives: number[], pointers: Array<Pointer | null> = [pointer], heldAfter = Infinity) {
+function world(lives: number[], pointers: Array<Pointer | null> = [pointer], heldAfter = Infinity, throwsAt: ReadonlySet<number> = new Set()) {
   const abort = new AbortController()
   let clock = 0
   const starts: Array<{ at: number; cmd: RouterCommand | null }> = []
@@ -59,6 +59,7 @@ function world(lives: number[], pointers: Array<Pointer | null> = [pointer], hel
       const life = lives[starts.length] ?? 0
       starts.push({ at: clock, cmd })
       if (starts.length >= lives.length) abort.abort()
+      if (throwsAt.has(starts.length - 1)) throw new Error("ENOENT: no such file or directory, uv_spawn 'bun.exe'")
       clock += life
       return 1
     },
@@ -97,6 +98,14 @@ describe('keeping it running (4.6, launchd\'s KeepAlive and ThrottleInterval)', 
     const later = world([0, 0, 0], [pointer], 1)
     await supervise(config, later.fx)
     expect(later.starts).toHaveLength(1)
+  })
+
+  test('a start that throws (bun.exe gone mid-upgrade) is noted and tried again on the same throttle; the launcher keeps going', async () => {
+    const w = world([0, 0, 0], [pointer], Infinity, new Set([0, 1]))
+    await supervise(config, w.fx)
+    expect(w.starts.map((s) => s.at)).toEqual([0, THROTTLE_MS, 2 * THROTTLE_MS])
+    expect(w.notes.filter((n) => n.includes('could not start the router: ENOENT'))).toHaveLength(2)
+    expect(w.notes.at(-1)).toContain('router exited with 1')
   })
 
   test('without a pointer nothing is run; it says so and tries again on the same throttle', async () => {

@@ -64,10 +64,21 @@ export async function supervise(c: LauncherConfig, fx: LauncherEffects): Promise
     // Read at each start, so a deploy or a rollback that rewrote the pointer is followed without a new task.
     const pointer = fx.readPointer()
     if (pointer === null) fx.note('launcher: app\\current.json is missing or not valid; trying again')
-    else fx.note(`launcher: router exited with ${await fx.run(routerCommand(c, pointer))}`)
+    else {
+      // A start that throws (the pointer's bun gone mid-upgrade, the log not openable) is an exit like any other.
+      try {
+        fx.note(`launcher: router exited with ${await fx.run(routerCommand(c, pointer))}`)
+      } catch (err) {
+        fx.note(`launcher: could not start the router: ${errText(err)}; trying again`)
+      }
+    }
     const wait = THROTTLE_MS - (fx.now() - started)
     if (wait > 0 && !fx.signal?.aborted) await fx.sleep(wait)
   }
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
 /** The task's `<Arguments>`: `--home "<home>"`, and `--token-store "<name>"` when deploy had one. */
@@ -79,7 +90,6 @@ export function launcherArgs(argv: string[]): { home: string; tokenStore?: strin
 
 async function main(): Promise<void> {
   const { home, tokenStore } = launcherArgs(process.argv.slice(2))
-  const paths = appPaths(home)
   const errLog = join(home, 'router.err.log')
   const note = (text: string): void => {
     try {
@@ -88,6 +98,17 @@ async function main(): Promise<void> {
       // nowhere to say it
     }
   }
+  try {
+    await superviseLive(home, tokenStore, errLog, note)
+  } catch (err) {
+    // A GUI-subsystem exe has no console: this note is the only trace of why it ended.
+    note(`launcher: ended: ${errText(err)}`)
+    throw err
+  }
+}
+
+async function superviseLive(home: string, tokenStore: string | undefined, errLog: string, note: (text: string) => void): Promise<void> {
+  const paths = appPaths(home)
   const config: LauncherConfig = { home, userHome: profileHome(currentSid()), systemRoot: systemRoot(), ...(tokenStore ? { tokenStore } : {}) }
   await supervise(config, {
     readPointer: () => readPointer(home),
