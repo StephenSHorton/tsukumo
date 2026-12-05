@@ -501,13 +501,54 @@ async function rollback(c: Ctx, j: Journal, why: string): Promise<void> {
 
 // ---------- prune ----------
 
-/** Removes old copies and backups; never `current`, the copy before it, or a database set aside. */
-export function prune(home: string, previous: string | null, platform: string = process.platform): string[] {
+/** What prune did: the paths it removed, and those it kept because a process still holds them. */
+export interface Pruned { removed: string[]; kept: string[] }
+
+/** A removal that failed part way, left under this name for the next prune. */
+const REMOVING = '.removing'
+/** Windows will not remove a folder a process runs from, or a file one holds open. */
+const HELD = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'])
+
+/**
+ * Removes old copies and backups; never `current`, the copy before it, or a
+ * database set aside. An open Claude Code session's attach.ts runs from the
+ * copy that was live when the session started, for as long as it lasts, and
+ * Windows will not remove that folder: so on Windows a copy is first renamed
+ * aside (which fails the same way, with nothing inside touched) and removed
+ * after. One still held is kept whole for a later deploy.
+ */
+export function prune(home: string, previous: string | null, platform: string = process.platform): Pruned {
   const app = appPaths(home)
-  const removed: string[] = []
+  const out: Pruned = { removed: [], kept: [] }
+  const held = (err: unknown): boolean => HELD.has((err as NodeJS.ErrnoException).code ?? '')
   const drop = (path: string): void => {
-    rmSync(path, { recursive: true, force: true })
-    removed.push(path)
+    try {
+      let gone = path
+      if (platform === 'win32') {
+        gone = path + REMOVING
+        renameSync(path, gone)
+      }
+      try {
+        rmSync(gone, { recursive: true, force: true })
+      } catch (err) {
+        // Set aside but not all gone: the next prune finishes it.
+        if (!held(err)) throw err
+      }
+      out.removed.push(path)
+    } catch (err) {
+      if (!held(err)) throw err
+      out.kept.push(path)
+    }
+  }
+  for (const dir of [app.app, app.backups]) {
+    if (!existsSync(dir)) continue
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(REMOVING))) {
+      try {
+        rmSync(join(dir, name), { recursive: true, force: true })
+      } catch (err) {
+        if (!held(err)) throw err
+      }
+    }
   }
   const current = liveSha(home, platform) ?? ''
   const installedAt = (name: string): number => {
@@ -523,7 +564,14 @@ export function prune(home: string, previous: string | null, platform: string = 
   for (const name of copies) if (!keep.has(name)) drop(join(app.app, name))
   const backups = existsSync(app.backups) ? readdirSync(app.backups).filter((n) => BACKUP_RE.test(n)).sort() : []
   for (const name of backups.slice(0, -KEEP_BACKUPS)) drop(join(app.backups, name))
-  return removed
+  return out
+}
+
+/** Says what prune did. */
+function sayPruned(c: Ctx, previous: string | null): void {
+  const r = prune(c.t.home, previous, c.t.platform)
+  for (const path of r.removed) c.fx.say(`Removed ${path}`)
+  for (const path of r.kept) c.fx.say(`Kept ${path}: a process still runs from it (an open Claude Code session's attach, or a tool call); a later deploy removes it`)
 }
 
 // ---------- the commands ----------
@@ -619,11 +667,11 @@ export async function deploy(t: DeployTarget, fx: DeployEffects, o: DeployOption
         throw new DeployError(`${failure}. ${short} was already the live version, so there is nothing to roll back to; it stays installed`)
       }
       await rollback(c, j, failure)
-      for (const path of prune(t.home, j.previous, t.platform)) fx.say(`Removed ${path}`)
+      sayPruned(c, j.previous)
       return false
     }
     rmSync(c.app.journal, { force: true })
-    for (const path of prune(t.home, j.previous, t.platform)) fx.say(`Removed ${path}`)
+    sayPruned(c, j.previous)
     await assistantFiles(c, p.sha)
     fx.say([
       `${short} is running as ${c.service.label}.`,

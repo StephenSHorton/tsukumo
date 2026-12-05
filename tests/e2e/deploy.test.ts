@@ -502,6 +502,25 @@ describe('deploy (10.4)', () => {
     expect(installs).toBe(1)
   }, T(30_000))
 
+  test.if(WIN)('Windows: an old copy an open session still runs from is kept, and the deploy still finishes', async () => {
+    // Three older copies; the oldest is the working folder of a session's attach.ts.
+    const old = ['a', 'b', 'c'].map((x) => x.repeat(40))
+    old.forEach((sha, i) => {
+      mkdirSync(join(app().app, sha), { recursive: true })
+      writeFileSync(join(app().app, sha, 'deployed.json'), JSON.stringify({ sha, installedAt: i + 1 }))
+    })
+    const busy = join(app().app, old[0]!)
+    const ready = join(dir.home, 'attach-ready')
+    procs.push(Bun.spawn([process.execPath, '-e', 'await Bun.write(process.argv[1], ""); setTimeout(() => {}, 60000)', ready], {
+      cwd: busy, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', windowsHide: true,
+    }))
+    for (let i = 0; i < 500 && !existsSync(ready); i++) await Bun.sleep(20)
+    expect(await go()).toBe(true)
+    expect(output()).toContain(`Kept ${busy}: a process still runs from it`)
+    for (const line of pluginCommands(app().current)) expect(output()).toContain(line)
+    expect(readdirSync(busy)).toEqual(['deployed.json'])
+  }, T(40_000))
+
   test('a newer schema: the router backs up first, the new version runs', async () => {
     seedDb()
     expect(await go()).toBe(true)
