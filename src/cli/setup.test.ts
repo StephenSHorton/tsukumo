@@ -1,12 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
 import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
 import { PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
 import { readRecord, recordPath } from '../service/assistant-files.ts'
+import { privateProblem } from '../platform/windows.ts'
 import {
+  checkDiscordTokenShape,
+  DISCORD_PERMISSIONS,
+  firstLine,
+  inviteUrl,
+  nameArg,
+  runSetupDiscord,
+  verifyDiscordToken,
+  type DiscordSetupDeps,
   type Fetch,
   type RunCommand,
   type SetupIo,
@@ -20,10 +29,14 @@ import {
   SetupError,
   stopRouter,
   verifyTokens,
+  slackTokenEntries,
   writeEnvTokens,
   writeKeychainTokens,
 } from './setup.ts'
 
+const WIN = process.platform === 'win32'
+/** On Windows setup makes the home private for real (icacls, PowerShell for the owner). */
+const SLOW_MS = 60_000
 const CHECKOUT = resolve(import.meta.dir, '../..')
 const MANIFEST = JSON.parse(readFileSync(join(CHECKOUT, 'slack/manifest.json'), 'utf8'))
 const TOKENS = { appToken: 'xapp-1-A0123ABCD-1111-abcdef', userToken: 'xoxp-2222-3333-4444-abcdef' }
@@ -142,11 +155,11 @@ describe('token storage', () => {
     expect(() => defaultStoreKind({ TSUKUMO_TOKEN_STORE: 'file' }, 'darwin', true)).toThrow(SetupError)
   })
 
-  test('.env is mode 600 in a 700 folder, and a second workspace keeps the first', () => {
+  test.if(!WIN)('.env is mode 600 in a 700 folder, and a second workspace keeps the first', () => {
     chmodSync(home, 0o755)
-    const path = writeEnvTokens(home, 'T0123ABCD', TOKENS)
-    writeEnvTokens(home, 'T0999WXYZ', { appToken: 'xapp-9', userToken: 'xoxp-9' })
-    writeEnvTokens(home, 'T0123ABCD', { appToken: 'xapp-new', userToken: 'xoxp-new' })
+    const path = writeEnvTokens(home, slackTokenEntries('T0123ABCD', TOKENS))
+    writeEnvTokens(home, slackTokenEntries('T0999WXYZ', { appToken: 'xapp-9', userToken: 'xoxp-9' }))
+    writeEnvTokens(home, slackTokenEntries('T0123ABCD', { appToken: 'xapp-new', userToken: 'xoxp-new' }))
     expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(statSync(home).mode & 0o777).toBe(0o700)
     expect(readFileSync(path, 'utf8')).toBe(
@@ -155,9 +168,9 @@ describe('token storage', () => {
     )
   })
 
-  test('tightens an existing group-readable .env and keeps its other lines', () => {
+  test.if(!WIN)('tightens an existing group-readable .env and keeps its other lines', () => {
     writeFileSync(join(home, '.env'), 'DISCORD_TOKEN=abc\n', { mode: 0o644 })
-    const path = writeEnvTokens(home, 'T0123ABCD', TOKENS)
+    const path = writeEnvTokens(home, slackTokenEntries('T0123ABCD', TOKENS))
     expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(readFileSync(path, 'utf8').startsWith('DISCORD_TOKEN=abc\n')).toBe(true)
   })
@@ -168,7 +181,7 @@ describe('token storage', () => {
       calls.push({ argv, stdin })
       return { exitCode: 0 }
     }
-    writeKeychainTokens(run, 'T0123ABCD', TOKENS)
+    writeKeychainTokens(run, slackTokenEntries('T0123ABCD', TOKENS))
     expect(calls.map((c) => c.argv.join(' '))).toEqual([
       'security delete-generic-password -s tsukumo -a slack-app-token:T0123ABCD',
       'security -i',
@@ -182,9 +195,39 @@ describe('token storage', () => {
     expect(calls.flatMap((c) => c.argv).some((arg) => arg.includes('xox') || arg.includes('xapp'))).toBe(false)
   })
 
+  test('on Windows the home is made private by ACL and the .env checked, not chmod (4.4); a second workspace keeps the first', () => {
+    const made: string[] = []
+    const checked: string[] = []
+    const ops = { platform: 'win32' as const, makePrivate: (d: string) => void made.push(d), checkFile: (f: string, h: string) => void checked.push(`${f}|${h}`) }
+    const path = writeEnvTokens(home, slackTokenEntries('T0123ABCD', TOKENS), ops)
+    writeEnvTokens(home, [{ key: { kind: 'discord-token' }, value: 'D.T.X' }], ops)
+    expect(made).toEqual([home, home])
+    expect(checked).toEqual([`${path}|${home}`, `${path}|${home}`])
+    expect(readFileSync(path, 'utf8')).toBe(`SLACK_APP_TOKEN_T0123ABCD=${TOKENS.appToken}\nSLACK_USER_TOKEN_T0123ABCD=${TOKENS.userToken}\nDISCORD_TOKEN=D.T.X\n`)
+    // A home that cannot be made private stores nothing.
+    const other = join(home, 'other')
+    expect(() => writeEnvTokens(other, slackTokenEntries('T0123ABCD', TOKENS), { platform: 'win32', makePrivate: () => { throw new Error('icacls failed') } })).toThrow('icacls failed')
+    expect(existsSync(join(other, '.env'))).toBe(false)
+  })
+
+  test.if(WIN)('on Windows, for real: the stored .env is private to this account', () => {
+    const path = writeEnvTokens(home, [{ key: { kind: 'discord-token' }, value: 'D.T.X' }])
+    expect(privateProblem(home, { home, kind: 'home' })).toBeNull()
+    expect(privateProblem(path, { home, kind: 'file' })).toBeNull()
+  }, 60_000)
+
+  test('the Discord token goes to the Keychain as discord-token, on stdin', () => {
+    const calls: Array<{ argv: string[]; stdin?: string }> = []
+    writeKeychainTokens((argv, stdin) => (calls.push({ argv, stdin }), { exitCode: 0 }), [{ key: { kind: 'discord-token' }, value: 'D.T.X' }])
+    expect(calls.map((c) => c.argv.join(' '))).toEqual([
+      'security delete-generic-password -s tsukumo -a discord-token', 'security -i', 'security find-generic-password -s tsukumo -a discord-token',
+    ])
+    expect(calls[1]!.stdin).toContain('-a "discord-token" -w "D.T.X"')
+  })
+
   test('a Keychain write that did not land is an error', () => {
     const run: RunCommand = (argv) => ({ exitCode: argv[1] === 'find-generic-password' ? 44 : 0 })
-    expect(() => writeKeychainTokens(run, 'T0123ABCD', TOKENS)).toThrow('Could not save slack-app-token:T0123ABCD')
+    expect(() => writeKeychainTokens(run, slackTokenEntries('T0123ABCD', TOKENS))).toThrow('Could not save slack-app-token:T0123ABCD')
   })
 })
 
@@ -270,7 +313,7 @@ describe('runSetup', () => {
     expect(output).toContain(`cd ${join(home, 'assistant')} && claude`)
     expect(output).not.toContain(TOKENS.appToken)
     expect(output).not.toContain(TOKENS.userToken)
-  })
+  }, SLOW_MS)
 
   test('stores nothing and creates no assistant folder when Slack refuses a token', async () => {
     const io = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] })
@@ -287,7 +330,7 @@ describe('runSetup', () => {
     expect(existsSync(join(home, '.env'))).toBe(false)
     expect(keychainCalls).toBe(0)
     expect(existsSync(join(home, 'assistant'))).toBe(false)
-  })
+  }, SLOW_MS)
 
   test('a router that will not stop is said, not hidden, and setup still finishes', async () => {
     const io = scriptedIo({ name: 'Sam', hidden: [TOKENS.appToken, TOKENS.userToken] })
@@ -300,7 +343,7 @@ describe('runSetup', () => {
     expect(output).toContain('a development copy refuses it')
     expect(output).not.toContain('it starts on demand')
     expect(existsSync(join(home, 'assistant/CLAUDE.md'))).toBe(true)
-  })
+  }, SLOW_MS)
 })
 
 describe('stopRouter', () => {
@@ -328,5 +371,178 @@ describe('stopRouter', () => {
       await stuck.stop(true)
       t.cleanup()
     }
+  })
+})
+
+// ---------- bun run setup discord (10.2, U20) ----------
+
+/** A made-up token in Discord's shape; not a real one. */
+const DTOKEN = `${'M'.repeat(24)}.${'G'.repeat(6)}.${'x'.repeat(27)}`
+const BOT_ID = '400000000000000001'
+const APP_ID = '400000000000000002'
+
+/**
+ * The home with forward slashes: settings.json is filled with the raw path, and a Windows
+ * path's backslashes are not valid JSON there until assistant-files.ts fills JSON per file
+ * type (T1, Step 3). Windows opens either form.
+ */
+const slashed = (p: string): string => p.split(String.fromCharCode(92)).join('/')
+
+function fakeDiscord(over: { me?: object; app?: object; gateway?: object; status?: Record<string, number>; offline?: boolean } = {}) {
+  const calls: Array<{ path: string; auth: string; method: string }> = []
+  const answers: Record<string, object> = {
+    '/users/@me': over.me ?? { id: BOT_ID, username: 'Sam AI', bot: true },
+    '/oauth2/applications/@me': over.app ?? { id: APP_ID, name: 'Sam AI', flags: 262144 },
+    '/gateway/bot': over.gateway ?? { url: 'wss://example.invalid', shards: 1, session_start_limit: { total: 1000, remaining: 997, reset_after: 3_600_000, max_concurrency: 1 } },
+  }
+  const fetch: Fetch = async (url, init) => {
+    const path = url.replace('https://discord.com/api/v10', '')
+    calls.push({ path, auth: new Headers(init.headers).get('authorization') ?? '', method: init.method ?? 'GET' })
+    if (over.offline) throw new Error(`connect failed with ${init.headers ? 'headers' : ''}`)
+    const status = over.status?.[path] ?? 200
+    return new Response(JSON.stringify(status === 200 ? answers[path] ?? {} : { message: '401: Unauthorized', code: 0 }), { status })
+  }
+  return { fetch, calls }
+}
+
+describe('setup discord: reading and checking the token', () => {
+  test('the first line of a pipe, BOM and CR/LF removed (U20)', () => {
+    expect(firstLine(`﻿${DTOKEN}\r\nsecond line\n`)).toBe(DTOKEN)
+    expect(firstLine(`${DTOKEN}\n`)).toBe(DTOKEN)
+    expect(firstLine(DTOKEN)).toBe(DTOKEN)
+    expect(firstLine('\n')).toBe('')
+  })
+
+  test('refused before any call: empty, Slack shapes, "Bot " in front, spaces', () => {
+    for (const bad of ['', 'xoxp-1-2-3', 'xoxb-1-2', 'xapp-1-A-2', `Bot ${DTOKEN}`, 'abc def']) {
+      expect(() => checkDiscordTokenShape(bad)).toThrow(SetupError)
+    }
+    expect(() => checkDiscordTokenShape(DTOKEN)).not.toThrow()
+  })
+
+  test('/users/@me, /oauth2/applications/@me and /gateway/bot with Bot auth, GET only; budget and ids shown', async () => {
+    const d = fakeDiscord()
+    const said: string[] = []
+    const id = await verifyDiscordToken(d.fetch, DTOKEN, { ask: async () => '', askHidden: async () => '', say: (t) => said.push(t) })
+    expect(id).toEqual({ botId: BOT_ID, botName: 'Sam AI', applicationId: APP_ID, applicationName: 'Sam AI', messageContent: true })
+    expect(d.calls.map((c) => [c.method, c.path, c.auth])).toEqual([
+      ['GET', '/users/@me', `Bot ${DTOKEN}`], ['GET', '/oauth2/applications/@me', `Bot ${DTOKEN}`], ['GET', '/gateway/bot', `Bot ${DTOKEN}`],
+    ])
+    const out = said.join('\n')
+    expect(out).toContain('997 of 1000 left, resets in 60 min')
+    expect(out).not.toContain('Message Content intent is off')
+    expect(out).not.toContain(DTOKEN)
+  })
+
+  test('the limited Message Content flag counts; none says how to turn it on', async () => {
+    const said: string[] = []
+    const io = { ask: async () => '', askHidden: async () => '', say: (t: string) => void said.push(t) }
+    expect((await verifyDiscordToken(fakeDiscord({ app: { id: APP_ID, name: 'x', flags: 524288 } }).fetch, DTOKEN, io)).messageContent).toBe(true)
+    expect((await verifyDiscordToken(fakeDiscord({ app: { id: APP_ID, name: 'x', flags: 8 } }).fetch, DTOKEN, io)).messageContent).toBe(false)
+    expect(said.join('\n')).toContain(`https://discord.com/developers/applications/${APP_ID}/bot > Privileged Gateway Intents > Message Content Intent`)
+  })
+
+  test('not a bot, a 401, a 429 and no network are errors that never quote the token', async () => {
+    const io = { ask: async () => '', askHidden: async () => '', say: () => {} }
+    const cases = [
+      fakeDiscord({ me: { id: BOT_ID, username: 'person' } }),
+      fakeDiscord({ status: { '/users/@me': 401 } }),
+      fakeDiscord({ status: { '/gateway/bot': 429 } }),
+      fakeDiscord({ offline: true }),
+    ]
+    for (const d of cases) {
+      const err = await verifyDiscordToken(d.fetch, DTOKEN, io).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(SetupError)
+      expect(String((err as Error).message)).not.toContain(DTOKEN)
+    }
+  })
+
+  test('the invite URL carries the application id and the 10.2 permissions', () => {
+    expect(DISCORD_PERMISSIONS).toBe(String((1n << 10n) | (1n << 11n) | (1n << 38n) | (1n << 6n) | (1n << 16n) | (1n << 15n)))
+    expect(inviteUrl(APP_ID)).toBe(`https://discord.com/oauth2/authorize?client_id=${APP_ID}&scope=bot&permissions=274878008384`)
+  })
+
+  test('--name is read from setup\'s own arguments; nothing else is', () => {
+    expect(nameArg(['--name', 'Sam Example'])).toBe('Sam Example')
+    expect(nameArg(['--name=Sam'])).toBe('Sam')
+    expect(nameArg([])).toBeUndefined()
+  })
+})
+
+describe('runSetupDiscord', () => {
+  function deps(over: Partial<DiscordSetupDeps> & { said?: string[] } = {}): DiscordSetupDeps & { said: string[] } {
+    const said = over.said ?? []
+    return {
+      said,
+      io: { ask: async () => 'Sam', askHidden: async () => { throw new Error('no hidden prompt expected') }, say: (t) => void said.push(t) },
+      fetch: fakeDiscord().fetch, run: () => ({ exitCode: 1 }), tsukumoHome: slashed(home), checkout: CHECKOUT, store: 'env',
+      stopRouter: async () => true, readToken: async () => DTOKEN, canAsk: false, name: 'Sam',
+      // The ACL is checked in its own tests; here only the flow.
+      platform: 'linux',
+      ...over,
+    }
+  }
+
+  test('stores DISCORD_TOKEN after the checks, stops the router after the store, prints the invite; the token is never said', async () => {
+    const stops: string[] = []
+    const d = deps({ stopRouter: async () => (stops.push(readFileSync(join(home, '.env'), 'utf8')), true) })
+    await runSetupDiscord(d)
+    expect(readFileSync(join(home, '.env'), 'utf8')).toBe(`DISCORD_TOKEN=${DTOKEN}\n`)
+    expect(stops).toEqual([`DISCORD_TOKEN=${DTOKEN}\n`])
+    const out = d.said.join('\n')
+    expect(out).toContain(inviteUrl(APP_ID))
+    expect(out).toContain('The running router was stopped so it picks the bot up')
+    expect(out).toContain('nothing is held for you to send')
+    expect(out).not.toContain(DTOKEN)
+  })
+
+  test('a token Discord refuses stores nothing and stops nothing', async () => {
+    let stopped = false
+    const d = deps({ fetch: fakeDiscord({ status: { '/users/@me': 401 } }).fetch, stopRouter: async () => (stopped = true) })
+    await expect(runSetupDiscord(d)).rejects.toThrow(SetupError)
+    expect(existsSync(join(home, '.env'))).toBe(false)
+    expect(stopped).toBe(false)
+  })
+
+  test('a Slack token on the pipe is refused before any call', async () => {
+    const f = fakeDiscord()
+    await expect(runSetupDiscord(deps({ fetch: f.fetch, readToken: async () => TOKENS.userToken }))).rejects.toThrow('That is a Slack token')
+    expect(f.calls).toEqual([])
+  })
+
+  test('the Keychain store keeps the token off argv', async () => {
+    const calls: Array<{ argv: string[]; stdin?: string }> = []
+    await runSetupDiscord(deps({ store: 'keychain', run: (argv, stdin) => (calls.push({ argv, stdin }), { exitCode: 0 }) }))
+    expect(calls.flatMap((c) => c.argv).some((a) => a.includes(DTOKEN))).toBe(false)
+    expect(calls.some((c) => c.stdin?.includes(DTOKEN))).toBe(true)
+    expect(existsSync(join(home, '.env'))).toBe(false)
+  })
+
+  test('with a piped token and no --name, a missing assistant folder is not guessed; setup says how', async () => {
+    const d = deps({ name: undefined, canAsk: false, io: { ask: async () => { throw new Error('no question on a pipe') }, askHidden: async () => '', say: (t) => void said.push(t) } })
+    const said = d.said
+    await runSetupDiscord(d)
+    expect(existsSync(join(home, 'assistant'))).toBe(false)
+    expect(said.join('\n')).toContain('bun run setup discord --name')
+  })
+
+  test('a terminal run asks the name when the folder is missing; an existing folder is kept and nothing asked', async () => {
+    let asked = 0
+    const said: string[] = []
+    const io = { ask: async () => (asked++, 'Sam'), askHidden: async () => '', say: (t: string) => void said.push(t) }
+    await runSetupDiscord(deps({ name: undefined, canAsk: true, io })).catch(() => {})
+    expect(asked).toBe(1)
+    mkdirSync(join(home, 'assistant'), { recursive: true })
+    writeFileSync(join(home, 'assistant', 'CLAUDE.md'), 'mine\n')
+    await runSetupDiscord(deps({ name: undefined, canAsk: true, io, said }))
+    expect(asked).toBe(1)
+    expect(readFileSync(join(home, 'assistant', 'CLAUDE.md'), 'utf8')).toBe('mine\n')
+    expect(said.join('\n')).toContain('Kept your assistant folder')
+  })
+
+  test('on Windows the closing text names the scheduled task', async () => {
+    const d = deps({ platform: 'win32', store: 'keychain', run: () => ({ exitCode: 0 }) })
+    await runSetupDiscord(d)
+    expect(d.said.join('\n')).toContain('the Task Scheduler task \\Tsukumo\\Router')
   })
 })
