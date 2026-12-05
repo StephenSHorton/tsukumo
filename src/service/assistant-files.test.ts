@@ -171,18 +171,18 @@ describe('the assistant files (10.4 step 7)', () => {
   })
 
   test('permission rules spell the home without backslashes: a Windows drive is a folder (10.2)', () => {
-    expect(ruleHome('/Users/sam/.tsukumo')).toBe('/Users/sam/.tsukumo')
-    expect(ruleHome('C:\\Users\\Sam Example\\.tsukumo')).toBe('/c/Users/Sam Example/.tsukumo')
+    expect(ruleHome('/Users/test/.tsukumo')).toBe('/Users/test/.tsukumo')
+    expect(ruleHome('D:\\Homes\\Sam Example\\.tsukumo')).toBe('/d/Homes/Sam Example/.tsukumo')
     expect(ruleHome('D:/x/')).toBe('/d/x')
     const settings = '{"deny": ["Read(/{{TSUKUMO_HOME_RULE}}/.env)"]}'
-    expect(JSON.parse(fillTemplate(settings, { TSUKUMO_HOME: 'C:\\Users\\x\\.tsukumo' }))).toEqual({ deny: ['Read(//c/Users/x/.tsukumo/.env)'] })
+    expect(JSON.parse(fillTemplate(settings, { TSUKUMO_HOME: 'D:\\Homes\\x\\.tsukumo' }))).toEqual({ deny: ['Read(//d/Homes/x/.tsukumo/.env)'] })
     expect(fillTemplate('{{TSUKUMO_HOME}}', { TSUKUMO_HOME: 'C:\\h' })).toBe('C:\\h')
     expect(renderedName(`{{NAME}} ${settings}`, `Sam {"deny": ["Read(/${ruleHome(home)}/.env)"]}`, home)).toBe('Sam')
   })
 
   test('the settings template renders to valid JSON for a Windows home and a POSIX one, without a slot left', () => {
     const text = readFileSync(join(import.meta.dir, '..', '..', 'templates', 'assistant', 'settings.json'), 'utf8')
-    for (const h of ['C:\\Users\\Sam Example\\.tsukumo', '/Users/sam/.tsukumo']) {
+    for (const h of ['D:\\Homes\\Sam Example\\.tsukumo', '/Users/test/.tsukumo']) {
       const deny = (JSON.parse(fillTemplate(text, { TSUKUMO_HOME: h })) as { permissions: { deny: string[] } }).permissions.deny
       expect(deny.some((r) => r.includes('{{'))).toBe(false)
       expect(deny).toContain(`Read(/${ruleHome(h)}/.env)`)

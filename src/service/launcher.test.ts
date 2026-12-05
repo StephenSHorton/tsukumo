@@ -9,9 +9,9 @@ import type { Pointer } from './app.ts'
 import { launcherArgs, routerCommand, supervise, THROTTLE_MS, type LauncherConfig, type LauncherEffects, type RouterCommand } from './launcher.ts'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
-const HOME = 'C:\\Users\\Sam Example\\.tsukumo'
-const config: LauncherConfig = { home: HOME, userHome: 'C:\\Users\\Sam Example', systemRoot: 'C:\\Windows' }
-const pointer: Pointer = { sha: SHA, bun: 'C:\\Users\\Sam Example\\.bun\\bin\\bun.exe' }
+const HOME = 'D:\\Homes\\Sam Example\\.tsukumo'
+const config: LauncherConfig = { home: HOME, userHome: 'D:\\Homes\\Sam Example', systemRoot: 'C:\\Windows' }
+const pointer: Pointer = { sha: SHA, bun: 'D:\\Homes\\Sam Example\\.bun\\bin\\bun.exe' }
 
 describe('the router it runs (4.6)', () => {
   test('the live copy\'s router with the pointer\'s bun, no env file, as the service, in the home', () => {

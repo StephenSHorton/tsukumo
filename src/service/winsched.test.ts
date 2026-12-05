@@ -11,7 +11,7 @@ import { serviceInstalled } from './service-backend.ts'
 import { decodeText, encodeTask, TASK_NAME, taskHome, taskXml, winschedBackend, type WinschedEffects } from './winsched.ts'
 
 const SID = 'S-1-5-21-1000000001-1000000002-1000000003-1001'
-const HOME = 'C:\\Users\\Sam Example\\.tsukumo'
+const HOME = 'D:\\Homes\\Sam Example\\.tsukumo'
 
 let t: TempHome | null = null
 afterEach(() => {
@@ -168,7 +168,7 @@ describe('the scheduled task as the service (4.6)', () => {
     expect(b.read()).toBeNull()
     expect(await b.ownerHome()).toBeNull()
     expect(await b.isRegistered()).toBe(false)
-    const def = b.definition({ home: 'C:\\h', userHome: 'C:\\Users\\x', bun: 'C:\\bun.exe', errLog: 'C:\\h\\router.err.log', tokenStore: 'env' })
+    const def = b.definition({ home: 'C:\\h', userHome: 'D:\\Homes\\x', bun: 'C:\\bun.exe', errLog: 'C:\\h\\router.err.log', tokenStore: 'env' })
     expect(def).toBe(taskXml({ home: 'C:\\h', sid: SID, tokenStore: 'env' }))
     b.write(def)
     expect(b.read()).toBe(def)
