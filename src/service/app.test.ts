@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { currentSid, profileHome, systemRoot } from '../platform/windows.ts'
 import { isolatedHomeEnv } from '../router/testkit.ts'
-import { appPaths, checkLiveHome, deployedSha, DevCopyRefused, devCopyRefusal, realPath } from './app.ts'
+import { accountHome, appPaths, checkLiveHome, deployedSha, DevCopyRefused, devCopyRefusal, readPointer, realPath, samePath } from './app.ts'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
+const WIN = process.platform === 'win32'
 
 let dir: string
 let home: string
@@ -31,10 +33,20 @@ describe('live-home guard (10.4)', () => {
     expect(() => checkLiveHome({ home, root: checkout, env: {}, live: [home] })).toThrow(DevCopyRefused)
   })
 
-  test('a deployed copy is allowed, through the current symlink too', () => {
+  test('a deployed copy is allowed, through the current symlink (a junction on Windows) too', () => {
     expect(refusal({ root: copy })).toBeNull()
-    symlinkSync(SHA, appPaths(home).current)
+    if (WIN) symlinkSync(copy, appPaths(home).current, 'junction')
+    else symlinkSync(SHA, appPaths(home).current)
     expect(refusal({ root: appPaths(home).current })).toBeNull()
+  })
+
+  test('Windows paths are one file whatever their case: another spelling of the live home is still the live home', () => {
+    const upper = home.toUpperCase()
+    expect(refusal({ home: upper }) !== null).toBe(WIN)
+    rmSync(home, { recursive: true })
+    expect(refusal({ live: [upper] }) !== null).toBe(WIN)
+    expect(samePath('C:\\A\\b', 'c:\\a\\B', 'win32')).toBe(true)
+    expect(samePath('/A/b', '/a/b', 'darwin')).toBe(false)
   })
 
   test('another home is free; only the exact override counts', () => {
@@ -69,16 +81,62 @@ describe('live-home guard (10.4)', () => {
     expect(deployedSha(join(dir, 'other'), copy)).toBeNull()
     expect(realPath(join(dir, 'none', 'x'))).toBe(join(realPath(dir), 'none', 'x'))
   })
+
+  test('the pointer (Windows, 10.4) names a sha and an absolute bun, or is not one', () => {
+    const write = (v: unknown): void => writeFileSync(appPaths(home).pointer, JSON.stringify(v))
+    expect(readPointer(home)).toBeNull()
+    const bun = WIN ? 'C:\\Users\\x\\.bun\\bin\\bun.exe' : '/opt/bun'
+    write({ sha: SHA, bun })
+    expect(readPointer(home)).toEqual({ sha: SHA, bun })
+    write({ sha: 'main', bun })
+    expect(readPointer(home)).toBeNull()
+    write({ sha: SHA, bun: 'bun' })
+    expect(readPointer(home)).toBeNull()
+    writeFileSync(appPaths(home).pointer, '{')
+    expect(readPointer(home)).toBeNull()
+  })
 })
 
-test('the account\'s own home counts as live whatever $HOME says', () => {
-  // The shell's ~name reads the user database; HOME plays no part in it. Compared, never opened.
-  const who = Bun.spawnSync(['/bin/sh', '-c', 'eval echo "~$(id -un)"'], { env: { PATH: '/usr/bin:/bin' } }).stdout.toString().trim()
-  const r = Bun.spawnSync(
-    [process.execPath, '--no-env-file', '-e', `const { liveHomes } = await import(${JSON.stringify(join(import.meta.dir, 'app.ts'))}); console.log(JSON.stringify(liveHomes()))`],
-    { env: { PATH: '/usr/bin:/bin', ...isolatedHomeEnv(dir) } },
-  )
-  const homes = JSON.parse(r.stdout.toString()) as string[]
+/**
+ * The account's home as the system keeps it, read here independently: the
+ * shell's ~name (the user database) on POSIX, the registry by SID on Windows.
+ * HOME and USERPROFILE play no part in either. Compared, never opened.
+ */
+function systemHome(): string {
+  if (WIN) return profileHome(currentSid())
+  return Bun.spawnSync(['/bin/sh', '-c', 'eval echo "~$(id -un)"'], { env: { PATH: '/usr/bin:/bin' } }).stdout.toString().trim()
+}
+
+/** Runs `code` (it prints JSON) in a bun whose HOME and USERPROFILE both point at the temp folder. */
+function withHomeAt(code: string): unknown {
+  const env = WIN ? { SystemRoot: systemRoot(), ...isolatedHomeEnv(dir) } : { PATH: '/usr/bin:/bin', ...isolatedHomeEnv(dir) }
+  const app = JSON.stringify(join(import.meta.dir, 'app.ts'))
+  const r = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `const app = await import(${app}); console.log(JSON.stringify(${code}))`], { env, stdin: 'ignore', windowsHide: true })
+  return JSON.parse(r.stdout.toString())
+}
+
+test('the account\'s own home counts as live whatever $HOME and USERPROFILE say', () => {
+  const who = systemHome()
+  const homes = withHomeAt('app.liveHomes()') as string[]
   expect(homes).toContain(join(dir, '.tsukumo'))
-  expect(homes.includes(join(who, '.tsukumo'))).toBe(true)
+  expect(homes.some((h) => samePath(h, join(who, '.tsukumo')))).toBe(true)
+}, 30_000)
+
+test('the guard refuses the account\'s home with HOME and USERPROFILE pointed elsewhere (10.4)', () => {
+  const live = join(systemHome(), '.tsukumo')
+  const why = withHomeAt(`app.devCopyRefusal({ home: ${JSON.stringify(live)}, root: ${JSON.stringify(checkout)}, env: {} })`)
+  expect(why).toContain('development copy')
+}, 30_000)
+
+test('accountHome on Windows is the registry\'s ProfileImagePath for the SID whoami gives', () => {
+  const sid = 'S-1-5-21-1000000001-1000000002-1000000003-1001'
+  const calls: string[][] = []
+  const home = accountHome('win32', (argv) => {
+    calls.push(argv)
+    if (argv[0]!.endsWith('whoami.exe')) return { code: 0, stdout: `"host\\\\someone","${sid}"\r\n` }
+    return { code: 0, stdout: `\r\n    ProfileImagePath    REG_EXPAND_SZ    %SystemDrive%\\Users\\someone\r\n` }
+  })
+  expect(home).toBe(`${systemRoot().slice(0, 2)}\\Users\\someone`)
+  expect(calls[1]).toContain(`HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${sid}`)
+  expect(accountHome('win32', () => ({ code: 1, stdout: '' }))).toBeNull()
 })
