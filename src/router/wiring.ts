@@ -4,7 +4,7 @@
 // Discord facades of the stored bot token (9.1, 6.3).
 
 import { join } from 'node:path'
-import { RateLimited, TransientBeforeSend, Unknown, type Adapter } from '../adapters/adapter.ts'
+import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown, type Adapter } from '../adapters/adapter.ts'
 import type { DiscordLoader } from '../adapters/discord/index.ts'
 import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
@@ -140,7 +140,9 @@ export async function loadDiscordWorkspaces(
   try {
     return { ...(await loader(token, { log, signal, now })), waits: false }
   } catch (err) {
-    if (err instanceof TransientBeforeSend || err instanceof Unknown || err instanceof RateLimited) {
+    const refused = err instanceof AuthRevoked || err instanceof Invalid
+    // Start-up's time running out may surface as any error (an abort): it is transient unless Discord refused.
+    if (!refused && (err instanceof TransientBeforeSend || err instanceof Unknown || err instanceof RateLimited || signal.aborted)) {
       log('warn', 'Discord did not load yet; it is loaded again later', { err })
       return { adapters: [], retried: ['discord:*'], waits: false, retry: true }
     }
@@ -151,11 +153,12 @@ export async function loadDiscordWorkspaces(
 
 /**
  * For watchForWorkspaces' `retryDiscord`: loads Discord again in full, as
- * start-up does (REST reads only, no login), and says whether it would load.
- * What it built is dropped: the restart that follows loads it for real.
+ * start-up does (REST reads only, no login), and says whether its outcome
+ * changed: it loads now, or was refused, or the token is gone. Either way the
+ * restart that follows loads it for real; what this built is dropped.
  */
 export function discordLoadable(store: TokenStore, log: Logger, loader: DiscordLoader, withinMs: number = LOAD_MS): () => Promise<boolean> {
-  return async () => (await loadDiscordWorkspaces(store, log, AbortSignal.timeout(withinMs), loader)).adapters.length > 0
+  return async () => (await loadDiscordWorkspaces(store, log, AbortSignal.timeout(withinMs), loader)).retry !== true
 }
 
 /**
@@ -207,7 +210,7 @@ export async function watchForWorkspaces(opts: {
   watchDiscord?: boolean
   /**
    * The token was read but Discord did not load for a transient reason
-   * (LoadedWorkspaces.discordRetry): resolves true once it would load now
+   * (LoadedWorkspaces.discordRetry): resolves true once a load no longer fails transiently
    * (discordLoadable). Asked ever more rarely while it does not.
    */
   retryDiscord?: () => Promise<boolean>

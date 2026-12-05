@@ -591,4 +591,42 @@ describe('Discord beside Slack (6.3, 11)', () => {
     await Bun.sleep(50)
     expect(stopped).toBe(false)
   })
+
+  test('the service: a loader that failed transiently at start is loaded again, and the router restarts once Discord loads', async () => {
+    t = tempHome()
+    const tokens: TokenStore = {
+      backend: 'env', slackTeams: async () => [], has: async (k) => k.kind === 'discord-token', get: async (k) => (k.kind === 'discord-token' ? DTOKEN : null),
+    }
+    let loads = 0
+    let up = false
+    const r = await runChatRouter({
+      home: t.home, service: true, tokens, log: memoryLog().log, tokenCheckMs: 10,
+      discord: async () => {
+        loads++
+        if (!up) throw new TransientBeforeSend('GET /users/@me: ENOTFOUND')
+        return { adapters: [], retried: [] }
+      },
+    })
+    if (!r) throw new Error('router did not start')
+    running.push(r)
+    await waitFor(() => loads >= 3)
+    let stopped = false
+    void r.done.then(() => (stopped = true))
+    expect(stopped).toBe(false)
+    up = true
+    await waitFor(() => stopped, 3_000)
+  })
+
+  test('start-up time running out is transient whatever error it surfaces as; a refusal still is not', async () => {
+    const { store } = memStore({ discord: DTOKEN })
+    const ended = AbortSignal.abort()
+    const aborted = await loadDiscordWorkspaces(store, memoryLog().log, ended, async () => {
+      throw new Error('This operation was aborted')
+    })
+    expect(aborted).toEqual({ adapters: [], retried: ['discord:*'], waits: false, retry: true })
+    const refused = await loadDiscordWorkspaces(store, memoryLog().log, ended, async () => {
+      throw new AuthRevoked('GET /users/@me: 401')
+    })
+    expect(refused).toEqual({ adapters: [], retried: [], waits: false })
+  })
 })
