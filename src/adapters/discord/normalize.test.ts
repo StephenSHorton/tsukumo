@@ -42,6 +42,17 @@ describe('toChatMessage (6.3 Normalize)', () => {
     expect(msg.mentions).toEqual([BOT_ID])
   })
 
+  test('a literal <@bot> or <@!bot> in the text mentions the bot when Discord left it out of mentions (v1 parity, 5.2 rule 6)', async () => {
+    const raw = await fixture<RawMessage>('from-bot')
+    for (const tag of [`<@${BOT_ID}>`, `<@!${BOT_ID}>`]) {
+      const msg = toChatMessage({ ...raw, content: `${tag} can you check this?`, mentions: [] }, ctx())!
+      expect(msg.mentions).toEqual([BOT_ID])
+    }
+    // Counted once when Discord listed it too; another user's tag or a longer id is not the bot.
+    expect(toChatMessage({ ...raw, content: `<@${BOT_ID}> hi`, mentions: [{ id: BOT_ID, username: 'tsukumo' }] }, ctx())!.mentions).toEqual([BOT_ID])
+    expect(toChatMessage({ ...raw, content: `<@${ALICE}> <@${BOT_ID}0> hi`, mentions: [] }, ctx())!.mentions).toEqual([])
+  })
+
   test('replyTo only for a DEFAULT reference in the same channel: never a forward, never another channel', async () => {
     const raw = await fixture<RawMessage>('reply-to-bot')
     const forward = toChatMessage({ ...raw, message_reference: { ...raw.message_reference, type: 1 } }, ctx())!

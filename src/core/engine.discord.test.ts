@@ -4,6 +4,9 @@
 // redaction. A FakeAdapter stands in for each Discord facade.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Invalid, RateLimited } from '../adapters/adapter.ts'
 import { FakeAdapter, type FakeAdapterOptions } from '../adapters/fake.ts'
 import type { TurnOrigin } from '../ipc/protocol.ts'
@@ -171,6 +174,83 @@ describe('posting on Discord (6.1, 6.3, 7.4)', () => {
   })
 })
 
+describe('a reply cut by a restart (7.4, 6.3 Unclear posts)', () => {
+  /** Like Discord's facade: no memory of earlier posts, so it finds a post only by what the stored row says it answered. */
+  class ByReplyTo extends FakeAdapter {
+    readonly lookups: Array<{ postId: string; replyTo: string | null | undefined }> = []
+    constructor(private readonly landed: Map<string, string>) {
+      super(accountOf(GUILD))
+      this.seedConversation(conversation(CH, 'channel'))
+    }
+    override async findOwnPost(_c: string, _t: string | undefined, postId: string, _since: number, replyTo?: string | null): Promise<string | null> {
+      this.lookups.push({ postId, replyTo })
+      return typeof replyTo === 'string' ? (this.landed.get(replyTo) ?? null) : null
+    }
+  }
+
+  test('a landed reply left posting is found from its reply_to: the item is answered and rule 2 stays closed', async () => {
+    h = discordHarness(GUILD)
+    await h.start()
+    await h.live(dmsg(CH, 1))
+    h.repo.agentPosts.reserve({
+      id: 'p_CUT0001', conversation: CH, thread: null, replyTo: dref(CH, 1), textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    h.repo.agentPosts.reserve({
+      id: 'p_CUT0002', conversation: CH, thread: null, replyTo: null, textHash: 'y', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: 'p_CUT0001', startedAt: h.clock.t,
+    }, 0)
+    const adapter = new ByReplyTo(new Map([[dref(CH, 1), dref(CH, 50)]]))
+    const prev = h
+    h = harness({ dir: prev.dir, adapter })
+    await h.start()
+    // The later part is looked up by what its first part answered.
+    expect(new Set(adapter.lookups.map((l) => l.replyTo))).toEqual(new Set([dref(CH, 1)]))
+    expect(h.repo.agentPosts.get('p_CUT0001')).toMatchObject({ state: 'posted', ref: dref(CH, 50) })
+    expect(h.repo.inbox.get(dref(CH, 1))!.state).toBe('answered')
+    expect(await send({ replyTo: dref(CH, 1), turnOrigin: { kind: 'person' } })).toMatchObject({ status: 'refused', why: 'duplicate' })
+    expect(adapter.posts).toEqual([])
+    // The restarted harness shares the folder: close it, then afterEach removes the first one's.
+    h.cleanup()
+    h = prev
+  })
+})
+
+describe('no file from the Tsukumo home is ever sent (6.1 Files, 9.1)', () => {
+  let outside: string
+  afterEach(() => rmSync(outside, { recursive: true, force: true }))
+
+  test('.env, state.db, a backup, a junction into the home and a case-changed path are refused before any platform call; a file elsewhere posts', async () => {
+    h = discordHarness(GUILD)
+    await h.start()
+    await h.live(dmsg(CH, 1))
+    // Not a token: dummy content, never read back.
+    writeFileSync(join(h.dir, '.env'), 'PLACEHOLDER=1')
+    mkdirSync(join(h.dir, 'backups'))
+    writeFileSync(join(h.dir, 'backups', 'state-x.db'), 'x')
+    outside = mkdtempSync(join(tmpdir(), 'tsk-files-'))
+    const link = join(outside, 'link')
+    symlinkSync(h.dir, link, 'junction')
+    const picture = join(outside, 'picture.png')
+    writeFileSync(picture, 'png')
+    const refused = [
+      join(h.dir, '.env'), join(h.dir, 'state.db'), join(h.dir, 'backups', 'state-x.db'), join(link, '.env'), join(h.dir, 'not-there-yet.log'),
+      ...(process.platform === 'win32' ? [join(h.dir, '.ENV').toUpperCase()] : []),
+    ]
+    const calls = () => h.adapter.calls.getMessage + h.adapter.posts.length
+    const before = calls()
+    for (const file of refused) {
+      const r = await send({ replyTo: dref(CH, 1), files: [picture, file], turnOrigin: { kind: 'person' } })
+      expect(r).toMatchObject({ status: 'refused', why: expect.stringMatching(/^private_file: /) })
+    }
+    expect(calls()).toBe(before)
+    expect(h.adapter.posts).toEqual([])
+    expect(h.repo.agentPosts.byReplyTo(dref(CH, 1))).toEqual([])
+    expect((await send({ replyTo: dref(CH, 1), files: [picture], turnOrigin: { kind: 'person' } })).status).toBe('posted')
+    expect(h.adapter.posts.map((p) => p.req.files)).toEqual([[picture]])
+  })
+})
+
 describe('files on an adapter that cannot upload (6.1 Files, A37)', () => {
   test('refused files_not_supported, nothing posted', async () => {
     h = discordHarness(GUILD, { files: false })
@@ -223,6 +303,16 @@ describe('working indicator: 👀 at insert, typing from ack_wake started (6.3, 
     await send({ replyTo: dref(CH, 1), turnOrigin: origin })
     await h.engine.idle()
     expect(h.adapter.typingOn(CH)).toBe(false)
+    expect(eyesOn(1)).toEqual([true, false])
+  })
+
+  test('Dismiss in the pane takes the 👀 off at once, not at the 15 min hard stop (7.2, 7.6)', async () => {
+    h.attach()
+    await h.live(dmsg(CH, 1))
+    expect(eyesOn(1)).toEqual([true])
+    const r = await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: dref(CH, 1), action: 'dismiss' })
+    expect(r).toEqual({ state: 'skipped' })
+    await h.engine.idle()
     expect(eyesOn(1)).toEqual([true, false])
   })
 

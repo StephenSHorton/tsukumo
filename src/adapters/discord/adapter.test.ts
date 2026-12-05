@@ -295,6 +295,48 @@ describe('reads', () => {
     ])
   })
 
+  test('a literal <@bot> with an empty mentions array mentions the bot, live and over REST alike (v1 parity)', async () => {
+    const { k, f, ctx } = await started()
+    const literal = { ...(await fixture<{ id: string }>('from-bot')), content: `<@!${BOT_ID}> can you check this?`, mentions: [] }
+    k.gateway.dispatch('MESSAGE_CREATE', literal)
+    await settle()
+    expect(ctx.of('message')[0]).toMatchObject({ msg: { mentions: [BOT_ID] } })
+    k.api.on('GET', POSTS, () => [literal])
+    const got = []
+    for await (const m of f.history(CONV, { limit: 5 })) got.push(m.mentions)
+    expect(got).toEqual([[BOT_ID]])
+  })
+
+  test('@me reads DM channels only: a guild channel named under it is NotInConversation before any message read (6.3)', async () => {
+    const { k, f } = await started('@me')
+    const dmMessage = { id: '1300000000000000301', type: 0, channel_id: DM_CHANNEL, author: { id: ALICE, username: 'alice' }, content: 'hi' }
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
+    k.api.on('GET', `/channels/${DM_CHANNEL}/messages`, () => [dmMessage])
+    const voice = '300000000000000102'
+    k.api.on('GET', `/channels/${voice}`, () => ({ id: voice, type: 2, guild_id: GUILD_A }))
+    for (const channel of [GENERAL, voice]) {
+      const conv = `discord:@me/${channel}`
+      await expect((async () => {
+        for await (const _ of f.history(conv, { limit: 5 })) void _
+      })()).rejects.toBeInstanceOf(NotInConversation)
+      await expect(f.getMessage(`${conv}/1300000000000000100`)).rejects.toBeInstanceOf(NotInConversation)
+      expect(k.api.calls.filter((c) => c.path.startsWith(`/channels/${channel}/messages`))).toEqual([])
+    }
+    const got = []
+    for await (const m of f.history(`discord:@me/${DM_CHANNEL}`, { limit: 5 })) got.push([m.conversation, m.conversationKind])
+    expect(got).toEqual([[`discord:@me/${DM_CHANNEL}`, 'dm']])
+  })
+
+  test('@me drops a live message in a guild channel; a DM goes through', async () => {
+    const { k, ctx } = await started('@me')
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
+    const base = { type: 0, author: { id: ALICE, username: 'alice' }, content: 'hi' }
+    const facade = k.hub.facade('@me', 'Direct messages')
+    await facade.onDispatch('MESSAGE_CREATE', { ...base, id: '1300000000000000302', channel_id: GENERAL })
+    await facade.onDispatch('MESSAGE_CREATE', { ...base, id: '1300000000000000303', channel_id: DM_CHANNEL })
+    expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([`discord:@me/${DM_CHANNEL}`])
+  })
+
   test('replies yields nothing (no message is a thread root)', async () => {
     const { f } = await started()
     const got = []
@@ -355,7 +397,7 @@ describe('reads', () => {
       const msg = { id: early, type: 19, channel_id: GENERAL, author: { id: BOT_ID, username: 'tsukumo', bot: true }, content: 'x', message_reference: { message_id: SOURCE } }
       return BigInt(early) > BigInt(call.query.get('after') ?? '0') ? [msg] : []
     })
-    expect(await f.findOwnPost(CONV, undefined, 'lost', since)).toBe(`${CONV}/${early}`)
+    expect(await f.findOwnPost(CONV, undefined, 'lost', since, SOURCE_REF)).toBe(`${CONV}/${early}`)
   })
 
   test('findOwnPost: the first bot message after since, not ours, answering what the post answered; never sends', async () => {
@@ -375,13 +417,27 @@ describe('reads', () => {
       { id: ours, type: 19, channel_id: GENERAL, author: bot, content: 'z', message_reference: { message_id: SOURCE } },
       { id: idAt(since + 5, 0), type: 0, channel_id: GENERAL, author: { id: ALICE, username: 'alice' }, content: 'hi' },
     ])
-    expect(await f.findOwnPost(CONV, undefined, 'lost', since)).toBe(`${CONV}/${found}`)
+    expect(await f.findOwnPost(CONV, undefined, 'lost', since, SOURCE_REF)).toBe(`${CONV}/${found}`)
     expect(posts(k)).toHaveLength(1)
     // `since` is this PC's clock, the ids Discord's: the read starts the skew margin earlier.
     const reads = k.api.calls.filter((c) => c.method === 'GET' && c.path === POSTS)
     expect(reads[0]!.query.get('after')).toBe(snowflakeAt(since - CLOCK_SKEW_MS))
-    // A post not made in this run is never claimed.
-    expect(await f.findOwnPost(CONV, undefined, 'from-an-earlier-run', since)).toBeNull()
+    // A post that answered nothing matches only a bot message that answers nothing; without the row's replyTo nothing is claimed.
+    expect(await f.findOwnPost(CONV, undefined, 'lost', since, null)).toBeNull()
+    expect(await f.findOwnPost(CONV, undefined, 'lost', since)).toBeNull()
+  })
+
+  test('findOwnPost after a restart: a fresh hub finds a landed reply from the stored row replyTo (7.4)', async () => {
+    // A new process: this facade never posted anything.
+    const { k, f } = await started()
+    const since = k.clock.t - 5_000
+    const landed = idAt(since + 100)
+    k.api.on('GET', POSTS, () => [
+      { id: landed, type: 19, channel_id: GENERAL, author: { id: BOT_ID, username: 'tsukumo', bot: true }, content: 'x', message_reference: { message_id: SOURCE } },
+    ])
+    expect(await f.findOwnPost(CONV, undefined, 'p_row_from_before_the_crash', since, SOURCE_REF)).toBe(`${CONV}/${landed}`)
+    expect(k.api.count('GET', POSTS)).toBe(1)
+    expect(posts(k)).toHaveLength(0)
   })
 })
 

@@ -10,7 +10,7 @@ import { Invalid, NotInConversation, Unknown, type Adapter, type AdapterContext,
 import type { DiscordHub } from './hub.ts'
 import { toPlain } from './markup.ts'
 import { eventIds, toChatMessage } from './normalize.ts'
-import { PRIVATE_THREAD, THREAD_TYPES, isReadable, snowflakeAt, snowflakeTime, type RawChannel, type RawFile, type RawMessage } from './rest.ts'
+import { DM_TYPE, PRIVATE_THREAD, THREAD_TYPES, isReadable, snowflakeAt, snowflakeTime, type RawChannel, type RawFile, type RawMessage } from './rest.ts'
 import { TypingLoops } from './typing.ts'
 
 export const DISCORD_MAX_POST_CHARS = 2_000
@@ -29,8 +29,6 @@ const LOOKUP_PAGES = 3
  * neither is compared with the other without this margin.
  */
 export const CLOCK_SKEW_MS = 60_000
-/** postId → replied-to message id, for findOwnPost; the oldest are forgotten past this. */
-const REPLY_MEMORY = 1_000
 
 /** 6.3 Posting: people named and the person answered are pinged; never a role, @everyone or @here. */
 export const ALLOWED_MENTIONS = Object.freeze({ parse: Object.freeze(['users']), replied_user: true })
@@ -44,7 +42,6 @@ export class DiscordFacade implements Adapter {
   readonly account: Account
   private ctx: AdapterContext | null = null
   private readonly loops: TypingLoops
-  private readonly replyOf = new Map<string, string | null>()
 
   constructor(private readonly hub: DiscordHub, readonly workspaceId: string, name: string) {
     this.account = {
@@ -99,7 +96,6 @@ export class DiscordFacade implements Adapter {
       body.nonce = req.dedupeKey
       body.enforce_nonce = true
     }
-    this.rememberPost(req.postId, replyTo)
     const sentAt = ctx.now()
     const raw = await this.hub.rest.post(channel, body, files)
     if (typeof raw?.id !== 'string' || !/^\d{17,20}$/.test(raw.id)) throw new Unknown('Discord answered a post with no valid message id')
@@ -185,18 +181,18 @@ export class DiscordFacade implements Adapter {
 
   /**
    * 7.4 / 6.3 Unclear posts: the first message by the bot after `since` that is
-   * not in agent_posts and answers what the post answered. Never sends again.
-   * A post this process did not make is never claimed.
+   * not in agent_posts and answers what the post answered (`replyTo`, from the
+   * stored row, so a post from before a restart is found too). Never sends again.
    */
-  async findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number): Promise<string | null> {
+  async findOwnPost(conversation: string, thread: string | undefined, _postId: string, since: number, replyTo?: string | null): Promise<string | null> {
     const ctx = this.started()
     if (thread !== undefined) return null
-    if (!this.replyOf.has(postId)) {
-      ctx.log('warn', 'an unclear Discord post from before this start is not looked up; it counts as not posted')
+    if (replyTo === undefined) {
+      ctx.log('warn', 'an unclear Discord post was looked up without what it answered; it counts as not posted')
       return null
     }
-    const replyTo = this.replyOf.get(postId) ?? null
     const channel = this.channelOf(conversation)
+    const answered = replyTo === null ? null : this.messageIn(channel, replyTo)
     let after = snowflakeAt(since - CLOCK_SKEW_MS)
     for (let p = 0; p < LOOKUP_PAGES; p++) {
       const page = ascending(await this.hub.rest.messages(channel, { after, limit: PAGE }))
@@ -205,7 +201,7 @@ export class DiscordFacade implements Adapter {
         const ref = formatRef({ kind: 'message', platform: 'discord', workspaceId: this.workspaceId, conversationId: channel, messageId: raw.id })
         if (ctx.isOwnPost(ref)) continue
         const answers = raw.message_reference?.message_id ?? null
-        if (answers === replyTo) return ref
+        if (answers === answered) return ref
       }
       if (page.length < PAGE) break
       after = page[page.length - 1]!.id
@@ -273,8 +269,9 @@ export class DiscordFacade implements Adapter {
 
   /** What kind of conversation a channel is, or null when it is not one Tsukumo reads here. */
   private async kindOf(channelId: string): Promise<ConversationKind | null> {
-    if (this.workspaceId === DM_WORKSPACE) return 'dm'
     const c = await this.hub.rest.channel(channelId)
+    // `@me` holds DMs to the bot only (6.3): a guild channel named under it is not read.
+    if (this.workspaceId === DM_WORKSPACE) return c.type === DM_TYPE && c.guild_id === undefined ? 'dm' : null
     if (!isReadable(c.type) || (c.guild_id !== undefined && c.guild_id !== this.workspaceId)) return null
     return c.type === PRIVATE_THREAD ? 'private' : 'channel'
   }
@@ -323,12 +320,6 @@ export class DiscordFacade implements Adapter {
   private messageId(oldest: string): string {
     if (/^\d{17,20}$/.test(oldest)) return oldest
     return this.messageRef(oldest).id
-  }
-
-  private rememberPost(postId: string, replyTo: string | null): void {
-    this.replyOf.delete(postId)
-    this.replyOf.set(postId, replyTo)
-    while (this.replyOf.size > REPLY_MEMORY) this.replyOf.delete(this.replyOf.keys().next().value!)
   }
 }
 

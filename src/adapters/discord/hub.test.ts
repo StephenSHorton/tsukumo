@@ -192,6 +192,50 @@ describe('one login per process (6.3)', () => {
     expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `discord:${GUILD_A}`, since: gaveUpAt, why: 'reconnect' }])
   })
 
+  test("the hub's timed retry logs in even when its timer fires before the wall clock reaches the wait (the clock stepped back)", async () => {
+    const k = kit()
+    await budget(k)
+    const ctx = k.ctx()
+    const starting = k.hub.facade(GUILD_A, 'A').start(ctx)
+    await settle()
+    k.sched.advance(START_GIVE_UP_MS)
+    await starting
+    k.gateway.failLogin(new Error('socket hang up'))
+    await settle()
+    // The 1 s timer runs while the wall clock has moved only 995 ms.
+    k.clock.t += 995
+    k.sched.advance(1_000)
+    await settle()
+    expect(k.gateway.connects).toBe(2)
+    // And it carries on after a further failure.
+    k.gateway.failLogin(new Error('socket hang up'))
+    await settle()
+    k.clock.t += 1_990
+    k.sched.advance(2_000)
+    await settle()
+    expect(k.gateway.connects).toBe(3)
+  })
+
+  test('after a 401 on any call, the retry reads the budget as AuthRevoked: disabled, not retried', async () => {
+    const k = kit()
+    await budget(k)
+    const ctx = k.ctx()
+    const starting = k.hub.facade(GUILD_A, 'A').start(ctx)
+    await settle()
+    k.sched.advance(START_GIVE_UP_MS)
+    await starting
+    k.gateway.failLogin(new Error('socket hang up'))
+    await settle()
+    k.api.on('GET', `/channels/${GENERAL}/messages`, () => discordError(401, 0, '401: Unauthorized'))
+    await expect(k.rest.messages(GENERAL, { limit: 1 })).rejects.toBeInstanceOf(AuthRevoked)
+    k.clock.t += 600_000
+    k.sched.advance(600_000)
+    await settle()
+    expect(ctx.of('connection').at(-1)?.state).toBe('disabled')
+    expect(k.gateway.connects).toBe(1)
+    expect(k.api.count('GET', '/gateway/bot')).toBe(1)
+  })
+
   test('a 4014 after start gave up is not retried: disabled with the reason', async () => {
     const k = kit()
     await budget(k)
@@ -223,6 +267,7 @@ describe('after the login', () => {
     await dm.start(ctx.dm)
     k.api.on('GET', `/channels/${GENERAL}`, () => ({ id: GENERAL, type: 0, guild_id: GUILD_A, name: 'general' }))
     k.api.on('GET', `/channels/${GUILD_B_CHANNEL}`, () => ({ id: GUILD_B_CHANNEL, type: 0, guild_id: GUILD_B, name: 'lobby' }))
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
     return { k, ctx }
   }
 

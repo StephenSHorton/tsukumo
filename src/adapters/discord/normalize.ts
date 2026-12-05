@@ -38,6 +38,8 @@ export function toChatMessage(raw: RawMessage, ctx: NormalizeContext): ChatMessa
   const replyTo = replyTarget(raw)
   // 5.2 rule 6: a reply to a message the bot wrote mentions it (v1 parity); classify ignores it when the text is empty.
   if (replyTo !== undefined && raw.referenced_message?.author?.id === ctx.botId && !mentions.includes(ctx.botId)) mentions.push(ctx.botId)
+  // A literal <@bot> or <@!bot> counts too (v1 parity): Discord can leave a ping-suppressed user out of `mentions`.
+  if (!mentions.includes(ctx.botId) && (text.includes(`<@${ctx.botId}>`) || text.includes(`<@!${ctx.botId}>`))) mentions.push(ctx.botId)
   const at = snowflakeTime(raw.id)
   const edited = raw.edited_timestamp ? Date.parse(raw.edited_timestamp) : NaN
   return {

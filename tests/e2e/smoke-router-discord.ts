@@ -55,6 +55,7 @@ api
   .on('GET', `/guilds/${GUILD_A}/channels`, () => [{ id: GENERAL, type: 0, name: 'general', guild_id: GUILD_A, position: 0 }])
   .on('GET', `/guilds/${GUILD_A}/threads/active`, () => ({ threads: [] }))
   .on('GET', `/channels/${GENERAL}`, () => ({ id: GENERAL, type: 0, name: 'general', guild_id: GUILD_A }))
+  .on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
 for (const ch of CHANNELS) {
   api
     .on('GET', `/channels/${ch}/messages`, (c) => page(ch, c.query))

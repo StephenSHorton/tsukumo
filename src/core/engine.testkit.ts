@@ -97,7 +97,7 @@ export function harness(opts: {
   const h: Harness = {
     dir, repo, adapter, clock, events, sleeps, logs, timer: null,
     engine: createEngine({
-      repo, adapters: opts.noAdapter ? [] : [adapter, ...(opts.more ?? [])], retried: opts.retried, now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
+      repo, home: dir, adapters: opts.noAdapter ? [] : [adapter, ...(opts.more ?? [])], retried: opts.retried, now: () => clock.t, log: (level, m) => void logs.push(`${level} ${m}`),
       schedule: (fn, ms) => {
         const entry = { fn, at: clock.t + ms }
         h.timer = entry
