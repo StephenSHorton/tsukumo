@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { DEFAULTS_LINE, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
+import { ARGUMENT_HINT, DEFAULTS_LINE, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
 import { pointedCopy } from '../hooks/copy'
 import { holdsFile } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
@@ -131,6 +131,7 @@ function world(on: On, setup: Setup = {}) {
   const files = Object.fromEntries(Object.entries(setup.files ?? { [`${HOME}/.tsukumo/state.db`]: '' }).map(([path, text]) => [fsKey(path), text]))
   const argvs: string[][] = []
   const spawns: Array<{ argv: readonly string[]; env?: Record<string, string>; cwd?: string }> = []
+  const commands: Array<{ name: string; argumentHint?: string }> = []
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, setup.env ?? { HOME, ...(setup.tsukumoHome && { TSUKUMO_HOME: setup.tsukumoHome }) })
   on('session.id', () => ({ value: setup.session?.() ?? SESSION }))
@@ -150,7 +151,7 @@ function world(on: On, setup: Setup = {}) {
     return { value: files[fsKey(e.path)] } as never
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('command.register', (_, e) => { commands.push(e); return { value: { command: e.name } } })
   on('tool.register', (_, e) => ({ value: { tool: `mcp__tsukumo__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_PLUGIN_ROOT: setup.pluginRoot ?? '/plugin' } }))
@@ -185,7 +186,7 @@ function world(on: On, setup: Setup = {}) {
     return { value: { code: setup.attach?.code ?? 0, signal: null } } as never
   })
   const ops = (name: string) => requests.filter(r => r.op === name)
-  return { requests, toasts, invalidated, aborted, argvs, spawns, clock, ops }
+  return { requests, toasts, invalidated, aborted, argvs, spawns, commands, clock, ops }
 }
 
 function defaultAnswer(req: Request): OpResult {
@@ -305,6 +306,15 @@ describe('pure parts', () => {
     expect(JSON.parse(drafts)[0]).toMatchObject({ delivery: 'placed', state: 'placed' })
   })
 
+  test('the typeahead hint names only subcommands that parse', () => {
+    const words = ARGUMENT_HINT.replace(/^\[|\]$/g, '').split('|').map(w => w.trim())
+    for (const w of words) {
+      const args = w === 'off' ? 'assistant off' : w === 'set' ? 'set catchupHours 24' : w
+      expect([args, parseCommand(args).verb]).not.toEqual([args, 'usage'])
+    }
+    for (const sub of ['status', 'assistant here', 'policy', 'setup']) expect(ARGUMENT_HINT).toContain(sub)
+  })
+
   test('commands parse; send and discard are gone and say drafts are sent from Slack (U11)', () => {
     for (const args of ['send d_1  Sure,\nafter lunch', 'discard d_1']) {
       expect(parseCommand(args)).toEqual({ verb: 'usage', why: expect.stringContaining('in your Slack message box') })
@@ -384,6 +394,12 @@ describe('the assistant link', () => {
     await start($, ASSISTANT_DIR)
     await w.clock.advance(10 * 60_000)
     expect(w.spawns).toHaveLength(1)
+  })
+
+  test('/tsukumo registers with its subcommands as the typeahead hint', async ($, on) => {
+    const w = world(on, { socket: () => QUIET })
+    await start($)
+    expect(w.commands).toEqual([expect.objectContaining({ name: 'tsukumo', argumentHint: ARGUMENT_HINT })])
   })
 
   test('a router too old to name the holder: the folder session tries again once nobody is attached, as before', async ($, on) => {

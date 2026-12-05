@@ -10,7 +10,7 @@ import type {
   DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterStatus, RouterToAssistant, TurnOrigin, TurnRecord,
 } from '../types'
 import {
-  type Command, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
+  ARGUMENT_HINT, type Command, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { pointedCopy } from './copy'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
@@ -975,7 +975,7 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
 
 async function begin($: EngineInterface, cwd: string) {
   sessionCwd = cwd
-  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your chat assistant for Slack and Discord, its inbox and Slack drafts (status, assistant, policy, drafts…)' })
+  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your chat assistant for Slack and Discord, its inbox and Slack drafts', argumentHint: ARGUMENT_HINT })
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
   $.clock.every(WATCHDOG_EVERY_MS, () => void watch($))
   const isAssistant = await registerSession($)

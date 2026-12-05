@@ -34,6 +34,9 @@ export const USAGE = [
   '/tsukumo setup                             how to connect Slack or Discord',
 ].join('\n')
 
+/** Drawn dim after `/tsukumo` in the typeahead: the API completes no subcommands, so this is how they are found. */
+export const ARGUMENT_HINT = '[status | assistant here|off | pause | resume | policy | drafts | set | setup]'
+
 export const SETTING_KEYS: readonly string[] = ['catchupHours', 'draftStaleHours', 'slack.workingReaction', 'notifyToSelfDm', 'sdkPostsAsPerson']
 const TIERS: readonly Tier[] = ['auto', 'draft', 'notify', 'ignore']
 const SCOPES: readonly ScopeKind[] = ['sender', 'conversation', 'kind', 'default']
