@@ -63,38 +63,30 @@ export function createClient(): ClientLike {
   }) as unknown as ClientLike
 }
 
+/**
+ * A fresh Client per login: discord.js destroys its Client when a login fails,
+ * so a retry (after the hub's budget check) never reuses that one.
+ */
 export class DiscordJsGateway implements GatewayLike {
   private dispatch: (t: string, d: unknown) => void = () => {}
   private state: (s: GatewayState) => void = () => {}
+  private client: ClientLike | null = null
   private readies = 0
   private up = false
   private closed = false
 
-  constructor(private readonly token: string, private readonly client: ClientLike, log: GatewayLog) {
-    client.on(Events.Raw, (packet: { t?: string | null; d?: unknown }) => {
-      if (typeof packet?.t !== 'string') return
-      if (packet.t === 'READY' && ++this.readies > 1) this.state({ state: 'reidentified' })
-      else if (packet.t === 'RESUMED') this.state({ state: 'resumed' })
-      this.dispatch(packet.t, packet.d)
-    })
-    client.on(Events.ShardReconnecting, () => {
-      if (this.up && !this.closed) this.state({ state: 'down', detail: 'Discord connection lost; reconnecting' })
-    })
-    client.on(Events.ShardDisconnect, (ev: { code?: number }) => {
-      if (!this.up || this.closed) return
-      this.closed = true
-      const code = ev?.code ?? 0
-      this.state({ state: 'closed', error: closeError(code) ?? new Unknown(`the Discord gateway closed (${code}) and will not reconnect`) })
-    })
-    // An 'error' with no listener would throw out of the emitter.
-    client.on(Events.Error, (err: Error) => log('discord client error', { error: err?.message }))
-    client.on(Events.ShardError, (err: Error) => log('discord gateway error', { error: err?.message }))
-  }
+  constructor(private readonly token: string, private readonly makeClient: () => ClientLike, private readonly log: GatewayLog) {}
 
   async connect(): Promise<void> {
+    if (this.closed) throw new Invalid('the Discord gateway was destroyed')
+    const client = this.makeClient()
+    this.client = client
+    this.readies = 0
+    this.listen(client)
     try {
-      await this.client.login(this.token)
+      await client.login(this.token)
     } catch (err) {
+      if (this.client === client) this.client = null
       throw loginError(err)
     }
     this.up = true
@@ -110,8 +102,32 @@ export class DiscordJsGateway implements GatewayLike {
 
   async destroy(): Promise<void> {
     this.closed = true
-    await this.client.destroy()
+    const client = this.client
+    this.client = null
+    await client?.destroy()
+  }
+
+  private listen(client: ClientLike): void {
+    const current = (): boolean => this.client === client && !this.closed
+    client.on(Events.Raw, (packet: { t?: string | null; d?: unknown }) => {
+      if (!current() || typeof packet?.t !== 'string') return
+      if (packet.t === 'READY' && ++this.readies > 1) this.state({ state: 'reidentified' })
+      else if (packet.t === 'RESUMED') this.state({ state: 'resumed' })
+      this.dispatch(packet.t, packet.d)
+    })
+    client.on(Events.ShardReconnecting, () => {
+      if (this.up && current()) this.state({ state: 'down', detail: 'Discord connection lost; reconnecting' })
+    })
+    client.on(Events.ShardDisconnect, (ev: { code?: number }) => {
+      if (!this.up || !current()) return
+      this.closed = true
+      const code = ev?.code ?? 0
+      this.state({ state: 'closed', error: closeError(code) ?? new Unknown(`the Discord gateway closed (${code}) and will not reconnect`) })
+    })
+    // An 'error' with no listener would throw out of the emitter.
+    client.on(Events.Error, (err: Error) => this.log('discord client error', { error: err?.message }))
+    client.on(Events.ShardError, (err: Error) => this.log('discord gateway error', { error: err?.message }))
   }
 }
 
-export const discordJsGateway: GatewayFactory = (token, log) => new DiscordJsGateway(token, createClient(), log)
+export const discordJsGateway: GatewayFactory = (token, log) => new DiscordJsGateway(token, createClient, log)

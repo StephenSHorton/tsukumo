@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Invalid, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapter.ts'
 import { settle } from '../../../tests/fixtures/fakes-common.ts'
 import {
-  ALICE, BOT_ID, DM_CHANNEL, FakeGateway, GENERAL, GUILD_A, NEWS, PRIVATE_THREAD, THREAD, discordError, fixture, hubKit, idAt, rateLimited,
+  ALICE, BOT_ID, DM_CHANNEL, FakeGateway, GENERAL, GUILD_A, NEWS, PRIVATE_THREAD, THREAD, discordError, fixture, hubKit, idAt, reply,
   type ApiCall,
 } from '../../../tests/fixtures/discord/fakes.ts'
 import { ALLOWED_MENTIONS, MAX_FILE_BYTES } from './adapter.ts'
@@ -124,7 +124,8 @@ describe('post (6.3 Posting, Dedupe)', () => {
 
   test('a 429 on POST is RateLimited, sent once', async () => {
     const { k, f } = await started()
-    k.api.on('POST', POSTS, () => rateLimited(2.5))
+    const limited = await fixture('rate-limited-429')
+    k.api.on('POST', POSTS, () => reply(429, limited, { 'retry-after': '3', 'x-ratelimit-scope': 'user' }))
     const err = await f.post({ conversation: CONV, text: 'x', postId: 'p9' }).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(RateLimited)
     expect((err as RateLimited).retryAfterMs).toBeGreaterThanOrEqual(2_500)
@@ -287,7 +288,8 @@ describe('reads', () => {
     const { k, f } = await started()
     const mention = await fixture('mention')
     k.api.on('GET', `${POSTS}/${SOURCE}`, () => mention)
-    k.api.on('GET', `${POSTS}/1300000000000000999`, () => discordError(404, 10008, 'Unknown Message'))
+    const unknown = await fixture('unknown-message-10008')
+    k.api.on('GET', `${POSTS}/1300000000000000999`, () => reply(404, unknown))
     expect((await f.getMessage(SOURCE_REF))?.authorId).toBe(ALICE)
     expect(await f.getMessage(`${CONV}/1300000000000000999`)).toBeNull()
   })

@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
-import { Events } from 'discord.js'
+import { Events, GatewayIntentBits } from 'discord.js'
+import { fixture } from '../../../tests/fixtures/discord/fakes.ts'
 import { AuthRevoked, Invalid, TransientBeforeSend, Unknown } from '../adapter.ts'
-import { DiscordJsGateway, INTENT_HINT, closeError, loginError, type ClientLike, type GatewayState } from './gateway.ts'
+import { DiscordJsGateway, INTENT_HINT, closeError, createClient, discordJsGateway, loginError, type ClientLike, type GatewayState } from './gateway.ts'
 
 class FakeClient extends EventEmitter implements ClientLike {
   logins: string[] = []
@@ -21,13 +22,14 @@ class FakeClient extends EventEmitter implements ClientLike {
 }
 
 function kit() {
-  const client = new FakeClient()
+  const clients: FakeClient[] = []
+  let client = new FakeClient()
   const states: GatewayState[] = []
   const dispatched: string[] = []
-  const gw = new DiscordJsGateway('tok', client, () => {})
+  const gw = new DiscordJsGateway('tok', () => (clients.push(client), client), () => {})
   gw.onState((s) => void states.push(s))
   gw.onDispatch((t) => void dispatched.push(t))
-  return { client, gw, states, dispatched }
+  return { get client() { return client }, next: () => void (client = new FakeClient()), clients, gw, states, dispatched }
 }
 
 describe('closeError / loginError (6.3 Permanent failures)', () => {
@@ -61,7 +63,23 @@ describe('DiscordJsGateway', () => {
     expect(dispatched).toEqual(['READY', 'MESSAGE_CREATE'])
   })
 
-  test('a failed login throws the typed error', async () => {
+  test('a failed login throws the typed error; the next login uses a fresh Client (discord.js destroyed the old one)', async () => {
+    const k = kit()
+    k.client.answer = async () => {
+      throw new Error('socket hang up')
+    }
+    await expect(k.gw.connect()).rejects.toBeInstanceOf(Unknown)
+    const old = k.client
+    k.next()
+    await k.gw.connect()
+    expect(k.clients).toEqual([old, k.client])
+    expect(k.client.logins).toEqual(['tok'])
+    // The old Client's events are not heard any more.
+    old.emit(Events.Raw, { t: 'MESSAGE_CREATE', d: {} })
+    expect(k.dispatched).toEqual([])
+  })
+
+  test('an intents refusal is Invalid', async () => {
     const { client, gw } = kit()
     client.answer = async () => {
       throw new Error('Used disallowed intents')
@@ -71,7 +89,8 @@ describe('DiscordJsGateway', () => {
 
   test('a drop is down; RESUMED is resumed; a later READY is a new session (reidentified)', async () => {
     const { client, gw, states } = kit()
-    client.raw('READY')
+    const ready = await fixture('ready')
+    client.answer = async () => (client.raw('READY', ready), 'tok')
     await gw.connect()
     client.emit(Events.ShardReconnecting, 0)
     client.raw('RESUMED')
@@ -91,8 +110,9 @@ describe('DiscordJsGateway', () => {
     expect((states[0] as { error: Error }).error).toBeInstanceOf(AuthRevoked)
   })
 
-  test('client errors are listened to (an unheard error event would throw)', () => {
-    const { client } = kit()
+  test('client errors are listened to (an unheard error event would throw)', async () => {
+    const { client, gw } = kit()
+    await gw.connect()
     expect(() => client.emit(Events.Error, new Error('boom'))).not.toThrow()
     expect(() => client.emit(Events.ShardError, new Error('boom'), 0)).not.toThrow()
   })
@@ -104,5 +124,17 @@ describe('DiscordJsGateway', () => {
     client.emit(Events.ShardReconnecting, 0)
     expect(client.destroyed).toBe(1)
     expect(states).toEqual([])
+  })
+})
+
+describe('the production Client', () => {
+  test('builds with the v1 intents and partials and is destroyed again, with no login', async () => {
+    const client = createClient() as unknown as { options: { intents: { bitfield: number }; partials: number[] } } & ClientLike
+    const { Guilds, GuildMessages, MessageContent, DirectMessages } = GatewayIntentBits
+    expect(client.options.intents.bitfield).toBe(Guilds | GuildMessages | MessageContent | DirectMessages)
+    expect(client.options.partials.length).toBe(2)
+    await client.destroy()
+    // The factory itself makes no Client until a login.
+    await discordJsGateway('tok', () => {}).destroy()
   })
 })

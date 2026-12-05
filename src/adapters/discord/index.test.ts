@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { Invalid } from '../adapter.ts'
-import { FAKE_TOKEN, FakeDiscordApi, FakeGateway, GUILD_A, GUILD_B, BOT_ID, fixture } from '../../../tests/fixtures/discord/fakes.ts'
+import { AuthRevoked, Invalid, Unknown } from '../adapter.ts'
+import { FAKE_TOKEN, FakeDiscordApi, FakeGateway, GUILD_A, GUILD_B, BOT_ID, discordError, fixture } from '../../../tests/fixtures/discord/fakes.ts'
 import type { GatewayFactory } from './gateway.ts'
 import { loadDiscord } from './index.ts'
 
@@ -62,5 +62,26 @@ describe('loadDiscord (6.3 Architecture)', () => {
   test('a token that is not a bot\'s is refused', async () => {
     const a = await api({ id: '300000000000000500', username: 'person' })
     await expect(loadDiscord(FAKE_TOKEN, deps(a, () => new FakeGateway()).deps)).rejects.toBeInstanceOf(Invalid)
+  })
+
+  test('a transient failure at start-up is waited out (the network may not be up at logon)', async () => {
+    const a = await api()
+    const me = await fixture('users-me')
+    let n = 0
+    a.on('GET', '/users/@me', () => (++n <= 3 ? discordError(502, 0) : me))
+    const { adapters } = await loadDiscord(FAKE_TOKEN, deps(a, () => new FakeGateway()).deps)
+    expect(n).toBe(4)
+    expect(adapters).toHaveLength(3)
+  })
+
+  test('until the start-up signal ends; a refused token is not asked again', async () => {
+    const a = await api()
+    a.on('GET', '/users/@me', () => discordError(502, 0))
+    const d = deps(a, () => new FakeGateway()).deps
+    await expect(loadDiscord(FAKE_TOKEN, { ...d, signal: AbortSignal.abort() })).rejects.toBeInstanceOf(Unknown)
+    a.on('GET', '/users/@me', () => discordError(401, 0, '401: Unauthorized'))
+    const before = a.count('GET', '/users/@me')
+    await expect(loadDiscord(FAKE_TOKEN, d)).rejects.toBeInstanceOf(AuthRevoked)
+    expect(a.count('GET', '/users/@me') - before).toBe(1)
   })
 })

@@ -58,12 +58,6 @@ export function discordError(status: number, code: number, message = 'error'): R
   return reply(status, { message, code })
 }
 
-export function rateLimited(retryAfterS = 2.5): Reply {
-  return reply(429, { message: 'You are being rate limited.', retry_after: retryAfterS, global: false }, {
-    'retry-after': String(Math.ceil(retryAfterS)), 'x-ratelimit-scope': 'user',
-  })
-}
-
 export class FakeDiscordApi {
   readonly calls: ApiCall[] = []
   /** Calls no route answered: a test that sees any has hit an unexpected endpoint. */
