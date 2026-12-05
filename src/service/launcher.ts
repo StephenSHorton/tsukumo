@@ -5,10 +5,11 @@
 // running: from the copy app\current.json names, hidden, with an explicit env,
 // started again after any exit at most once per 10 s. Effects are injected.
 
-import { closeSync, existsSync, openSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { parseArgs } from 'node:util'
-import { currentSid, profileHome, systemRoot } from '../platform/windows.ts'
+import { currentSid, POWERSHELL, profileHome, runSystem, systemRoot, type Runner } from '../platform/windows.ts'
+import { parseHolder, pidExists, type LockHolder } from '../router/singleton.ts'
 import { appPaths, readPointer, type Pointer } from './app.ts'
 
 /** launchd's ThrottleInterval (4.6): at most one start per this long. */
@@ -36,9 +37,56 @@ export function routerCommand(c: LauncherConfig, p: Pointer): RouterCommand {
   return { argv: [p.bun, '--no-env-file', join(c.home, 'app', p.sha, 'src', 'router', 'main.ts'), '--service'], env, cwd: c.home }
 }
 
+/**
+ * launcher.hold (4.6): `{pid, startedAt}` of the process that stopped the
+ * service. It stands only while that process runs: every stop that finishes
+ * ends in install or uninstall, which remove it, so a hold whose writer is gone
+ * (a deploy that died between stop and install, or an empty hold of an older
+ * build) is left over and must not keep the service down at the next logon or
+ * /Run. It is ignored, never removed: removing it could race a new stop.
+ */
+export function holdStands(raw: string | null, isWriter: (writer: LockHolder) => boolean): boolean {
+  const writer = parseHolder(raw)
+  return writer !== null && isWriter(writer)
+}
+
+/** 4.3 Process identity on Windows: the pid exists and its process started no later than it wrote the hold. */
+export function writerRuns(writer: LockHolder, fx: { pidExists: (pid: number) => boolean; created: (pid: number) => number | null }): boolean {
+  if (!fx.pidExists(writer.pid)) return false
+  const created = fx.created(writer.pid)
+  return created !== null && created <= writer.startedAt
+}
+
+/**
+ * When a process started (Win32_Process), or null. Only the time: a deploy run
+ * elevated hides its command line from the launcher, never its start.
+ */
+export function processCreated(pid: number, run: Runner = runSystem): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  const script = `$ProgressPreference='SilentlyContinue'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') }`
+  const r = run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env: { SystemRoot: systemRoot() }, timeoutMs: 15_000 })
+  const when = r.stdout.replace(/^﻿/, '').trim()
+  const created = Date.parse(when)
+  return r.code === 0 && /(?:Z|[+-]00:00)$/.test(when) && Number.isFinite(created) ? created : null
+}
+
+/** The launcher's `held`: whether the hold stands; a left-over hold is noted once and ignored. */
+export function holdCheck(read: () => string | null, isWriter: (writer: LockHolder) => boolean, note: (text: string) => void): () => boolean {
+  let noted = false
+  return () => {
+    const raw = read()
+    const stands = holdStands(raw, isWriter)
+    if (raw !== null && !stands && !noted) {
+      noted = true
+      note('launcher: launcher.hold was left by a stop whose process is gone; ignoring it')
+    }
+    return stands
+  }
+}
+
 export interface LauncherEffects {
   readPointer: () => Pointer | null
-  /** The service is stopped (launcher.hold, written by stop): start nothing, and end. */
+  /** The service is stopped (launcher.hold, written by stop, standing while its writer runs): start nothing, and end. */
   held: () => boolean
   /** Starts the router hidden, stderr to router.err.log; resolves with its exit code. */
   run: (cmd: RouterCommand) => Promise<number>
@@ -112,7 +160,7 @@ async function superviseLive(home: string, tokenStore: string | undefined, errLo
   const config: LauncherConfig = { home, userHome: profileHome(currentSid()), systemRoot: systemRoot(), ...(tokenStore ? { tokenStore } : {}) }
   await supervise(config, {
     readPointer: () => readPointer(home),
-    held: () => existsSync(paths.launcherHold),
+    held: holdCheck(() => readOrNull(paths.launcherHold), (writer) => writerRuns(writer, { pidExists, created: (pid) => processCreated(pid) }), note),
     async run(cmd) {
       const err = openSync(errLog, 'a')
       try {
@@ -129,6 +177,14 @@ async function superviseLive(home: string, tokenStore: string | undefined, errLo
     sleep: (ms) => Bun.sleep(ms),
     note,
   })
+}
+
+function readOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    return null
+  }
 }
 
 if (import.meta.main) await main()

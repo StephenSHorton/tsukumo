@@ -4,7 +4,7 @@
 // the router running, and this file only registers, starts and stops it.
 // Every schtasks.exe call is injected: tests never reach Task Scheduler.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { currentSid, systemRoot } from '../platform/windows.ts'
 import { parseHolder, pidExists as realPidExists, winProcess, type LockHolder } from '../router/singleton.ts'
@@ -151,6 +151,8 @@ export interface WinschedEffects {
   askStop?: () => Promise<void>
   /** Whether a pid is the launcher that wrote launcher.pid, not a reuse of its number. */
   isLauncher?: (holder: LockHolder) => boolean
+  /** This process as launcher.hold names it; the hold stands only while it runs (launcher.ts holdStands). */
+  self?: () => LockHolder
 }
 
 /** 4.3 Process identity on Windows, for the launcher: its program, started no later than it wrote its pid. */
@@ -214,12 +216,13 @@ export function winschedBackend(fx: WinschedEffects): ServiceBackend {
     },
     /**
      * `bootout` and wait (4.6). /End ends the launcher, and with it (its job)
-     * the router, hard: so first the hold, which keeps the launcher from
-     * starting another, and POST /stop, the graceful stop, waited for; then
-     * /End. Every pid must go; what is left at the deadline gets one hard kill.
+     * the router, hard: so first the hold, which keeps the launcher (and a
+     * client's /Run) from starting another while this process runs, and POST
+     * /stop, the graceful stop, waited for; then /End. Every pid must go; what
+     * is left at the deadline gets one hard kill.
      */
     async stop(w: ServiceWaits = {}) {
-      writeFileSync(app.launcherHold, '')
+      writeAtomic(app.launcherHold, JSON.stringify((fx.self ?? (() => ({ pid: process.pid, startedAt: Date.now() })))()))
       const pids = new Set<number>()
       const running = launcher()
       if (running !== null) pids.add(running)

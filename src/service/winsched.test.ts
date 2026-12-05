@@ -150,6 +150,7 @@ function world(over: Partial<WinschedEffects> = {}) {
       if (w.router && !w.stubborn.has(w.router.pid)) w.alive.delete(w.router.pid)
     },
     isLauncher: () => w.launcherIs,
+    self: () => ({ pid: 4242, startedAt: 7 }),
     ...over,
   }
   return { w, b: winschedBackend(fx), home }
@@ -216,9 +217,18 @@ describe('the scheduled task as the service (4.6)', () => {
     expect(w.stops).toBe(1)
     expect(w.alive.size).toBe(0)
     expect(w.kills).toEqual([])
-    expect(existsSync(appPaths(home).launcherHold)).toBe(true)
+    expect(JSON.parse(readFileSync(appPaths(home).launcherHold, 'utf8'))).toEqual({ pid: 4242, startedAt: 7 })
     await b.install()
     expect(existsSync(appPaths(home).launcherHold)).toBe(false)
+  })
+
+  test('the hold names this process by default, so the launcher honours it only while the stop runs', async () => {
+    const { b, home } = world({ self: undefined })
+    const before = Date.now()
+    await b.stop({ deadlineMs: 1_000, pollMs: 100 })
+    const writer = JSON.parse(readFileSync(appPaths(home).launcherHold, 'utf8')) as { pid: number; startedAt: number }
+    expect(writer.pid).toBe(process.pid)
+    expect(writer.startedAt).toBeGreaterThanOrEqual(before)
   })
 
   test('stop: what will not go by the deadline gets one hard kill; an on-demand router is not the service\'s to stop', async () => {

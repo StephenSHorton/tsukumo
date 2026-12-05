@@ -12,6 +12,7 @@ import type {
 import {
   type Command, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
 } from './commands'
+import { pointedCopy } from './copy'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
 import { assistantFiles, expandHome, holdsFile, roleFile, samePlace } from './instructions'
 import { parseEvent, parseOpResult, takeLines } from './lines'
@@ -116,12 +117,18 @@ async function onWindows($: EngineInterface): Promise<boolean> {
 /** The copy call.ts and attach.ts run from: the option, else the deployed one (10.4), else a checkout. */
 async function copyDir($: EngineInterface, home: string): Promise<string> {
   if (options.tsukumoDir) return expandHome(String(options.tsukumoDir), home)
-  const deployed = `${await tsukumoHome($, home)}/app/current`
-  if (await isCopy($, deployed)) return deployed
+  const deployed = await deployedCopy($, home)
+  if (deployed !== null && (await isCopy($, deployed))) return deployed
   // Loaded in place from a checkout (a directory marketplace, --plugin-dir): the plugin's parent is that checkout.
   const checkout = String((await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT ?? '').replace(/[\\/][^\\/]+[\\/]?$/, '')
   if (checkout && (await isCopy($, checkout))) return checkout
   return expandHome('~/projects/tsukumo', home)
+}
+
+/** `<home>/app/current`; on Windows the copy `app\current.json` names, as every other reader of ours does (10.4 The pointer). */
+async function deployedCopy($: EngineInterface, home: string): Promise<string | null> {
+  const base = await tsukumoHome($, home)
+  return (await onWindows($)) ? pointedCopy(base, await readOrNull($, `${base}/app/current.json`)) : `${base}/app/current`
 }
 
 async function tsukumoHome($: EngineInterface, home: string): Promise<string> {

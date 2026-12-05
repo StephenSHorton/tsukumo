@@ -257,9 +257,6 @@ export async function runChatRouter(o: {
   return router
 }
 
-/** The earlier name, kept while router/main.test.ts (Step 3, T1) still imports it. */
-export const runSlackRouter = runChatRouter
-
 async function main(): Promise<void> {
   const home = tsukumoHome()
   const service = process.argv.includes('--service')

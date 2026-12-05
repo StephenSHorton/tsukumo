@@ -44,7 +44,10 @@ export interface ServiceBackend {
   isRunning(): Promise<boolean>
   /** Loads the written definition and starts it, retried while the system still lets go of the old one. Throws when it never takes. */
   install(waits?: ServiceWaits): Promise<void>
-  /** Stops it and waits until it is gone; nothing starts it again until `install` or the next login. Throws when it will not go. */
+  /**
+   * Stops it and waits until it is gone; nothing starts it again until `install` or the next login, and on Windows
+   * only while the stopping process runs (launcher.hold, 4.6): after that a `/Run` starts it too. Throws when it will not go.
+   */
   stop(waits?: ServiceWaits): Promise<void>
   /** Removes the definition and the registration: nothing starts at the next login. Does not stop a running one. */
   uninstall(): Promise<void>
