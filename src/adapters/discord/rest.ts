@@ -97,6 +97,8 @@ export const TOP_LEVEL_TYPES: ReadonlySet<number> = new Set([0, 5])
 /** Announcement (10), public (11) and private (12) threads. */
 export const THREAD_TYPES: ReadonlySet<number> = new Set([10, 11, 12])
 export const PRIVATE_THREAD = 12
+/** A DM with the bot (1); the only kind the `@me` facade reads. */
+export const DM_TYPE = 1
 
 export function isReadable(type: number): boolean {
   return TOP_LEVEL_TYPES.has(type) || THREAD_TYPES.has(type)

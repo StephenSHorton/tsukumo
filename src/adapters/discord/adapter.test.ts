@@ -307,6 +307,36 @@ describe('reads', () => {
     expect(got).toEqual([[BOT_ID]])
   })
 
+  test('@me reads DM channels only: a guild channel named under it is NotInConversation before any message read (6.3)', async () => {
+    const { k, f } = await started('@me')
+    const dmMessage = { id: '1300000000000000301', type: 0, channel_id: DM_CHANNEL, author: { id: ALICE, username: 'alice' }, content: 'hi' }
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
+    k.api.on('GET', `/channels/${DM_CHANNEL}/messages`, () => [dmMessage])
+    const voice = '300000000000000102'
+    k.api.on('GET', `/channels/${voice}`, () => ({ id: voice, type: 2, guild_id: GUILD_A }))
+    for (const channel of [GENERAL, voice]) {
+      const conv = `discord:@me/${channel}`
+      await expect((async () => {
+        for await (const _ of f.history(conv, { limit: 5 })) void _
+      })()).rejects.toBeInstanceOf(NotInConversation)
+      await expect(f.getMessage(`${conv}/1300000000000000100`)).rejects.toBeInstanceOf(NotInConversation)
+      expect(k.api.calls.filter((c) => c.path.startsWith(`/channels/${channel}/messages`))).toEqual([])
+    }
+    const got = []
+    for await (const m of f.history(`discord:@me/${DM_CHANNEL}`, { limit: 5 })) got.push([m.conversation, m.conversationKind])
+    expect(got).toEqual([[`discord:@me/${DM_CHANNEL}`, 'dm']])
+  })
+
+  test('@me drops a live message in a guild channel; a DM goes through', async () => {
+    const { k, ctx } = await started('@me')
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
+    const base = { type: 0, author: { id: ALICE, username: 'alice' }, content: 'hi' }
+    const facade = k.hub.facade('@me', 'Direct messages')
+    await facade.onDispatch('MESSAGE_CREATE', { ...base, id: '1300000000000000302', channel_id: GENERAL })
+    await facade.onDispatch('MESSAGE_CREATE', { ...base, id: '1300000000000000303', channel_id: DM_CHANNEL })
+    expect(ctx.of('message').map((e) => e.msg.conversation)).toEqual([`discord:@me/${DM_CHANNEL}`])
+  })
+
   test('replies yields nothing (no message is a thread root)', async () => {
     const { f } = await started()
     const got = []

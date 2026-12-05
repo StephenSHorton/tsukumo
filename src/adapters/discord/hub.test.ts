@@ -267,6 +267,7 @@ describe('after the login', () => {
     await dm.start(ctx.dm)
     k.api.on('GET', `/channels/${GENERAL}`, () => ({ id: GENERAL, type: 0, guild_id: GUILD_A, name: 'general' }))
     k.api.on('GET', `/channels/${GUILD_B_CHANNEL}`, () => ({ id: GUILD_B_CHANNEL, type: 0, guild_id: GUILD_B, name: 'lobby' }))
+    k.api.on('GET', `/channels/${DM_CHANNEL}`, () => ({ id: DM_CHANNEL, type: 1 }))
     return { k, ctx }
   }
 

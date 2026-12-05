@@ -10,7 +10,7 @@ import { Invalid, NotInConversation, Unknown, type Adapter, type AdapterContext,
 import type { DiscordHub } from './hub.ts'
 import { toPlain } from './markup.ts'
 import { eventIds, toChatMessage } from './normalize.ts'
-import { PRIVATE_THREAD, THREAD_TYPES, isReadable, snowflakeAt, snowflakeTime, type RawChannel, type RawFile, type RawMessage } from './rest.ts'
+import { DM_TYPE, PRIVATE_THREAD, THREAD_TYPES, isReadable, snowflakeAt, snowflakeTime, type RawChannel, type RawFile, type RawMessage } from './rest.ts'
 import { TypingLoops } from './typing.ts'
 
 export const DISCORD_MAX_POST_CHARS = 2_000
@@ -273,8 +273,9 @@ export class DiscordFacade implements Adapter {
 
   /** What kind of conversation a channel is, or null when it is not one Tsukumo reads here. */
   private async kindOf(channelId: string): Promise<ConversationKind | null> {
-    if (this.workspaceId === DM_WORKSPACE) return 'dm'
     const c = await this.hub.rest.channel(channelId)
+    // `@me` holds DMs to the bot only (6.3): a guild channel named under it is not read.
+    if (this.workspaceId === DM_WORKSPACE) return c.type === DM_TYPE && c.guild_id === undefined ? 'dm' : null
     if (!isReadable(c.type) || (c.guild_id !== undefined && c.guild_id !== this.workspaceId)) return null
     return c.type === PRIVATE_THREAD ? 'private' : 'channel'
   }
