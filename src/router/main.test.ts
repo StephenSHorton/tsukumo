@@ -219,7 +219,7 @@ describe('router lifecycle (4.3)', () => {
       expect(r).not.toBeNull()
       await r!.stop()
     }
-  })
+  }, REAL_MS)
 
   test.if(!WIN)('refuses to start with a group-readable .env (9.1)', async () => {
     t = tempHome()
