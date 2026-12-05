@@ -1,0 +1,27 @@
+{
+  "id": "1300000000000000104",
+  "type": 21,
+  "channel_id": "300000000000000110",
+  "guild_id": "300000000000000010",
+  "author": {
+    "id": "300000000000000500",
+    "username": "alice",
+    "global_name": "Alice A"
+  },
+  "content": "",
+  "timestamp": "2026-12-01T10:04:00.000000+00:00",
+  "mentions": [],
+  "message_reference": {
+    "type": 0,
+    "message_id": "1300000000000000090",
+    "channel_id": "300000000000000100"
+  },
+  "referenced_message": {
+    "author": {
+      "id": "300000000000000001",
+      "username": "tsukumo",
+      "bot": true
+    }
+  },
+  "attachments": []
+}

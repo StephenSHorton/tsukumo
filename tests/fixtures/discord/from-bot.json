@@ -1,0 +1,21 @@
+{
+  "id": "1300000000000000103",
+  "type": 0,
+  "channel_id": "300000000000000100",
+  "guild_id": "300000000000000010",
+  "author": {
+    "id": "300000000000000501",
+    "username": "helperbot",
+    "bot": true
+  },
+  "content": "<@300000000000000001> build finished",
+  "timestamp": "2026-12-01T10:03:00.000000+00:00",
+  "mentions": [
+    {
+      "id": "300000000000000001",
+      "username": "tsukumo",
+      "bot": true
+    }
+  ],
+  "attachments": []
+}
