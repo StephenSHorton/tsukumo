@@ -2,7 +2,7 @@
 // (4.6), with schtasks.exe faked. Pure; runs on every platform.
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { POWERSHELL, systemRoot } from '../platform/windows.ts'
 import { tempHome, type TempHome } from '../router/testkit.ts'
@@ -143,6 +143,9 @@ function world(over: Partial<WinschedEffects> = {}) {
     },
     probe: async () => w.router,
     askStop: async () => {
+      // Graceful first: the task is not ended yet, and nothing would start another router.
+      expect(w.calls.some((c) => c[0] === '/End')).toBe(false)
+      expect(existsSync(appPaths(home).launcherHold)).toBe(true)
       w.stops++
       if (w.router && !w.stubborn.has(w.router.pid)) w.alive.delete(w.router.pid)
     },
@@ -203,7 +206,7 @@ describe('the scheduled task as the service (4.6)', () => {
     expect(await b.isRunning()).toBe(false)
   })
 
-  test('stop: /End ends the launcher, POST /stop the service router, and both are waited for; nothing is killed', async () => {
+  test('stop: the hold, then POST /stop to the service router, waited for, then /End for the launcher; nothing is killed; install lifts the hold', async () => {
     const { w, b, home } = world()
     b.write(taskXml({ home, sid: SID }))
     await b.install()
@@ -213,6 +216,9 @@ describe('the scheduled task as the service (4.6)', () => {
     expect(w.stops).toBe(1)
     expect(w.alive.size).toBe(0)
     expect(w.kills).toEqual([])
+    expect(existsSync(appPaths(home).launcherHold)).toBe(true)
+    await b.install()
+    expect(existsSync(appPaths(home).launcherHold)).toBe(false)
   })
 
   test('stop: what will not go by the deadline gets one hard kill; an on-demand router is not the service\'s to stop', async () => {

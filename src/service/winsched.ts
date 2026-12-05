@@ -4,7 +4,7 @@
 // the router running, and this file only registers, starts and stops it.
 // Every schtasks.exe call is injected: tests never reach Task Scheduler.
 
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { currentSid, systemRoot } from '../platform/windows.ts'
 import { parseHolder, pidExists as realPidExists, winProcess, type LockHolder } from '../router/singleton.ts'
@@ -196,6 +196,7 @@ export function winschedBackend(fx: WinschedEffects): ServiceBackend {
     isRunning: async () => launcher() !== null,
     /** `bootstrap` (4.6): /Create from the staged XML, /Change /ENABLE, /Run; retried as a whole. */
     async install(w: ServiceWaits = {}) {
+      rmSync(app.launcherHold, { force: true })
       const until = now() + (w.deadlineMs ?? 10_000)
       for (;;) {
         let failed: { args: string; output: string; code: number } | null = null
@@ -212,22 +213,25 @@ export function winschedBackend(fx: WinschedEffects): ServiceBackend {
       }
     },
     /**
-     * `bootout` and wait (4.6): /End ends the launcher, so nothing restarts the
-     * router; POST /stop stops the service router; then both pids must go. What
-     * is left at the deadline gets one hard kill.
+     * `bootout` and wait (4.6). /End ends the launcher, and with it (its job)
+     * the router, hard: so first the hold, which keeps the launcher from
+     * starting another, and POST /stop, the graceful stop, waited for; then
+     * /End. Every pid must go; what is left at the deadline gets one hard kill.
      */
     async stop(w: ServiceWaits = {}) {
+      writeFileSync(app.launcherHold, '')
       const pids = new Set<number>()
       const running = launcher()
       if (running !== null) pids.add(running)
-      if (await registered()) await fx.schtasks(['/End', '/TN', TASK_NAME])
+      const until = now() + (w.deadlineMs ?? 40_000)
       const router = await fx.probe?.()
       if (router?.service) {
         pids.add(router.pid)
         await fx.askStop?.().catch(() => {})
+        while (pidExists(router.pid) && now() < until) await sleep(w.pollMs ?? 200)
       }
+      if (await registered()) await fx.schtasks(['/End', '/TN', TASK_NAME])
       const alive = (): number[] => [...pids].filter(pidExists)
-      const until = now() + (w.deadlineMs ?? 40_000)
       while (alive().length > 0 && now() < until) await sleep(w.pollMs ?? 200)
       const left = alive()
       if (left.length === 0) return
@@ -241,6 +245,7 @@ export function winschedBackend(fx: WinschedEffects): ServiceBackend {
         if (r.code !== 0) throw new Error(`schtasks /Delete failed: ${r.output || `exit ${r.code}`}`)
       }
       rmSync(staged, { force: true })
+      rmSync(app.launcherHold, { force: true })
     },
     // IgnoreNew: nothing happens while the launcher runs.
     start: () => fx.schtasks(['/Run', '/TN', TASK_NAME]),

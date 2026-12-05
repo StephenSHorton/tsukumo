@@ -5,7 +5,7 @@
 // running: from the copy app\current.json names, hidden, with an explicit env,
 // started again after any exit at most once per 10 s. Effects are injected.
 
-import { closeSync, openSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, writeFileSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { parseArgs } from 'node:util'
 import { currentSid, profileHome, systemRoot } from '../platform/windows.ts'
@@ -38,6 +38,8 @@ export function routerCommand(c: LauncherConfig, p: Pointer): RouterCommand {
 
 export interface LauncherEffects {
   readPointer: () => Pointer | null
+  /** The service is stopped (launcher.hold, written by stop): start nothing, and end. */
+  held: () => boolean
   /** Starts the router hidden, stderr to router.err.log; resolves with its exit code. */
   run: (cmd: RouterCommand) => Promise<number>
   /** Records `{pid, startedAt}` of this launcher (4.6). */
@@ -50,10 +52,14 @@ export interface LauncherEffects {
   signal?: AbortSignal
 }
 
-/** Runs the router for ever: again after any exit, 0 included, never twice within THROTTLE_MS. */
+/** Runs the router for ever: again after any exit, 0 included, never twice within THROTTLE_MS; until the service is stopped. */
 export async function supervise(c: LauncherConfig, fx: LauncherEffects): Promise<void> {
   fx.writePid()
   while (!fx.signal?.aborted) {
+    if (fx.held()) {
+      fx.note('launcher: the service is stopped (launcher.hold); ending')
+      return
+    }
     const started = fx.now()
     // Read at each start, so a deploy or a rollback that rewrote the pointer is followed without a new task.
     const pointer = fx.readPointer()
@@ -85,9 +91,12 @@ async function main(): Promise<void> {
   const config: LauncherConfig = { home, userHome: profileHome(currentSid()), systemRoot: systemRoot(), ...(tokenStore ? { tokenStore } : {}) }
   await supervise(config, {
     readPointer: () => readPointer(home),
+    held: () => existsSync(paths.launcherHold),
     async run(cmd) {
       const err = openSync(errLog, 'a')
       try {
+        // Not detached: Bun puts the child in a kill-on-close job of this process, so /End, which ends
+        // the launcher, ends its router too, as bootout does (4.6). launcher.test.ts pins this.
         const p = Bun.spawn(cmd.argv, { cwd: cmd.cwd, env: cmd.env, stdin: 'ignore', stdout: 'ignore', stderr: err, windowsHide: true })
         return await p.exited
       } finally {

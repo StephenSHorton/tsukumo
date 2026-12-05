@@ -13,7 +13,7 @@ import {
   type Command, draftsText, parseCommand, PLATFORMS, policyText, RULE_KINDS, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
-import { assistantFiles, holdsFile, roleFile } from './instructions'
+import { assistantFiles, expandHome, holdsFile, roleFile, samePlace } from './instructions'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
 import { isSlackLink, noticesOf, openArgv } from './notices'
@@ -100,8 +100,17 @@ function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function expandHome(path: string, home: string): string {
-  return path === '~' || path.startsWith('~/') ? `${home}${path.slice(1)}` : path
+/** The account home: HOME, else USERPROFILE (Windows sets only that). */
+async function accountHome($: EngineInterface): Promise<string> {
+  return (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) || ''
+}
+
+async function onWindows($: EngineInterface): Promise<boolean> {
+  try {
+    return (await $.session.info()).platform === 'windows'
+  } catch {
+    return false
+  }
 }
 
 /** The copy call.ts and attach.ts run from: the option, else the deployed one (10.4), else a checkout. */
@@ -110,7 +119,7 @@ async function copyDir($: EngineInterface, home: string): Promise<string> {
   const deployed = `${await tsukumoHome($, home)}/app/current`
   if (await isCopy($, deployed)) return deployed
   // Loaded in place from a checkout (a directory marketplace, --plugin-dir): the plugin's parent is that checkout.
-  const checkout = String((await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT ?? '').replace(/\/[^/]+\/?$/, '')
+  const checkout = String((await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT ?? '').replace(/[\\/][^\\/]+[\\/]?$/, '')
   if (checkout && (await isCopy($, checkout))) return checkout
   return expandHome('~/projects/tsukumo', home)
 }
@@ -129,10 +138,10 @@ async function isCopy($: EngineInterface, dir: string): Promise<boolean> {
 }
 
 async function paths($: EngineInterface): Promise<{ dir: string; bun: string; assistantDir: string }> {
-  const home = (await $.env.get('HOME')) ?? ''
+  const home = await accountHome($)
   return {
     dir: await copyDir($, home),
-    bun: expandHome(String(options.bunPath || '~/.bun/bin/bun'), home),
+    bun: expandHome(String(options.bunPath || ((await onWindows($)) ? '~\\.bun\\bin\\bun.exe' : '~/.bun/bin/bun')), home),
     assistantDir: expandHome(String(options.assistantDir || '~/.tsukumo/assistant'), home),
   }
 }
@@ -811,9 +820,11 @@ async function attachIfFree($: EngineInterface, status: RouterStatus) {
 }
 
 async function askStatus($: EngineInterface): Promise<RouterStatus | 'down' | 'unknown'> {
-  const base = await tsukumoHome($, (await $.env.get('HOME')) ?? '')
+  const base = await tsukumoHome($, await accountHome($))
+  // Windows has curl, with Unix sockets, in System32 (4.6).
+  const curl = (await onWindows($)) ? `${(await $.env.get('SystemRoot')) || 'C:\\Windows'}\\System32\\curl.exe` : '/usr/bin/curl'
   try {
-    const ran = await $.process.run(['/usr/bin/curl', '-s', '--max-time', '2', '--unix-socket', `${base}/router.sock`, 'http://router/status'], { timeoutMs: 5_000 })
+    const ran = await $.process.run([curl, '-s', '--max-time', '2', '--unix-socket', `${base}/router.sock`, 'http://router/status'], { timeoutMs: 5_000 })
     const answer = readStatus(ran.exitCode, ran.stdout)
     // Never set up here: no router is no trouble.
     return answer === 'down' && !(await $.fs.exists(`${base}/state.db`)) ? 'unknown' : answer
@@ -858,7 +869,7 @@ async function withRoleFile($: EngineInterface, context: PromptContextResult): P
   for (const file of assistantFiles(assistantDir, dir)) {
     const text = await readOrNull($, file)
     if (text === null) continue
-    const added = roleFile(file, text, await tsukumoHome($, (await $.env.get('HOME')) ?? ''))
+    const added = roleFile(file, text, await tsukumoHome($, await accountHome($)))
     return holdsFile(files, added) ? context : { ...context, instructionFiles: [...files, added] }
   }
   debug($, 'no instructions found for the assistant role')
@@ -986,7 +997,7 @@ async function begin($: EngineInterface, cwd: string) {
 }
 
 async function isInAssistantDir($: EngineInterface): Promise<boolean> {
-  return sessionCwd.replace(/\/+$/, '') === (await paths($)).assistantDir.replace(/\/+$/, '')
+  return samePlace(sessionCwd, (await paths($)).assistantDir)
 }
 
 async function onSessionEnd($: EngineInterface, sessionId: string, reason: string) {

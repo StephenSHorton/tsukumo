@@ -24,6 +24,8 @@ export interface AppPaths {
   launcher: string
   /** Windows: `{pid, startedAt}` of the running launcher (4.6). */
   launcherPid: string
+  /** Windows: while present the launcher starts no router (a stopped service, 4.6); install removes it. */
+  launcherHold: string
   deployLock: string
   /** A deploy that has not finished, and what it must be able to go back to (10.4). */
   journal: string
@@ -40,6 +42,7 @@ export function appPaths(home: string): AppPaths {
     pointer: join(app, 'current.json'),
     launcher: join(app, 'launcher.exe'),
     launcherPid: join(home, 'launcher.pid'),
+    launcherHold: join(home, 'launcher.hold'),
     deployLock: join(app, 'deploy.lock'),
     journal: join(app, 'deploying.json'),
     backups: join(home, 'backups'),
