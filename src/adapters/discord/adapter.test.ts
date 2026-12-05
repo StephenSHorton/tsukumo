@@ -522,6 +522,35 @@ describe('live events', () => {
     expect(k.api.count('GET', `/channels/${NEWS}`)).toBe(0)
   })
 
+  test('a message whose channel lookup failed waits, with the later ones of its channel, and is emitted in order once a retry answers; no gap needed', async () => {
+    const { k, ctx } = await started()
+    const mention = await fixture('mention')
+    const DM = '300000000000000199'
+    let down = true
+    k.api.on('GET', `/channels/${DM}`, () => (down ? discordError(503, 0) : { id: DM, type: 0, guild_id: GUILD_A, name: 'later' }))
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000302', channel_id: DM })
+    await settle()
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000303', channel_id: DM })
+    k.gateway.dispatch('MESSAGE_DELETE', { id: '1300000000000000303', channel_id: DM, guild_id: GUILD_A })
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000304', channel_id: DM })
+    await settle()
+    expect(ctx.of('owed').map((e) => e.conversation)).toEqual([`discord:${GUILD_A}/${DM}`])
+    expect(ctx.of('message')).toEqual([])
+    const lookups = k.api.count('GET', `/channels/${DM}`)
+    // Still down: asked again after 1 s, then after 2 s.
+    expect(k.sched.runNext()).toBe(1_000)
+    await settle()
+    expect(k.api.count('GET', `/channels/${DM}`)).toBeGreaterThan(lookups)
+    down = false
+    expect(k.sched.runNext()).toBe(2_000)
+    await settle()
+    expect(ctx.of('message').map((e) => e.msg.ref)).toEqual([`discord:${GUILD_A}/${DM}/1300000000000000302`, `discord:${GUILD_A}/${DM}/1300000000000000304`])
+    // Later messages there go straight through.
+    k.gateway.dispatch('MESSAGE_CREATE', { ...mention, id: '1300000000000000305', channel_id: DM })
+    await settle()
+    expect(ctx.of('message')).toHaveLength(3)
+  })
+
   test('toPlain names people the facade has seen', async () => {
     const { k, f } = await started()
     k.gateway.dispatch('MESSAGE_CREATE', await fixture('mention'))

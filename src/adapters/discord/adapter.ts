@@ -17,6 +17,11 @@ import { TypingLoops } from './typing.ts'
 export const DISCORD_MAX_POST_CHARS = 2_000
 export const MAX_FILES = 10
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
+/** A channel whose kind could not be looked up: its lookup is asked again from this, doubling (6.3 Live events). */
+export const LOOKUP_RETRY_MS = 1_000
+export const LOOKUP_RETRY_MAX_MS = 60_000
+/** Events a channel waiting for its lookup holds; more are left to catch-up (the read is owed). */
+export const LOOKUP_WAIT_MAX = 1_000
 /** Discord's nonce limit. */
 const NONCE_MAX = 25
 const PAGE = 100
@@ -43,6 +48,8 @@ export class DiscordFacade implements Adapter {
   readonly account: Account
   private ctx: AdapterContext | null = null
   private readonly loops: TypingLoops
+  /** Channels whose kind lookup failed: their events, in arrival order, until a lookup answers. */
+  private readonly waiting = new Map<string, { events: Array<{ t: string; raw: RawMessage }>; delay: number; timer: unknown }>()
 
   constructor(private readonly hub: DiscordHub, readonly workspaceId: string, name: string) {
     this.account = {
@@ -67,6 +74,8 @@ export class DiscordFacade implements Adapter {
 
   async stop(): Promise<void> {
     this.loops.stopAll()
+    for (const w of this.waiting.values()) this.hub.timers.clearTimeout(w.timer)
+    this.waiting.clear()
     this.ctx?.emit({ type: 'connection', state: 'down', detail: 'stopped' })
     await this.hub.release(this)
   }
@@ -222,6 +231,8 @@ export class DiscordFacade implements Adapter {
     if (!ctx) return
     if (t === 'MESSAGE_DELETE' || t === 'MESSAGE_DELETE_BULK') {
       const ids = t === 'MESSAGE_DELETE' ? [d.id] : Array.isArray(d.ids) ? d.ids : []
+      const w = typeof d.channel_id === 'string' ? this.waiting.get(d.channel_id) : undefined
+      if (w) w.events = w.events.filter((e) => !ids.includes(e.raw.id))
       for (const id of ids) {
         const ref = this.refOf(d.channel_id, id)
         if (ref) ctx.emit({ type: 'delete', eventId: eventIds.delete(String(d.channel_id), String(id)), ref })
@@ -235,20 +246,59 @@ export class DiscordFacade implements Adapter {
       ctx.log('warn', 'dropped a Discord message with an invalid id')
       return
     }
+    // Behind the events of its channel that wait for a lookup, in order.
+    const w = this.waiting.get(raw.channel_id)
+    if (w) {
+      if (w.events.length < LOOKUP_WAIT_MAX) w.events.push({ t, raw })
+      return
+    }
     let kind: ConversationKind | null
     try {
       kind = await this.kindOf(raw.channel_id)
     } catch (err) {
-      // Cannot tell what it is: nothing is emitted, and the core keeps a read owed (6.1).
-      ctx.log('warn', 'could not look up a Discord channel; its read is owed', { err })
+      // Cannot tell what it is yet: nothing is emitted, the core keeps a read owed (6.1) in case the router
+      // stops first, and the event waits here while the lookup is asked again.
+      ctx.log('warn', 'could not look up a Discord channel; its events wait and the lookup is retried', { err })
       ctx.emit({ type: 'owed', conversation: this.conversationRef(raw.channel_id), at: ctx.now() })
+      this.waitForLookup(raw.channel_id, { t, raw })
       return
     }
-    if (kind === null) return
+    this.emitLive(t, raw, kind)
+  }
+
+  private emitLive(t: string, raw: RawMessage, kind: ConversationKind | null): void {
+    const ctx = this.ctx
+    if (!ctx || kind === null) return
     const msg = this.normalize(raw, kind)
     if (!msg) return
     if (t === 'MESSAGE_CREATE') ctx.emit({ type: 'message', eventId: eventIds.message(raw.channel_id, raw.id), msg, via: 'live' })
     else ctx.emit({ type: 'edit', eventId: eventIds.edit(raw.channel_id, raw.id, raw.edited_timestamp!), msg })
+  }
+
+  /** Holds `first` and the channel's later events; asks the lookup again (1 s doubling to 60 s) until it answers, then emits them in order. */
+  private waitForLookup(channel: string, first: { t: string; raw: RawMessage }): void {
+    const w = { events: [first], delay: LOOKUP_RETRY_MS, timer: null as unknown }
+    const arm = (): void => {
+      w.timer = this.hub.timers.setTimeout(() => void retry(), w.delay)
+    }
+    const retry = async (): Promise<void> => {
+      if (this.waiting.get(channel) !== w) return
+      let kind: ConversationKind | null
+      try {
+        kind = await this.kindOf(channel)
+      } catch (err) {
+        if (this.waiting.get(channel) !== w) return
+        this.ctx?.log('warn', 'a Discord channel lookup failed again; retrying', { err })
+        w.delay = Math.min(w.delay * 2, LOOKUP_RETRY_MAX_MS)
+        arm()
+        return
+      }
+      if (this.waiting.get(channel) !== w) return
+      this.waiting.delete(channel)
+      for (const e of w.events) this.emitLive(e.t, e.raw, kind)
+    }
+    this.waiting.set(channel, w)
+    arm()
   }
 
   // --------------------------------------------------------------- helpers
