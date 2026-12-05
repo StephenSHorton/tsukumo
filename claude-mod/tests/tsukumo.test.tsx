@@ -3,6 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
 import { DEFAULTS_LINE, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
+import { pointedCopy } from '../hooks/copy'
 import { holdsFile } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
@@ -101,8 +102,23 @@ type Setup = {
   /** The attach child's stdout, chunk by chunk; then it waits for `hold` and exits with `code`. */
   pluginRoot?: string
   tsukumoHome?: string
+  /** The session's environment in place of `{HOME, TSUKUMO_HOME}`: a Windows session has USERPROFILE only. */
+  env?: Record<string, string>
   attach?: { chunks: Array<string | Promise<string>>; hold?: Promise<void>; code?: number }
 }
+
+/**
+ * A path as the fake file system files it. The engine hands fs hooks the path
+ * resolved on its host: on Windows `/Users/test/x` arrives as `C:\Users\test\x`
+ * and `C:\h/x` as `C:\h\x`. The key drops the drive and reads either separator,
+ * so a path files the same on either host; a POSIX path is its own key.
+ */
+function fsKey(path: string): string {
+  return path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')
+}
+
+const WIN_HOME = 'C:\\Users\\test'
+const WIN_CURL = 'C:\\Windows\\System32\\curl.exe'
 
 /** The engine beneath the plugin, with a fake router behind call.ts. */
 function world(on: On, setup: Setup = {}) {
@@ -110,11 +126,11 @@ function world(on: On, setup: Setup = {}) {
   const toasts: string[] = []
   const invalidated: string[] = []
   const aborted: string[] = []
-  const files = setup.files ?? { [`${HOME}/.tsukumo/state.db`]: '' }
+  const files = Object.fromEntries(Object.entries(setup.files ?? { [`${HOME}/.tsukumo/state.db`]: '' }).map(([path, text]) => [fsKey(path), text]))
   const argvs: string[][] = []
   const spawns: Array<{ argv: readonly string[]; env?: Record<string, string>; cwd?: string }> = []
   const clock = mock.clock(on, { now: 1_000_000 })
-  mock.env(on, { HOME, ...(setup.tsukumoHome && { TSUKUMO_HOME: setup.tsukumoHome }) })
+  mock.env(on, setup.env ?? { HOME, ...(setup.tsukumoHome && { TSUKUMO_HOME: setup.tsukumoHome }) })
   on('session.id', () => ({ value: setup.session?.() ?? SESSION }))
   on('session.info', () => ({ value: { transcriptPath: '', platform: setup.platform ?? 'macos', isHosted: false } }) as never)
   on('session.surfaces', () => ({ value: setup.surfaces ?? ['terminal'] }) as never)
@@ -126,10 +142,10 @@ function world(on: On, setup: Setup = {}) {
     aborted.push(e.turnId)
     return { value: undefined } as never
   })
-  on('fs.exists', (_, e) => ({ value: e.path in files }) as never)
+  on('fs.exists', (_, e) => ({ value: fsKey(e.path) in files }) as never)
   on('fs.read', (_, e) => {
-    if (!(e.path in files)) throw new Error('no such file')
-    return { value: files[e.path] } as never
+    if (!(fsKey(e.path) in files)) throw new Error('no such file')
+    return { value: files[fsKey(e.path)] } as never
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
@@ -149,7 +165,7 @@ function world(on: On, setup: Setup = {}) {
     argvs.push([...e.argv])
     if (e.argv[0] === 'git') return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/usr/bin/open') return { value: { exitCode: setup.openExit ?? 0, stdout: '', stderr: '' } } as never
-    if (e.argv[0] === '/usr/bin/curl') {
+    if (e.argv[0] === '/usr/bin/curl' || e.argv[0] === WIN_CURL) {
       const s = setup.socket ? setup.socket() : STATUS
       if (s === 'down') return { value: { exitCode: 7, stdout: '', stderr: '' } } as never
       return { value: { exitCode: 0, stdout: JSON.stringify(s === 'starting' ? { error: 'starting' } : s), stderr: '' } } as never
@@ -201,6 +217,15 @@ describe('pure parts', () => {
     const second = takeLines(`${first.rest}ke"}\n`)
     expect(second.lines).toEqual(['{"type":"wake"}'])
     expect(second.rest).toBe('')
+  })
+
+  test('the Windows pointer names a copy only with a full sha and an absolute bun, as deploy writes it (10.4)', () => {
+    const sha = 'a'.repeat(40)
+    expect(pointedCopy('C:\\h', JSON.stringify({ sha, bun: 'C:\\b\\bun.exe' }))).toBe(`C:\\h/app/${sha}`)
+    expect(pointedCopy('C:\\h', JSON.stringify({ sha, bun: '\\\\server\\b\\bun.exe' }))).toBe(`C:\\h/app/${sha}`)
+    for (const bad of [null, '', 'x', '{}', JSON.stringify({ sha: 'A'.repeat(40), bun: 'C:\\bun.exe' }), JSON.stringify({ sha: '../x', bun: 'C:\\bun.exe' }), JSON.stringify({ sha }), JSON.stringify({ sha, bun: 'bun.exe' })]) {
+      expect(pointedCopy('C:\\h', bad)).toBeNull()
+    }
   })
 
   test('only known router events are read; junk lines are dropped', () => {
@@ -466,10 +491,14 @@ describe('the assistant link', () => {
     expect(w.spawns.length).toBe(2)
   })
 
+  const SHA_A = '0123456789abcdef0123456789abcdef01234567'
+  const POINTER = JSON.stringify({ sha: SHA_A, bun: `${WIN_HOME}\\.bun\\bin\\bun.exe` })
+  const WINDOWS = { platform: 'windows', env: { USERPROFILE: WIN_HOME, SystemRoot: 'C:\\Windows' } }
+  const WIN_ASSISTANT = `${WIN_HOME}\\.tsukumo\\assistant`
   const copyAt = (...dirs: string[]) => Object.fromEntries(dirs.flatMap(d => [[`${d}/package.json`, ''], [`${d}/src/cli/call.ts`, '']]))
-  const runsFrom = async ($: Engine, on: On, setup: Setup) => {
+  const runsFrom = async ($: Engine, on: On, setup: Setup, cwd = ASSISTANT_DIR) => {
     const w = world(on, setup)
-    await start($, ASSISTANT_DIR)
+    await start($, cwd)
     await w.clock.settle()
     return w.spawns[0]?.cwd
   }
@@ -492,6 +521,32 @@ describe('the assistant link', () => {
 
   test('tsukumoDir wins over the deployed copy', { options: { tsukumoDir: '~/elsewhere' } }, async ($, on) => {
     expect(await runsFrom($, on, { files: copyAt(`${HOME}/.tsukumo/app/current`) })).toBe(`${HOME}/elsewhere`)
+  })
+
+  test('on Windows the deployed copy is the one app\\current.json names, never the junction a deploy swaps (10.4 The pointer)', async ($, on) => {
+    const base = `${WIN_HOME}/.tsukumo`
+    const files = { ...copyAt(`${base}/app/current`, `${base}/app/${SHA_A}`, 'C:\\checkout'), [`${base}/app/current.json`]: POINTER }
+    expect(await runsFrom($, on, { ...WINDOWS, files, pluginRoot: 'C:\\checkout\\claude-mod' }, WIN_ASSISTANT)).toBe(`${base}/app/${SHA_A}`)
+  })
+
+  for (const [what, pointer] of [
+    ['missing', undefined], ['not a sha', '{"sha":"main","bun":"C:\\\\bun.exe"}'], ['a relative bun', `{"sha":"${SHA_A}","bun":"bun.exe"}`], ['not JSON', 'not json'],
+  ] as const) {
+    test(`on Windows a pointer ${what} is no deployed copy, junction or not: the checkout the plugin came from`, async ($, on) => {
+      const base = `${WIN_HOME}/.tsukumo`
+      const files = { ...copyAt(`${base}/app/current`, `${base}/app/${SHA_A}`, 'C:\\checkout'), ...(pointer !== undefined && { [`${base}/app/current.json`]: pointer }) }
+      expect(await runsFrom($, on, { ...WINDOWS, files, pluginRoot: 'C:\\checkout\\claude-mod' }, WIN_ASSISTANT)).toBe('C:\\checkout')
+    })
+  }
+
+  test('on Windows: the account home from USERPROFILE, bun.exe under it, and the assistant folder however its path is written', async ($, on) => {
+    const base = `${WIN_HOME}/.tsukumo`
+    const w = world(on, { ...WINDOWS, files: { ...copyAt(`${base}/app/${SHA_A}`), [`${base}/app/current.json`]: POINTER } })
+    await start($, 'c:\\users\\test\\.tsukumo\\assistant\\')
+    await w.clock.settle()
+    expect(w.spawns).toHaveLength(1)
+    expect(w.spawns[0]?.argv[0]).toBe(`${WIN_HOME}\\.bun\\bin\\bun.exe`)
+    expect(w.spawns[0]?.cwd).toBe(`${base}/app/${SHA_A}`)
   })
 
   test('{drop} acks dropped; turn.complete or a headless prompt sends no assistant_ready, the next typed prompt does (A11)', async ($, on) => {
@@ -1303,6 +1358,16 @@ describe('the band of every other session (U14)', () => {
     expect(curls.length).toBeLessThanOrEqual(4)
     expect(curls[0]).toEqual(['/usr/bin/curl', '-s', '--max-time', '2', '--unix-socket', `${HOME}/.tsukumo/router.sock`, 'http://router/status'])
     expect(w.requests).toHaveLength(before)
+  })
+
+  test('on Windows the check is the System32 curl on the socket in the home, and an unreachable router is said the same way', async ($, on) => {
+    const w = world(on, { platform: 'windows', env: { USERPROFILE: WIN_HOME, SystemRoot: 'C:\\Windows' }, socket: () => 'down', files: { [`${WIN_HOME}\\.tsukumo\\state.db`]: '' } })
+    await start($)
+    await w.clock.advance(20_000)
+    const curls = w.argvs.filter(a => a[0] === WIN_CURL)
+    expect(curls[0]).toEqual([WIN_CURL, '-s', '--max-time', '2', '--unix-socket', `${WIN_HOME}/.tsukumo/router.sock`, 'http://router/status'])
+    expect(w.argvs.filter(a => a[0] === '/usr/bin/curl')).toEqual([])
+    expect(await bandTexts($)).toEqual(['❖', 'Slack: router not reachable'])
   })
 
   test('a headless session checks nothing', async ($, on) => {
