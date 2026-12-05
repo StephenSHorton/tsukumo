@@ -8,7 +8,8 @@ import {
   ALICE, BOT_ID, DM_CHANNEL, FakeGateway, GENERAL, GUILD_A, NEWS, PRIVATE_THREAD, THREAD, discordError, fixture, hubKit, idAt, reply,
   type ApiCall,
 } from '../../../tests/fixtures/discord/fakes.ts'
-import { ALLOWED_MENTIONS, MAX_FILE_BYTES } from './adapter.ts'
+import { ALLOWED_MENTIONS, CLOCK_SKEW_MS, MAX_FILE_BYTES } from './adapter.ts'
+import { snowflakeAt } from './rest.ts'
 import { TYPING_INTERVAL_MS, TYPING_MAX_MS } from './typing.ts'
 
 const CONV = `discord:${GUILD_A}/${GENERAL}`
@@ -82,11 +83,28 @@ describe('post (6.3 Posting, Dedupe)', () => {
     expect(am.parse).not.toContain('everyone')
   })
 
-  test('an answer older than the send is a duplicate (a repeated nonce returns the first reply)', async () => {
+  test('an answer clearly older than the send is a duplicate (a repeated nonce returns the first reply)', async () => {
     const { k, f } = await started()
-    answerPosts(k, () => idAt(k.clock.t - 60_000))
+    answerPosts(k, () => idAt(k.clock.t - 5 * 60_000))
     const res = await f.post({ conversation: CONV, replyTo: SOURCE_REF, text: 'again', dedupeKey: `r${SOURCE}`, postId: 'p5' })
     expect(res.duplicate).toBe(true)
+  })
+
+  test('Discord keeps its own clock: a fresh answer stamped behind or ahead of this PC is no duplicate; only one past the skew margin is', async () => {
+    const { k, f } = await started()
+    // Discord's time of the new message, against this PC's clock at the send.
+    const cases: Array<[offset: number, duplicate: boolean]> = [
+      [-150, false], // PC 200 ms ahead, 50 ms on the way
+      [-5_000, false], // PC a few seconds ahead
+      [+2_000, false], // PC behind
+      [-(CLOCK_SKEW_MS - 1), false],
+      [-(CLOCK_SKEW_MS + 1), true],
+    ]
+    for (const [i, [offset, duplicate]] of cases.entries()) {
+      answerPosts(k, () => idAt(k.clock.t + offset, i))
+      const res = await f.post({ conversation: CONV, replyTo: SOURCE_REF, text: 'answer', dedupeKey: `r${SOURCE}`, postId: `skew${i}` })
+      expect([offset, res.duplicate === true]).toEqual([offset, duplicate])
+    }
   })
 
   test('a returned id that is already ours is a duplicate', async () => {
@@ -99,7 +117,7 @@ describe('post (6.3 Posting, Dedupe)', () => {
 
   test('an old id without a nonce is not judged by time', async () => {
     const { k, f } = await started()
-    answerPosts(k, () => idAt(k.clock.t - 60_000))
+    answerPosts(k, () => idAt(k.clock.t - 5 * 60_000))
     expect((await f.post({ conversation: CONV, text: 'x', postId: 'p7' })).duplicate).toBeUndefined()
   })
 
@@ -324,6 +342,22 @@ describe('reads', () => {
     expect(await f.listConversations()).toEqual([dm])
   })
 
+  test('findOwnPost finds the lost post when Discord stamped it before since (the PC clock ahead)', async () => {
+    const { k, f } = await started()
+    k.api.on('POST', POSTS, () => {
+      throw new DOMException('aborted', 'AbortError')
+    })
+    const since = k.clock.t
+    await expect(f.post({ conversation: CONV, replyTo: SOURCE_REF, text: 'x', dedupeKey: `r${SOURCE}`, postId: 'lost' })).rejects.toBeInstanceOf(Unknown)
+    const early = idAt(since - 2_000)
+    // Discord answers `after` as it does: only ids above it.
+    k.api.on('GET', POSTS, (call) => {
+      const msg = { id: early, type: 19, channel_id: GENERAL, author: { id: BOT_ID, username: 'tsukumo', bot: true }, content: 'x', message_reference: { message_id: SOURCE } }
+      return BigInt(early) > BigInt(call.query.get('after') ?? '0') ? [msg] : []
+    })
+    expect(await f.findOwnPost(CONV, undefined, 'lost', since)).toBe(`${CONV}/${early}`)
+  })
+
   test('findOwnPost: the first bot message after since, not ours, answering what the post answered; never sends', async () => {
     const { k, f, ctx } = await started()
     k.api.on('POST', POSTS, () => {
@@ -343,6 +377,9 @@ describe('reads', () => {
     ])
     expect(await f.findOwnPost(CONV, undefined, 'lost', since)).toBe(`${CONV}/${found}`)
     expect(posts(k)).toHaveLength(1)
+    // `since` is this PC's clock, the ids Discord's: the read starts the skew margin earlier.
+    const reads = k.api.calls.filter((c) => c.method === 'GET' && c.path === POSTS)
+    expect(reads[0]!.query.get('after')).toBe(snowflakeAt(since - CLOCK_SKEW_MS))
     // A post not made in this run is never claimed.
     expect(await f.findOwnPost(CONV, undefined, 'from-an-earlier-run', since)).toBeNull()
   })

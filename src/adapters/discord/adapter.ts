@@ -23,6 +23,12 @@ const PAGE = 100
 const NEWEST_PAGES = 3
 /** findOwnPost reads at most this many pages after `since`. */
 const LOOKUP_PAGES = 3
+/**
+ * 6.3 Dedupe: how far this PC's clock may be off Discord's. A snowflake's time
+ * is Discord's clock, `sentAt` and `since` are ours (Windows syncs rarely), so
+ * neither is compared with the other without this margin.
+ */
+export const CLOCK_SKEW_MS = 60_000
 /** postId → replied-to message id, for findOwnPost; the oldest are forgotten past this. */
 const REPLY_MEMORY = 1_000
 
@@ -98,8 +104,8 @@ export class DiscordFacade implements Adapter {
     const raw = await this.hub.rest.post(channel, body, files)
     if (typeof raw?.id !== 'string' || !/^\d{17,20}$/.test(raw.id)) throw new Unknown('Discord answered a post with no valid message id')
     const ref = formatRef({ kind: 'message', platform: 'discord', workspaceId: this.workspaceId, conversationId: channel, messageId: raw.id })
-    // A repeated nonce answers 200 with the message already posted: ours already, or made before this send.
-    const duplicate = ctx.isOwnPost(ref) || (req.dedupeKey !== undefined && snowflakeTime(raw.id) < sentAt)
+    // A repeated nonce answers 200 with the message already posted: ours already, or made clearly before this send.
+    const duplicate = ctx.isOwnPost(ref) || (req.dedupeKey !== undefined && snowflakeTime(raw.id) < sentAt - CLOCK_SKEW_MS)
     return duplicate ? { ref, duplicate: true } : { ref }
   }
 
@@ -191,7 +197,7 @@ export class DiscordFacade implements Adapter {
     }
     const replyTo = this.replyOf.get(postId) ?? null
     const channel = this.channelOf(conversation)
-    let after = snowflakeAt(since - 1)
+    let after = snowflakeAt(since - CLOCK_SKEW_MS)
     for (let p = 0; p < LOOKUP_PAGES; p++) {
       const page = ascending(await this.hub.rest.messages(channel, { after, limit: PAGE }))
       for (const raw of page) {
