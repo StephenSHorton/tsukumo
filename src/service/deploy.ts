@@ -238,7 +238,7 @@ async function install(c: Ctx, p: Plan): Promise<void> {
     await must(c, [c.t.bun, 'install', '--frozen-lockfile'], staging)
     // The service's launcher (4.6): a GUI-subsystem program, so no console window ever opens.
     if (c.win) {
-      await must(c, [c.t.bun, 'build', '--compile', '--windows-hide-console', '--outfile', join(staging, 'launcher.exe'), join(staging, 'src', 'service', 'launcher.ts')], staging)
+      await must(c, [c.t.bun, 'build', '--compile', '--windows-hide-console', '--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig', '--outfile', join(staging, 'launcher.exe'), join(staging, 'src', 'service', 'launcher.ts')], staging)
     }
     const record: Deployed = { sha: p.sha, ref: p.ref, installedAt: c.fx.now(), schema: p.schema }
     writeFileSync(join(staging, 'deployed.json'), JSON.stringify(record) + '\n')

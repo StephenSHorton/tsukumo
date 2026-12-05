@@ -329,6 +329,10 @@ const fx = (): DeployEffects => ({
     if (argv[1] === 'build') {
       // The launcher's compile (Windows): its flags, and a stand-in for the program; the fake scheduler runs what it would.
       expect(argv.slice(1, 4)).toEqual(['build', '--compile', '--windows-hide-console'])
+      // A compiled Bun program reads .env and bunfig.toml from its working folder unless told not to,
+      // and the task starts it in the home, where .env holds the Discord token: no token in its env, ever.
+      expect(argv).toContain('--no-compile-autoload-dotenv')
+      expect(argv).toContain('--no-compile-autoload-bunfig')
       writeFileSync(argv[argv.indexOf('--outfile') + 1]!, 'launcher')
       return { code: 0, output: '' }
     }
