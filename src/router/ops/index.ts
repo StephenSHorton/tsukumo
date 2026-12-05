@@ -24,7 +24,16 @@ const draftState = z.enum(['pending', 'placed', 'withdrawn', 'failed'])
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, 'invalid id')
 const short = z.string().max(TEXT_CAPS.short)
 const note = z.string().max(TEXT_CAPS.note)
-const absPath = z.string().min(1).max(TEXT_CAPS.path).refine((p) => p.startsWith('/'), 'must be an absolute path')
+/**
+ * An absolute path on the router's platform (W3): `/…` on POSIX; on Windows a
+ * drive path only (`C:\…` or `C:/…`), never a UNC share, a drive-relative or a
+ * rooted-without-drive path.
+ */
+export function isAbsPath(p: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/')
+}
+
+const absPath = z.string().min(1).max(TEXT_CAPS.path).refine((p) => isAbsPath(p), 'must be an absolute path')
 
 function ref(kind: RefKind) {
   return z.string().max(TEXT_CAPS.short).refine((r) => parseRef(r, kind) !== null, `invalid ${kind} ref`)

@@ -7,10 +7,12 @@ const SID = 'sess-0001'
 const CONV = 'slack:T0123ABCD/D0456EFGH'
 const MSG = 'slack:T0123ABCD/D0456EFGH/1700000000.000100'
 const WAKE = 'w_0123456789ABCDEFGHJKMNPQRS'
+/** An absolute path on the running platform (W3, abs-path.test.ts). */
+const CWD = process.platform === 'win32' ? 'C:\\home\\x\\assistant' : '/home/x/assistant'
 
 /** One valid request per op. */
 const SAMPLES: OpRequest[] = [
-  { op: 'register_session', sessionId: SID, cwd: '/home/x/assistant', label: 'assistant', previous: { sessionId: 'old', secret: 's' } },
+  { op: 'register_session', sessionId: SID, cwd: CWD, label: 'assistant', previous: { sessionId: 'old', secret: 's' } },
   { op: 'list_conversations', sessionId: SID, platform: 'slack', workspace: 'slack:T0123ABCD', query: 'gen' },
   { op: 'get_messages', sessionId: SID, conversation: CONV, thread: MSG, limit: 20, before: MSG },
   { op: 'get_message', sessionId: SID, ref: MSG },
