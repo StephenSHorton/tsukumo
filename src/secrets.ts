@@ -62,7 +62,17 @@ export interface EnvCheck {
   platform?: NodeJS.Platform
   /** Windows: why `path` (a file in `home`) is not private, or null. */
   aclProblem?: (path: string, home: string) => string | null
+  /**
+   * Windows: the ACL check runs programs (icacls, PowerShell), so a passed one is
+   * kept while the file's stat is unchanged (an ACL change moves its change
+   * time) and for at most `ACL_RECHECK_MS`. One per token store.
+   */
+  cache?: { stamp: string; at: number } | null
+  now?: () => number
 }
+
+/** A passed Windows ACL check is redone at least this often, whatever the stat says. */
+export const ACL_RECHECK_MS = 10 * 60_000
 
 /**
  * Throws EnvFileModeError when `.env` exists and others can read it (9.1):
@@ -72,14 +82,23 @@ export interface EnvCheck {
 export function checkEnvFileMode(home: string, check: EnvCheck = {}): void {
   const path = join(home, '.env')
   let mode: number
+  let stamp: string
   try {
-    mode = statSync(path).mode & 0o777
+    const st = statSync(path)
+    mode = st.mode & 0o777
+    stamp = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
   } catch {
     return
   }
   if ((check.platform ?? process.platform) === 'win32') {
+    const now = (check.now ?? Date.now)()
+    if (check.cache && check.cache.stamp === stamp && now - check.cache.at < ACL_RECHECK_MS) return
     const problem = (check.aclProblem ?? ((p, h) => privateProblem(p, { home: h, kind: 'file' })))(path, home)
-    if (problem !== null) throw new EnvFileModeError(path, null, problem)
+    if (problem !== null) {
+      if (check.cache !== undefined) check.cache = null
+      throw new EnvFileModeError(path, null, problem)
+    }
+    if (check.cache !== undefined) check.cache = { stamp, at: now }
     return
   }
   if (mode & 0o077) throw new EnvFileModeError(path, mode)
@@ -103,8 +122,10 @@ export function parseEnv(text: string): Map<string, string> {
 }
 
 export function envTokenStore(home: string, check: EnvCheck = {}): TokenStore {
+  // One cache per store: the router reads the store at start and from its token watcher (Windows, 4.4).
+  const checked: EnvCheck = { ...check, cache: check.cache ?? null }
   const read = (): Map<string, string> => {
-    checkEnvFileMode(home, check)
+    checkEnvFileMode(home, checked)
     try {
       return parseEnv(readFileSync(join(home, '.env'), 'utf8'))
     } catch (err) {

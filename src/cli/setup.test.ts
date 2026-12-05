@@ -3,10 +3,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { runRouter } from '../router/main.ts'
-import { fakeEngine, memorySessionSecrets, tempHome } from '../router/testkit.ts'
+import { fakeEngine, isolatedHomeEnv, memorySessionSecrets, tempHome } from '../router/testkit.ts'
 import { PLUGIN_OPTIONS_NOTE, pluginCommands } from '../service/app.ts'
 import { readRecord, recordPath } from '../service/assistant-files.ts'
-import { privateProblem } from '../platform/windows.ts'
+import { ICACLS, privateProblem } from '../platform/windows.ts'
 import {
   checkDiscordTokenShape,
   DISCORD_PERMISSIONS,
@@ -214,6 +214,15 @@ describe('token storage', () => {
     const path = writeEnvTokens(home, [{ key: { kind: 'discord-token' }, value: 'D.T.X' }])
     expect(privateProblem(home, { home, kind: 'home' })).toBeNull()
     expect(privateProblem(path, { home, kind: 'file' })).toBeNull()
+  }, 60_000)
+
+  test.if(WIN)('on Windows, for real: an existing .env open to Everyone is made private again, its other lines kept', () => {
+    writeFileSync(join(home, '.env'), 'OTHER=1\n')
+    expect(Bun.spawnSync([ICACLS, join(home, '.env'), '/grant', '*S-1-1-0:(R)'], { env: {}, stdin: 'ignore', windowsHide: true }).exitCode).toBe(0)
+    expect(privateProblem(join(home, '.env'), { home, kind: 'file' })).not.toBeNull()
+    const path = writeEnvTokens(home, [{ key: { kind: 'discord-token' }, value: 'D.T.X' }])
+    expect(privateProblem(path, { home, kind: 'file' })).toBeNull()
+    expect(readFileSync(path, 'utf8')).toBe('OTHER=1\nDISCORD_TOKEN=D.T.X\n')
   }, 60_000)
 
   test('the Discord token goes to the Keychain as discord-token, on stdin', () => {
@@ -545,4 +554,34 @@ describe('runSetupDiscord', () => {
     await runSetupDiscord(d)
     expect(d.said.join('\n')).toContain('the Task Scheduler task \\Tsukumo\\Router')
   })
+})
+
+describe('bun run setup discord, the process (U20)', () => {
+  /** Runs setup.ts on the temp home with `input` piped on stdin; HOME and USERPROFILE point into it. */
+  async function setupProcess(args: string[], input: string) {
+    const p = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'setup.ts'), ...args], {
+      cwd: home, stdin: new Blob([input]), stdout: 'pipe', stderr: 'pipe', timeout: 60_000, windowsHide: true,
+      env: { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(join(home, 'user')), TSUKUMO_HOME: join(home, 'tsk'), TSUKUMO_TOKEN_STORE: 'env' },
+    })
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
+    return { code: await p.exited, out: out + err }
+  }
+
+  test('a Slack token piped in is refused before any call; nothing stored, nothing echoed', async () => {
+    const r = await setupProcess(['discord'], `\uFEFF${TOKENS.userToken}\r\n`)
+    expect(r.code).toBe(1)
+    expect(r.out).toContain('That is a Slack token')
+    expect(r.out).not.toContain(TOKENS.userToken)
+    expect(existsSync(join(home, 'tsk', '.env'))).toBe(false)
+  }, 90_000)
+
+  test('an empty pipe is refused; an unknown target is named', async () => {
+    const empty = await setupProcess(['discord'], '')
+    expect(empty.code).toBe(1)
+    expect(empty.out).toContain('No token was given')
+    const unknown = await setupProcess(['matrix'], '')
+    expect(unknown.code).toBe(1)
+    expect(unknown.out).toContain('Unknown setup target "matrix"')
+    expect(existsSync(join(home, 'tsk'))).toBe(false)
+  }, 90_000)
 })

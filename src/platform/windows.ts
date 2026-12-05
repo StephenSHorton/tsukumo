@@ -25,6 +25,8 @@ export const REG = win32.join(SYSTEM32, 'reg.exe')
 export const POWERSHELL = win32.join(SYSTEM32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 
 const TIMEOUT_MS = 15_000
+/** `icacls /reset /T` walks every file in the home. */
+const RESET_TIMEOUT_MS = 120_000
 /** SYSTEM: tolerated on a private path (Windows itself may add it), never granted, never required. */
 const SYSTEM_SIDS = new Set(['SY', 'S-1-5-18'])
 const SID_RE = /^S-1-\d+(?:-\d+)+$/
@@ -156,7 +158,8 @@ export function makePrivateDir(dir: string, run: Runner = runSystem): void {
   const grant = run([ICACLS, dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { env: {}, timeoutMs: TIMEOUT_MS })
   if (grant.code !== 0) throw new WindowsAclError(`could not make ${dir} private (icacls exit ${grant.code})`)
   if (readdirSync(dir).length > 0) {
-    const reset = run([ICACLS, win32.join(dir, '*'), '/reset', '/T', '/C'], { env: {}, timeoutMs: TIMEOUT_MS })
+    // Over the whole home (state.db, backups, logs, app copies): longer than one call's limit.
+    const reset = run([ICACLS, win32.join(dir, '*'), '/reset', '/T', '/C'], { env: {}, timeoutMs: RESET_TIMEOUT_MS })
     if (reset.code !== 0) throw new WindowsAclError(`could not reset the permissions inside ${dir} (icacls exit ${reset.code})`)
   }
   checkPrivate(dir, { home: dir, kind: 'home', run })

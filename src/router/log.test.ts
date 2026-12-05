@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { emptyIfOver, rotatingFile } from './log.ts'
+import { makePrivateDir, privateProblem } from '../platform/windows.ts'
 import { memoryLog, tempHome, type TempHome } from './testkit.ts'
 
 const FAKE = 'xox' + 'p-1111-2222-abcdef'
@@ -69,6 +70,15 @@ describe('log files (4.6)', () => {
       spy.mockRestore()
     }
   })
+
+  test.if(process.platform === 'win32')('on Windows router.log and its rotated copy in a private home are private (4.4)', () => {
+    t = tempHome()
+    makePrivateDir(t.home)
+    const write = rotatingFile(t.paths.log, 100)
+    for (let i = 0; i < 20; i++) write(`line ${String(i).padStart(3, '0')} ----------\n`)
+    expect(privateProblem(t.paths.log, { home: t.home, kind: 'file' })).toBeNull()
+    expect(privateProblem(`${t.paths.log}.1`, { home: t.home, kind: 'file' })).toBeNull()
+  }, 60_000)
 
   test('logging to an unwritable place does not throw', () => {
     t = tempHome()

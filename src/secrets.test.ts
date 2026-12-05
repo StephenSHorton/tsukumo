@@ -3,7 +3,7 @@ import { chmodSync, writeFileSync } from 'node:fs'
 import { ICACLS, makePrivateDir, runSystem } from './platform/windows.ts'
 import { join } from 'node:path'
 import {
-  checkEnvFileMode, EnvFileModeError, envName, envTokenStore, keychainAccount, keychainTokenStore, openTokenStore,
+  ACL_RECHECK_MS, checkEnvFileMode, EnvFileModeError, envName, envTokenStore, keychainAccount, keychainTokenStore, openTokenStore,
   parseEnv, redact, securityRunner, type SecurityRunner,
 } from './secrets.ts'
 import { tempHome, type TempHome } from './router/testkit.ts'
@@ -98,6 +98,47 @@ describe('.env store', () => {
     expect(() => checkEnvFileMode(t.home)).not.toThrow()
     expect(runSystem([ICACLS, join(t.home, '.env'), '/grant', '*S-1-1-0:(R)'], { env: {}, timeoutMs: 15_000 }).code).toBe(0)
     expect(() => checkEnvFileMode(t.home)).toThrow(EnvFileModeError)
+  }, REAL_MS)
+
+  test('on Windows a passed check is kept per store while the file is unchanged, and redone after ACL_RECHECK_MS; a failed one never', async () => {
+    t = tempHome()
+    const env = join(t.home, '.env')
+    writeFileSync(env, `SLACK_USER_TOKEN_T0123ABCD=${FAKE_USER}\n`)
+    let calls = 0
+    let problem: string | null = null
+    const clock = { t: 1_000 }
+    const store = envTokenStore(t.home, { platform: 'win32', now: () => clock.t, aclProblem: () => (calls++, problem) })
+    const key = { kind: 'slack-user-token', teamId: 'T0123ABCD' } as const
+    for (let i = 0; i < 3; i++) expect(await store.get(key)).toBe(FAKE_USER)
+    await store.slackTeams()
+    expect(calls).toBe(1)
+    // The file changed: checked again.
+    writeFileSync(env, `SLACK_USER_TOKEN_T0123ABCD=${FAKE_USER}\nX=1\n`)
+    await store.get(key)
+    expect(calls).toBe(2)
+    clock.t += ACL_RECHECK_MS
+    await store.get(key)
+    expect(calls).toBe(3)
+    // A failure is not kept: every read asks again, and the next pass is kept anew.
+    problem = 'it gives access to WD'
+    clock.t += ACL_RECHECK_MS
+    await expect(store.get(key)).rejects.toThrow(EnvFileModeError)
+    await expect(store.get(key)).rejects.toThrow(EnvFileModeError)
+    expect(calls).toBe(5)
+    // Another store keeps its own.
+    problem = null
+    await envTokenStore(t.home, { platform: 'win32', aclProblem: () => (calls++, null) }).get(key)
+    expect(calls).toBe(6)
+  })
+
+  test.if(WIN)('on Windows, real ACLs: an entry added after a passed read is caught on the next read (the change time moves)', async () => {
+    t = tempHome()
+    writeEnv(`SLACK_USER_TOKEN_T0123ABCD=${FAKE_USER}\n`, 0o600)
+    const store = envTokenStore(t.home)
+    const key = { kind: 'slack-user-token', teamId: 'T0123ABCD' } as const
+    expect(await store.get(key)).toBe(FAKE_USER)
+    expect(runSystem([ICACLS, join(t.home, '.env'), '/grant', '*S-1-1-0:(R)'], { env: {}, timeoutMs: 15_000 }).code).toBe(0)
+    await expect(store.get(key)).rejects.toThrow(EnvFileModeError)
   }, REAL_MS)
 
   test.if(WIN)('on Windows, a fresh temp home (inherits Administrators) is refused', () => {

@@ -219,6 +219,11 @@ describe('working indicator: 👀 at insert, typing from ack_wake started (6.3, 
     // R18: ack_wake completed stops it, whatever is still open there; the next accepted started starts it again.
     await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId, state: 'completed' })
     expect(h.adapter.typingOn(CH)).toBe(false)
+    // Message 2 is its own wake, delivered now; typing comes back only when that wake is started.
+    expect(h.repo.inbox.get(dref(CH, 2))!.state).toBe('delivered')
+    expect(h.wakes().map((w) => w.items.map((i) => i.msg.ref))).toEqual([[dref(CH, 1)], [dref(CH, 2)]])
+    await h.start_()
+    expect(h.adapter.typingOn(CH)).toBe(true)
   })
 
   test('skip, defer and notify stop it; so does a delete', async () => {
