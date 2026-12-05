@@ -6,7 +6,7 @@ import { EnvFileModeError, type TokenStore } from '../secrets.ts'
 import { DevCopyRefused } from '../service/app.ts'
 import { openRepo } from '../store/repo.ts'
 import { runRouter, runSlackRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
-import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
+import { fakeEngine, isolatedHomeEnv, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
 
 let t: TempHome
 const running: RunningRouter[] = []
@@ -270,7 +270,7 @@ describe('the router process (4.6)', () => {
     writeFileSync(preload, early)
     const p = Bun.spawn([process.execPath, '--no-env-file', '--preload', preload, join(import.meta.dir, 'main.ts')], {
       cwd: t.home, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe', timeout: 15_000,
-      env: { PATH: process.env.PATH ?? '', HOME: join(t.home, 'user'), TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env', SECRET },
+      env: { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(join(t.home, 'user')), TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env', SECRET },
     })
     const err = await new Response(p.stderr).text()
     return { code: await p.exited, log: readFileSync(t.paths.log, 'utf8'), err }

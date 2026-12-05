@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { isolatedHomeEnv } from '../router/testkit.ts'
 import { appPaths, checkLiveHome, deployedSha, DevCopyRefused, devCopyRefusal, realPath } from './app.ts'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
@@ -75,7 +76,7 @@ test('the account\'s own home counts as live whatever $HOME says', () => {
   const who = Bun.spawnSync(['/bin/sh', '-c', 'eval echo "~$(id -un)"'], { env: { PATH: '/usr/bin:/bin' } }).stdout.toString().trim()
   const r = Bun.spawnSync(
     [process.execPath, '--no-env-file', '-e', `const { liveHomes } = await import(${JSON.stringify(join(import.meta.dir, 'app.ts'))}); console.log(JSON.stringify(liveHomes()))`],
-    { env: { PATH: '/usr/bin:/bin', HOME: dir } },
+    { env: { PATH: '/usr/bin:/bin', ...isolatedHomeEnv(dir) } },
   )
   const homes = JSON.parse(r.stdout.toString()) as string[]
   expect(homes).toContain(join(dir, '.tsukumo'))

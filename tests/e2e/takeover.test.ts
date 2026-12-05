@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { runAttach } from '../../src/cli/attach.ts'
 import { probeStatus } from '../../src/ipc/client.ts'
 import type { RouterStatus } from '../../src/ipc/protocol.ts'
-import { tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
+import { isolatedHomeEnv, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 
 const SCRIPT = join(import.meta.dir, 'takeover-router.ts')
 
@@ -20,7 +20,7 @@ afterEach(async () => {
 
 function start(...args: string[]): Bun.Subprocess {
   const p = Bun.spawn([process.execPath, '--no-env-file', SCRIPT, ...args], {
-    env: { PATH: process.env.PATH ?? '', HOME: t.home, TSUKUMO_HOME: t.home, TSK_GRACE_MS: '300' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+    env: { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(t.home), TSUKUMO_HOME: t.home, TSK_GRACE_MS: '300' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
   })
   procs.push(p)
   return p

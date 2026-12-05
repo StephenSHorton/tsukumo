@@ -3,7 +3,7 @@
 
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import type { DetachReason, Engine } from '../core/engine-api.ts'
 import { MAX_SOCKET_PATH_BYTES, routerPaths, type RouterPaths } from '../ipc/client.ts'
 import type { InboxState, OpRequest, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
@@ -79,7 +79,23 @@ export function tempHome(): TempHome {
   const home = mkdtempSync(join(tmpdir(), 'tsk-'))
   const paths = routerPaths(home)
   if (Buffer.byteLength(paths.sock) > MAX_SOCKET_PATH_BYTES) throw new Error('temp dir too long for a socket path')
-  return { home, paths, cleanup: () => rmSync(home, { recursive: true, force: true }) }
+  // Windows releases a dead child's handles a moment late (EBUSY): retry rather than leak the folder.
+  return { home, paths, cleanup: () => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
+}
+
+/**
+ * The home variables of a spawned child, all pointing at `dir`. On Windows `homedir()` follows
+ * USERPROFILE, not HOME, and Bun.spawn adds the parent's USERPROFILE to an explicit env, so HOME
+ * alone leaves the child on the person's real home.
+ */
+export function isolatedHomeEnv(dir: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const env: Record<string, string> = { HOME: dir, USERPROFILE: dir }
+  if (platform === 'win32') {
+    const drive = win32.parse(dir).root.replace(/[\\/]+$/, '')
+    env.HOMEDRIVE = drive
+    env.HOMEPATH = dir.slice(drive.length) || '\\'
+  }
+  return env
 }
 
 export function memoryLog(): { log: Logger; lines: string[] } {

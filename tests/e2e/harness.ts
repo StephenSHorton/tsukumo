@@ -11,7 +11,7 @@ import type {
   OpName, OpRequestOf, OpResult, OpResultMap, PersonOp, RouterToAssistant, TurnOrigin,
 } from '../../src/ipc/protocol.ts'
 import { runRouter, type RunningRouter } from '../../src/router/main.ts'
-import { memoryLog, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
+import { isolatedHomeEnv, memoryLog, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 import { createRouterDeps } from '../../src/router/wiring.ts'
 
 const ROOT = join(import.meta.dir, '..', '..')
@@ -82,9 +82,9 @@ function seededFake(): FakeAdapter {
   return slack
 }
 
-/** The child env: a temp home and the env token store, so no Keychain token is ever read. */
+/** The child env: a temp home for both the user and Tsukumo, and the env token store, so no Keychain token is ever read. */
 function childEnv(home: string): Record<string, string> {
-  return { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', TSUKUMO_HOME: home, TSUKUMO_TOKEN_STORE: 'env' }
+  return { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(home), TSUKUMO_HOME: home, TSUKUMO_TOKEN_STORE: 'env' }
 }
 
 /** Starts the router with the fake adapter, registers the assistant and attaches it through attach.ts. */

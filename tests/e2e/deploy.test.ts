@@ -15,7 +15,7 @@ import { installAssistant } from '../../src/cli/setup.ts'
 import { probeStatus } from '../../src/ipc/client.ts'
 import { pidExists } from '../../src/router/singleton.ts'
 import { killQuiet } from '../../src/router/takeover.ts'
-import { tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
+import { isolatedHomeEnv, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands } from '../../src/service/app.ts'
 import { dbSchema, deploy, DeployError, prune, restore, uninstall, type DeployEffects, type DeployOptions, type DeployTarget } from '../../src/service/deploy.ts'
 import { serviceInstalled } from '../../src/service/launchd.ts'
@@ -209,7 +209,7 @@ describe('deploy (10.4)', () => {
   test('first deploy over an on-demand router of a checkout: installs, takes over, reports the sha', async () => {
     seedDb()
     const old = Bun.spawn([process.execPath, '--no-env-file', join(repo, 'src/router/main.ts')], {
-      cwd: t.home, env: { PATH: process.env.PATH ?? '', HOME: dir.home, TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' },
+      cwd: t.home, env: { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(dir.home), TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env' },
       stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
     })
     procs.push(old)
