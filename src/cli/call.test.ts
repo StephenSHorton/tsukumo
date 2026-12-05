@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { statSync } from 'node:fs'
+import { renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
 import { makePrivateDir, privateProblem } from '../platform/windows.ts'
@@ -13,6 +13,8 @@ const CALL = join(import.meta.dir, 'call.ts')
 const WIN = process.platform === 'win32'
 
 let t: TempHome
+/** The home a test already stopped and removed itself; afterEach leaves it alone. */
+let released: TempHome | null = null
 let router: RunningRouter | null = null
 let hung: { stop(): void } | null = null
 afterEach(async () => {
@@ -20,15 +22,39 @@ afterEach(async () => {
   router = null
   hung?.stop()
   hung = null
-  // A router started by a spawned process: POST /stop (on Windows the only graceful stop), then wait until its process is gone.
-  const spawned = t ? await probeStatus(t.paths.sock) : null
-  if (spawned && spawned.pid !== process.pid) {
-    await request(t.paths.sock, 'POST', '/stop', undefined).catch(() => {})
-    for (let i = 0; i < 250 && pidExists(spawned.pid); i++) await Bun.sleep(20)
-    killQuiet(spawned.pid, 'SIGKILL')
-  }
-  t?.cleanup()
+  if (t && t !== released) await release(t, 2_000)
 })
+
+/**
+ * Stops every router a spawned process started in `home`, then removes it. Racing starts can leave a
+ * router that reaches the lock only after the winner was stopped, and that one then runs: stop
+ * whatever answers, again, until the home can be moved aside. A spawned router's working folder is
+ * the home from the moment it exists, and Windows refuses to move a folder some process works in or
+ * holds a file of, so once the move succeeds none of them is left (elsewhere it succeeds at once).
+ */
+async function release(home: TempHome, budgetMs: number): Promise<void> {
+  const until = Date.now() + budgetMs
+  const aside = `${home.home}-gone`
+  for (;;) {
+    const spawned = await probeStatus(home.paths.sock)
+    if (spawned && spawned.pid !== process.pid) {
+      await request(home.paths.sock, 'POST', '/stop', undefined).catch(() => {})
+      for (let i = 0; i < 150 && pidExists(spawned.pid); i++) await Bun.sleep(20)
+      killQuiet(spawned.pid, 'SIGKILL')
+      for (let i = 0; i < 50 && pidExists(spawned.pid); i++) await Bun.sleep(20)
+    }
+    try {
+      renameSync(home.home, aside)
+      break
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(code ?? '') || Date.now() >= until) throw e
+      await Bun.sleep(100)
+    }
+  }
+  rmSync(aside, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+}
 
 async function startInProcess(): Promise<void> {
   router = await runRouter({
@@ -152,6 +178,9 @@ describe('call.ts process (4.4 CLI contract)', () => {
     })
     expect(new Set(pids).size).toBe(1)
     expect(parseHolder(await Bun.file(t.paths.lock).text())?.pid).toBe(pids[0]!)
+    // The routers that lost the lock leave on their own, after the calls answered: wait them out here.
+    await release(t, 15_000)
+    released = t
   }, 30_000)
 
   test('a failure is still exit 0 with {ok:false}', async () => {
