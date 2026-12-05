@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Adapter } from '../adapters/adapter.ts'
+import { AuthRevoked, Invalid, TransientBeforeSend, Unknown, type Adapter } from '../adapters/adapter.ts'
 import { FakeAdapter } from '../adapters/fake.ts'
 import type { Account, ChatMessage, Conversation } from '../core/types.ts'
 import { request } from '../ipc/client.ts'
@@ -16,7 +16,7 @@ import { makePrivateDir } from '../platform/windows.ts'
 import { runChatRouter, runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
 import {
-  createRouterDeps, loadDiscordWorkspaces, loadSlackAdapters, loadSlackWorkspaces, loadWorkspaces, watchForWorkspaces, type LoadedWorkspaces,
+  createRouterDeps, discordLoadable, loadDiscordWorkspaces, loadSlackAdapters, loadSlackWorkspaces, loadWorkspaces, watchForWorkspaces, type LoadedWorkspaces,
 } from './wiring.ts'
 
 const WS = 'slack:T0123ABCD'
@@ -444,6 +444,56 @@ describe('Discord beside Slack (6.3, 11)', () => {
     expect(failed).toEqual({ adapters: [], retried: [], waits: false })
     expect(lines.join('')).toContain('Discord did not load')
     expect(lines.join('')).not.toContain(DTOKEN)
+  })
+
+  test('a loader that fails transiently (network not up at logon, Discord down) is retried as discord:*; a refusal is not', async () => {
+    const { store } = memStore({ discord: DTOKEN })
+    for (const err of [new TransientBeforeSend('GET /users/@me: ENOTFOUND'), new Unknown('GET /users/@me: AbortError')]) {
+      const got = await loadDiscordWorkspaces(store, memoryLog().log, AbortSignal.timeout(1_000), async () => {
+        throw err
+      })
+      expect(got).toEqual({ adapters: [], retried: ['discord:*'], waits: false, retry: true })
+    }
+    for (const err of [new AuthRevoked('GET /users/@me: 401'), new Invalid('the Discord token is not a bot token')]) {
+      const got = await loadDiscordWorkspaces(store, memoryLog().log, AbortSignal.timeout(1_000), async () => {
+        throw err
+      })
+      expect(got).toEqual({ adapters: [], retried: [], waits: false })
+    }
+    const merged = await loadWorkspaces(store, memoryLog().log, async () => {
+      throw new TransientBeforeSend('GET /users/@me: ENOTFOUND')
+    }, 1_000)
+    expect([...(merged.retried as Set<string>)]).toContain('discord:*')
+    expect(merged.discordRetry).toBe(true)
+    expect(merged.discordWaits).toBe(false)
+  })
+
+  test('Discord that failed transiently at start is loaded again, ever more rarely, and the router restarts once it loads', async () => {
+    const { store } = memStore({ discord: DTOKEN })
+    let up = false
+    let calls = 0
+    const loader = async (): Promise<{ adapters: Adapter[]; retried: string[] }> => {
+      calls++
+      if (!up) throw new TransientBeforeSend('GET /users/@me: ENOTFOUND')
+      return { adapters: [facade('discord:400000000000000010')], retried: [] }
+    }
+    const got = await loadWorkspaces(store, memoryLog().log, loader, 1_000)
+    expect(got.discordRetry).toBe(true)
+    let more = 0
+    const stop = await watchForWorkspaces({
+      store, loaded: 0, log: memoryLog().log, onMore: () => void more++, everyMs: 10, maxMs: 1_000, watchDiscord: got.discordWaits,
+      retryDiscord: discordLoadable(store, memoryLog().log, loader, 1_000),
+    })
+    await Bun.sleep(400)
+    // Backs off (10, 20, 40, 80, 160 ms...): not a load at every check.
+    expect(calls).toBeGreaterThan(2)
+    expect(calls).toBeLessThan(9)
+    expect(more).toBe(0)
+    up = true
+    await waitFor(() => more === 1, 3_000)
+    await Bun.sleep(60)
+    expect(more).toBe(1)
+    stop()
   })
 
   test('both platforms merge; Slack\'s all becomes slack:* only; no Slack warning when Discord is set up', async () => {

@@ -13,7 +13,7 @@ import { acquireLock, endSilentRouter, pidExists, sameRouter, type AcquireResult
 import { killQuiet, takeOver, type StatusProbe, type TakeoverOptions } from './takeover.ts'
 import { loadDiscord, type DiscordLoader } from '../adapters/discord/index.ts'
 import { checkHomePrivate } from '../platform/windows.ts'
-import { createRouterDeps, loadWorkspaces, watchForWorkspaces, type RouterDeps } from './wiring.ts'
+import { createRouterDeps, discordLoadable, loadWorkspaces, watchForWorkspaces, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
 
@@ -227,6 +227,8 @@ export async function runChatRouter(o: {
 }): Promise<RunningRouter | null> {
   let loaded = 0
   let discordWaits = false
+  let discordRetry = false
+  const discord = o.discord ?? loadDiscord
   const router = await runRouter({
     home: o.home,
     log: o.log,
@@ -235,9 +237,10 @@ export async function runChatRouter(o: {
     deps: () => createRouterDeps({
       home: o.home, version: ROUTER_VERSION, log: o.log,
       loadAdapters: async () => {
-        const got = await loadWorkspaces(o.tokens, o.log, o.discord ?? loadDiscord)
+        const got = await loadWorkspaces(o.tokens, o.log, discord)
         loaded = got.adapters.filter((a) => a.platform === 'slack').length
         discordWaits = got.discordWaits === true
+        discordRetry = got.discordRetry === true
         // Only a service has the token watcher; an on-demand router looks at nothing again.
         return o.service ? got : got.adapters
       },
@@ -245,7 +248,10 @@ export async function runChatRouter(o: {
   })
   // launchd starts it again; nobody would start an on-demand one.
   if (router && o.service) {
-    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, watchDiscord: discordWaits, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
+    const stopWatch = await watchForWorkspaces({
+      store: o.tokens, loaded, watchDiscord: discordWaits, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs,
+      ...(discordRetry ? { retryDiscord: discordLoadable(o.tokens, o.log, discord) } : {}),
+    })
     void router.done.then(stopWatch)
   }
   return router

@@ -4,7 +4,7 @@
 // Discord facades of the stored bot token (9.1, 6.3).
 
 import { join } from 'node:path'
-import type { Adapter } from '../adapters/adapter.ts'
+import { RateLimited, TransientBeforeSend, Unknown, type Adapter } from '../adapters/adapter.ts'
 import type { DiscordLoader } from '../adapters/discord/index.ts'
 import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
@@ -62,6 +62,13 @@ export interface LoadedWorkspaces {
    * restarts, each of which would be a login against the budget.
    */
   discordWaits?: boolean
+  /**
+   * The token was read but the loader failed transiently (network not up yet,
+   * Discord unavailable, rate limited, or start-up's time ran out): `discord:*`
+   * is retried, and the watcher loads Discord again (the loader never logs in)
+   * until it would load, then restarts.
+   */
+  discordRetry?: boolean
 }
 
 /**
@@ -117,12 +124,13 @@ export async function loadSlackWorkspaces(
 /**
  * The Discord facades of the stored bot token (6.3): none, and no warning,
  * when no token is stored. A token not given in time, or refused, is looked
- * for again (`discord:*`); a loader that fails is logged, and its facades are
- * looked for again only when it says so.
+ * for again (`discord:*`); a loader that fails is logged, and is loaded again
+ * (`discord:*`, `retry`) only when the failure was transient: a refusal (a bad
+ * token, the intent off) is not.
  */
 export async function loadDiscordWorkspaces(
   store: TokenStore, log: Logger, signal: AbortSignal, loader: DiscordLoader, now: () => number = Date.now,
-): Promise<{ adapters: Adapter[]; retried: string[]; waits: boolean }> {
+): Promise<{ adapters: Adapter[]; retried: string[]; waits: boolean; retry?: true }> {
   if (!(await store.has({ kind: 'discord-token' }))) return { adapters: [], retried: [], waits: true }
   const token = await store.get({ kind: 'discord-token' }, signal)
   if (!token) {
@@ -132,9 +140,22 @@ export async function loadDiscordWorkspaces(
   try {
     return { ...(await loader(token, { log, signal, now })), waits: false }
   } catch (err) {
+    if (err instanceof TransientBeforeSend || err instanceof Unknown || err instanceof RateLimited) {
+      log('warn', 'Discord did not load yet; it is loaded again later', { err })
+      return { adapters: [], retried: ['discord:*'], waits: false, retry: true }
+    }
     log('warn', 'Discord did not load', { err })
     return { adapters: [], retried: [], waits: false }
   }
+}
+
+/**
+ * For watchForWorkspaces' `retryDiscord`: loads Discord again in full, as
+ * start-up does (REST reads only, no login), and says whether it would load.
+ * What it built is dropped: the restart that follows loads it for real.
+ */
+export function discordLoadable(store: TokenStore, log: Logger, loader: DiscordLoader, withinMs: number = LOAD_MS): () => Promise<boolean> {
+  return async () => (await loadDiscordWorkspaces(store, log, AbortSignal.timeout(withinMs), loader)).adapters.length > 0
 }
 
 /**
@@ -151,7 +172,7 @@ export async function loadWorkspaces(
   const discord = await loadDiscordWorkspaces(store, log, signal, loader, now)
   const retried = new Set<string>(slack.retried === 'all' ? ['slack:*'] : slack.retried)
   for (const w of discord.retried) retried.add(w)
-  return { adapters: [...slack.adapters, ...discord.adapters], retried, discordWaits: discord.waits }
+  return { adapters: [...slack.adapters, ...discord.adapters], retried, discordWaits: discord.waits, ...(discord.retry && { discordRetry: true }) }
 }
 
 /** Both tokens of a workspace are stored; asks nobody for access. */
@@ -184,10 +205,16 @@ export async function watchForWorkspaces(opts: {
    * once it is stored and readable, that counts as more. Never after a token that was read.
    */
   watchDiscord?: boolean
+  /**
+   * The token was read but Discord did not load for a transient reason
+   * (LoadedWorkspaces.discordRetry): resolves true once it would load now
+   * (discordLoadable). Asked ever more rarely while it does not.
+   */
+  retryDiscord?: () => Promise<boolean>
 }): Promise<() => void> {
   const watchDiscord = opts.watchDiscord === true
   const slackDone = opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded
-  if (slackDone && !watchDiscord) return () => {}
+  if (slackDone && !watchDiscord && !opts.retryDiscord) return () => {}
   const everyMs = opts.everyMs ?? TOKEN_CHECK_MS
   let delay = everyMs
   // A stored Discord token the store would not give is asked for ever more rarely, as Slack's are.
@@ -207,6 +234,16 @@ export async function watchForWorkspaces(opts: {
         if (await opts.store.get({ kind: 'discord-token' })) {
           if (stopped) return
           opts.log('info', 'a Discord token is stored now; restarting')
+          stop()
+          opts.onMore()
+          return
+        }
+        discordReadAt = Date.now() + discordDelay
+        discordDelay = Math.min(discordDelay * 2, opts.maxMs ?? TOKEN_CHECK_MAX_MS)
+      } else if (opts.retryDiscord && Date.now() >= discordReadAt) {
+        if (await opts.retryDiscord()) {
+          if (stopped) return
+          opts.log('info', 'Discord loads now; restarting')
           stop()
           opts.onMore()
           return

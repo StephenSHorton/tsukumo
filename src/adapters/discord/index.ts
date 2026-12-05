@@ -49,8 +49,9 @@ const WAIT_MS = { first: 1_000, max: 10_000 }
 
 /**
  * Start-up reads wait out transient failures (at logon the network may not be
- * up yet) until the start-up signal ends: the router does not load Discord
- * again on its own. A refusal (a bad token) is thrown at once.
+ * up yet) until the start-up signal ends; the last one is thrown, and the
+ * router's watcher loads Discord again later (4.3). A refusal (a bad token) is
+ * thrown at once.
  */
 async function untilSignal<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
   for (let wait = WAIT_MS.first; ; wait = Math.min(wait * 2, WAIT_MS.max)) {
