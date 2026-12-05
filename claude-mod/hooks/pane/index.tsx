@@ -1,14 +1,16 @@
-// The Tsukumo pane (design v2, 8.5): a header (Slack's mark, accounts, the
-// assistant, warnings), then drafts and the inbox as compact rows. Drawn from
-// plain data; register.tsx reads the state and hands in the actions.
+// The Tsukumo pane (design v2, 8.5): a header (each platform's mark, the
+// accounts, the assistant, warnings), then drafts (Slack only) and the inbox as
+// compact rows. Drawn from plain data; register.tsx reads the state and hands
+// in the actions.
 
 import type { Link, RouterStatus } from '../../types'
-import { slackUp } from '../health'
-import { MARK_GLYPH, SLACK, slackMarkSvg } from '../look'
+import { allUp } from '../health'
+import { SLACK } from '../look'
 import { type DraftsActions, type DraftsModel, draftsSection } from './drafts'
 import { type InboxActions, type InboxModel, inboxSection } from './inbox'
 import { noticesOf } from '../notices'
 import { noticesSection, type NoticesActions } from './notices'
+import { downPlatforms, hasSlack, LOOK, platformMark, platformsOf } from './platform'
 import type { Ui } from './row'
 
 export const PANE_ID = 'tsukumo'
@@ -23,13 +25,18 @@ export type PaneModel = DraftsModel &
 
 export type PaneActions = InboxActions & DraftsActions & NoticesActions & { refresh: () => void }
 
-/** Slack's state in one phrase, and whether it is fine. */
-export function slackState(status: RouterStatus | null): { text: string; isUp: boolean } {
+/** The accounts' state in one phrase, and whether all is fine. A down account is named with its platform. */
+export function accountsState(status: RouterStatus | null): { text: string; isUp: boolean } {
   if (!status) return { text: 'router not reached', isUp: false }
-  if (status.accounts.length === 0) return { text: 'no Slack account (/tsukumo setup)', isUp: false }
+  if (status.accounts.length === 0) return { text: 'no Slack or Discord account (/tsukumo setup)', isUp: false }
   const down = status.accounts.find(a => a.state !== 'up')
-  if (down) return { text: `${down.workspaceName} ${down.state}${down.detail ? `: ${down.detail}` : ''}`, isUp: false }
-  return { text: `${status.accounts.map(a => a.workspaceName).join(', ')} up`, isUp: slackUp(status) }
+  if (down) return { text: `${LOOK[down.platform].name} ${down.workspaceName} ${down.state}${down.detail ? `: ${down.detail}` : ''}`, isUp: false }
+  return { text: `${status.accounts.map(a => a.workspaceName).join(', ')} up`, isUp: allUp(status) }
+}
+
+/** Drafts are Slack's alone (U17): their sections show with a Slack account, or, with no status, while drafts are known. */
+export function showsDrafts(status: RouterStatus | null, drafts: readonly unknown[]): boolean {
+  return status ? hasSlack(status) : drafts.length > 0
 }
 
 /** Something to say about the assistant link: it died, another session holds the role, or the role moved away (4.3). */
@@ -43,16 +50,17 @@ export function assistantWord(status: RouterStatus | null, sessionId: string): '
   return status.assistant.sessionId === sessionId ? 'here' : 'elsewhere'
 }
 
-/** The mark: Slack's four colours where the surface draws SVG, a glyph in one of them elsewhere; grey when not connected. */
-export function mark(ui: Ui, isUp: boolean, color: string = SLACK.blue) {
-  const { Svg, Text } = ui
-  if (Svg) return <Svg key="mark" source={slackMarkSvg(isUp ? undefined : '#8a8a8a')} alt="Slack" width={14} height={14} />
-  return isUp ? <Text color={color}>{MARK_GLYPH}</Text> : <Text dimColor>{MARK_GLYPH}</Text>
+/** The header's marks: one per platform with an account, grey where one is down; Slack's alone while nothing is known. */
+function marks(ui: Ui, status: RouterStatus | null, isUp: boolean) {
+  const platforms = platformsOf(status)
+  const down = status ? downPlatforms(status) : []
+  return (platforms.length > 0 ? platforms : (['slack'] as const)).map(p => platformMark(ui, p, isUp || (platforms.length > 0 && !down.includes(p))))
 }
 
 export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
   const { Box, Text, Button } = ui
-  const slack = slackState(model.status)
+  const accounts = accountsState(model.status)
+  const withDrafts = showsDrafts(model.status, model.drafts)
   const who = assistantWord(model.status, model.sessionId)
   const warnings = model.status?.warnings ?? []
   const linkDown = linkTrouble(model.link)
@@ -60,9 +68,9 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
     <Box flexDirection="column" paddingX={1}>
       <Box justifyContent="space-between">
         <Box gap={1}>
-          {mark(ui, slack.isUp)}
+          {marks(ui, model.status, accounts.isUp)}
           <Text bold>Tsukumo</Text>
-          <Text color={slack.isUp ? undefined : SLACK.red}>{slack.text}</Text>
+          <Text color={accounts.isUp ? undefined : SLACK.red}>{accounts.text}</Text>
           <Text dimColor>{`· assistant ${who}`}</Text>
           {model.status?.paused ? <Text color={SLACK.yellow}>· paused</Text> : null}
         </Box>
@@ -78,10 +86,12 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
           {w}
         </Text>
       ))}
-      {noticesSection(ui, { notices: noticesOf(model.status), canOpen: model.canOpen, now: model.now }, act)}
-      <Box marginTop={1} flexDirection="column">
-        {draftsSection(ui, model, act)}
-      </Box>
+      {withDrafts ? noticesSection(ui, { notices: noticesOf(model.status), canOpen: model.canOpen, now: model.now }, act) : null}
+      {withDrafts ? (
+        <Box marginTop={1} flexDirection="column">
+          {draftsSection(ui, model, act)}
+        </Box>
+      ) : null}
       {inboxSection(ui, model, act)}
     </Box>
   )

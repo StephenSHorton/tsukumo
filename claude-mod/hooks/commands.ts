@@ -26,12 +26,12 @@ export const USAGE = [
   '/tsukumo status                            router, accounts, inbox, drafts, warnings',
   '/tsukumo assistant here [--take-over] | off   make this session your chat assistant, or stop',
   '/tsukumo pause | resume                    stop or restart wakes (messages keep queueing)',
-  '/tsukumo policy                            list your rules',
+  "/tsukumo policy                            list your rules and each platform's default",
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
-  '/tsukumo drafts                            drafts not in your Slack message box yet (once there, a draft is yours)',
-  '/tsukumo drafts dismiss <id>               take a failed draft (Slack refused it) off the list',
+  '/tsukumo drafts                            Slack: drafts not in your message box yet (once there, a draft is yours)',
+  '/tsukumo drafts dismiss <id>               Slack: take a failed draft (Slack refused it) off the list',
   '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, sdkPostsAsPerson',
-  '/tsukumo setup                             how to connect Slack',
+  '/tsukumo setup                             how to connect Slack or Discord',
 ].join('\n')
 
 export const SETTING_KEYS: readonly string[] = ['catchupHours', 'draftStaleHours', 'slack.workingReaction', 'notifyToSelfDm', 'sdkPostsAsPerson']
@@ -44,6 +44,51 @@ export const PLATFORMS: readonly Platform[] = ['slack', 'discord']
 export function settingValue(raw: string): string | number | boolean {
   if (raw === 'true' || raw === 'false') return raw === 'true'
   return raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : raw
+}
+
+/** A policy target, or a conversation name to look up, or why it is refused. */
+export type ScopeTarget = PolicyScope | { lookupName: string } | string
+
+const SNOWFLAKE = /^\d{17,20}$/
+const SLACK_CONVERSATION = /^slack:T[A-Z0-9]+\/[A-Z0-9]+$/
+const DISCORD_CONVERSATION = /^discord:(?:\d{17,20}|@me)\/\d{17,20}$/
+
+/**
+ * What `/tsukumo policy <scope> <target>` names, from the target as typed and
+ * the router's accounts (15.2). Where one platform is meant it is the only one
+ * with an account, else it must be named. A Discord sender rule holds in every
+ * server and in DMs, so its workspace is the DM one.
+ */
+export function scopeFor(scope: ScopeKind, target: string, accounts: ReadonlyArray<{ platform: Platform; workspace: string }>): ScopeTarget {
+  const platforms = PLATFORMS.filter(p => accounts.some(a => a.platform === p))
+  const only = platforms.length === 1 ? platforms[0] : platforms.length === 0 ? 'slack' : undefined
+  switch (scope) {
+    case 'default': {
+      const platform = PLATFORMS.find(p => p === target)
+      return platform ? { kind: 'default', platform } : 'The default target is a platform: slack or discord.'
+    }
+    case 'kind': {
+      const [first = '', second] = target.split(/\s+/)
+      const named = PLATFORMS.find(p => p === first)
+      const platform = second === undefined ? only : named
+      const conversationKind = RULE_KINDS.find(k => k === (second ?? first))
+      if (!conversationKind) return `Kinds: ${RULE_KINDS.join(', ')}.`
+      return platform ? { kind: 'kind', platform, conversationKind } : `Name the platform too: kind slack ${conversationKind} or kind discord ${conversationKind}.`
+    }
+    case 'sender': {
+      const discord = /^(?:discord[:/])?(\d{17,20})$/.exec(target)
+      if (discord?.[1] && SNOWFLAKE.test(discord[1])) return { kind: 'sender', platform: 'discord', workspace: 'discord:@me', userId: discord[1] }
+      const m = /^(?:(T[A-Z0-9]{1,19})\/)?([A-Z0-9]{2,20})$/.exec(target)
+      if (!m?.[2]) return 'Give a Slack user id (U…, or T…/U… with more than one workspace) or a Discord user id (digits).'
+      const slack = accounts.filter(a => a.platform === 'slack')
+      const workspace = m[1] ? `slack:${m[1]}` : slack.length === 1 ? slack[0]?.workspace : undefined
+      return workspace ? { kind: 'sender', platform: 'slack', workspace, userId: m[2] } : 'Name the workspace too: T…/U…'
+    }
+    case 'conversation': {
+      if (SLACK_CONVERSATION.test(target) || DISCORD_CONVERSATION.test(target)) return { kind: 'conversation', ref: target }
+      return { lookupName: target.replace(/^#/, '') }
+    }
+  }
 }
 
 export function parseCommand(args: string): Command {
@@ -98,11 +143,15 @@ export function parseCommand(args: string): Command {
 }
 
 export const SETUP_TEXT = [
-  'Tsukumo connects to Slack through a Slack app of your own (one per person and per listening machine).',
-  'In a terminal, from the Tsukumo checkout, run:  bun run setup',
-  'It walks you through creating the app from slack/manifest.json and stores the tokens in the Keychain.',
-  'Then  bun run deploy  installs the router as a login service (macOS), so it is always on.',
-  'It prints the two commands that install this plugin from the deployed copy, if this is not that one already.',
+  'In a terminal, from the Tsukumo checkout:',
+  '  Slack:    bun run setup',
+  '            a Slack app of your own (one per person and per listening machine), made from slack/manifest.json;',
+  '            its tokens go in the Keychain (elsewhere in a private .env).',
+  '  Discord:  bun run setup discord',
+  '            your bot token, from a hidden prompt or a pipe (bun run setup discord < token-file), checked and stored;',
+  '            it prints the invite link. On Discord replies go out as the bot, and nothing is held for you.',
+  'Then  bun run deploy  installs the router as a login service (macOS: launchd; Windows: the Task Scheduler task \\Tsukumo\\Router), so it is always on.',
+  'It prints the commands that install this plugin from the deployed copy, if this is not that one already.',
   'Never paste a token into a chat.',
 ].join('\n')
 
@@ -119,7 +168,8 @@ export function statusText(s: RouterStatus, sessionId: string): string {
     ...accounts,
     `Assistant: ${assistant}`,
     `Inbox: ${inbox.length ? inbox.join(', ') : 'empty'}${s.overdue ? `; ${s.overdue} overdue` : ''}`,
-    `Drafts: ${s.pendingDrafts} pending${s.staleDrafts ? `, ${s.staleDrafts} stale` : ''}`,
+    // Drafts are Slack's alone (U17).
+    ...(s.accounts.some(a => a.platform === 'slack') ? [`Drafts: ${s.pendingDrafts} pending${s.staleDrafts ? `, ${s.staleDrafts} stale` : ''}`] : []),
     ...(s.beyondLookback ? [`${s.beyondLookback} messages beyond the lookback window, not woken (see the pane)`] : []),
     ...s.warnings.map(w => `Warning: ${w}`),
   ].join('\n')
@@ -128,7 +178,8 @@ export function statusText(s: RouterStatus, sessionId: string): string {
 function scopeText(scope: PolicyScope): string {
   switch (scope.kind) {
     case 'sender':
-      return `sender ${scope.workspace}/${scope.userId}`
+      // A Discord user id is global: the rule holds in every server and in DMs (15.2).
+      return scope.platform === 'discord' ? `sender discord ${scope.userId}` : `sender ${scope.workspace}/${scope.userId}`
     case 'conversation':
       return `conversation ${scope.ref}`
     case 'kind':
@@ -138,10 +189,13 @@ function scopeText(scope: PolicyScope): string {
   }
 }
 
-/** `/tsukumo policy`: each rule with when and how it was set (15.2). */
+/** Each platform's built-in default tier (15.2 step 5, Q5). */
+export const DEFAULTS_LINE = 'Built-in defaults: Slack draft, Discord auto (nothing is held on Discord: a draft rule there posts like auto).'
+
+/** `/tsukumo policy`: each rule with when and how it was set (15.2), then each platform's built-in default. */
 export function policyText(rules: readonly PolicyRule[]): string {
-  if (rules.length === 0) return 'No rules: Slack messages default to draft.'
-  return rules.map(r => `${scopeText(r.scope)} → ${r.tier} (set ${new Date(r.setAt).toISOString()} by ${r.setVia})`).join('\n')
+  const lines = rules.map(r => `${scopeText(r.scope)} → ${r.tier} (set ${new Date(r.setAt).toISOString()} by ${r.setVia})`)
+  return [...(rules.length === 0 ? ['No rules.'] : lines), DEFAULTS_LINE].join('\n')
 }
 
 const DELIVERY_WORD: Record<NonNullable<DraftView['delivery']>, string> = {

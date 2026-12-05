@@ -60,8 +60,9 @@ function messagesIn(r: unknown): number {
 
 /** Where a ref points, in words a person reads: DM, channel or thread, never ids. */
 export function placeOf(ref: string, thread: string): string {
-  const conv = /^[a-z]+:[A-Z0-9]+\/([A-Z0-9]+)/.exec(ref)?.[1] ?? ''
-  const where = conv.startsWith('D') ? 'DM' : conv.startsWith('G') ? 'group DM' : conv ? 'channel' : ''
+  const discord = /^discord:(@me|\d{17,20})\/\d{17,20}/.exec(ref)?.[1]
+  const conv = /^slack:[A-Z0-9]+\/([A-Z0-9]+)/.exec(ref)?.[1] ?? ''
+  const where = discord ? (discord === '@me' ? 'DM' : 'channel') : conv.startsWith('D') ? 'DM' : conv.startsWith('G') ? 'group DM' : conv ? 'channel' : ''
   return thread ? (where ? `${where} thread` : 'thread') : where
 }
 
@@ -75,12 +76,12 @@ export function draftWhere(why: string): string {
 }
 
 /** send_as_me's verb and outcome from what the router answered, never from what was asked. */
-function sendDone(r: unknown): Pick<ToolLine, 'verb' | 'outcome' | 'bad'> {
+function sendDone(r: unknown, isDiscord: boolean): Pick<ToolLine, 'verb' | 'outcome' | 'bad'> {
   const res = r as { status?: unknown; why?: unknown }
   const why = s(res?.why)
   switch (res?.status) {
     case 'posted':
-      return { verb: 'Posted', outcome: 'sent from your account', bad: false }
+      return { verb: 'Posted', outcome: isDiscord ? 'sent as your bot' : 'sent from your account', bad: false }
     case 'queued_draft':
       return { verb: 'Drafted', outcome: draftWhere(why), bad: false }
     case 'refused':
@@ -108,10 +109,13 @@ function rowOf(name: string, a: Args, output: unknown, done: boolean, errored: b
   switch (name) {
     case 'send_as_me': {
       const place = placeOf(s(a.conversation) || s(a.reply_to), s(a.thread))
-      const head = stop ?? (done ? sendDone(r) : { verb: a.needs_approval === true ? 'Drafting' : 'Sending', outcome: '', bad: false })
+      // Discord holds nothing (U17): needs_approval drafts nothing there, so it is not shown as asking for you.
+      const isDiscord = a.platform === 'discord' || (r as { platform?: unknown } | undefined)?.platform === 'discord'
+      const isHeld = a.needs_approval === true && !isDiscord
+      const head = stop ?? (done ? sendDone(r, isDiscord) : { verb: isHeld ? 'Drafting' : 'Sending', outcome: '', bad: false })
       return {
         ...head,
-        detail: [place, a.needs_approval === true && s(a.reason) ? `needs you: ${oneLine(s(a.reason), 70)}` : ''].filter(Boolean).join(' · '),
+        detail: [place, isHeld && s(a.reason) ? `needs you: ${oneLine(s(a.reason), 70)}` : ''].filter(Boolean).join(' · '),
         body: s(a.text),
       }
     }

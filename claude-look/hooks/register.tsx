@@ -1,5 +1,5 @@
 // How Tsukumo's wakes look in Claude Code: the prompt the tsukumo plugin
-// submits when a Slack message comes in, drawn as one box that is collapsed
+// submits when a Slack or Discord message comes in, drawn as one box that is collapsed
 // (a line: the conversation, who said what) and opens on a click (where
 // Claude Code takes the mouse) or on ctrl+o (every row open).
 //
@@ -11,7 +11,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput } from 'claude-code'
 
-import { ACCENT, MARK, MARK_PLAIN, type WakeCard, collapsed, footer, keyOf, readWake, timeOf, toggleLabel } from './card'
+import { MARK_PLAIN, type WakeCard, collapsed, footer, keyOf, lookOf, readWake, timeOf, toggleLabel } from './card'
 import { toolLine } from './tool'
 
 const RED = '#E01E5A'
@@ -62,14 +62,15 @@ async function drawWake($: EngineInterface, e: RenderInput<'UserMessage'>, next:
   const ui = $.ui.resolve(e)
   const { Box, Button, Text } = ui
   const plain = await isPlain($)
-  const accent = plain ? undefined : ACCENT
+  const look = lookOf(card.platform)
+  const accent = plain ? undefined : look.accent
   const key = keyOf(card)
   const open = (await read($, openAtom)).includes(key)
   const line = collapsed(card)
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={accent} paddingX={1}>
       <Box gap={1}>
-        <Text color={accent}>{plain ? MARK_PLAIN : MARK}</Text>
+        <Text color={accent}>{plain ? MARK_PLAIN : look.mark}</Text>
         <Box flexShrink={0}>
           <Text bold>{line.where}</Text>
         </Box>
@@ -96,11 +97,12 @@ async function drawTool($: EngineInterface, e: RenderInput<'ToolUse'>, next: (e:
   if (!line) return next(e)
   const { Box, Text } = $.ui.resolve(e)
   const plain = await isPlain($)
-  const accent = plain ? undefined : ACCENT
+  const look = lookOf((e.props.input as { platform?: unknown } | undefined)?.platform)
+  const accent = plain ? undefined : look.accent
   return (
     <Box flexDirection="column">
       <Box gap={1}>
-        <Text color={accent}>{plain ? MARK_PLAIN : MARK}</Text>
+        <Text color={accent}>{plain ? MARK_PLAIN : look.mark}</Text>
         <Box flexShrink={0}>
           <Text bold>{line.verb}</Text>
         </Box>

@@ -3,7 +3,8 @@
 // dismissed; an open row shows the whole message and a Dismiss. No op lists the inbox, so another session shows the router's counts.
 
 import type { InboxRow, RouterStatus } from '../../types'
-import { age, plainSlack, tierColor } from '../look'
+import { age, tierColor } from '../look'
+import { platformOf, plainText } from './platform'
 import { itemRow, quoted, type Ui } from './row'
 
 export type InboxActions = {
@@ -57,11 +58,13 @@ export function inboxSection(ui: Ui, model: InboxModel, act: InboxActions) {
         ? model.rows.map(row => {
             const key = inboxKey(row.ref)
             const isOpen = model.expanded.includes(key)
+            const platform = platformOf(row.ref)
             return (
               <Box key={key} flexDirection="column">
                 {itemRow(ui, {
                   key,
                   isOpen,
+                  platform,
                   from: row.from,
                   conversation: row.conversation,
                   chip: { text: row.tier, color: tierColor(row.tier) },
@@ -72,7 +75,7 @@ export function inboxSection(ui: Ui, model: InboxModel, act: InboxActions) {
                 })}
                 {isOpen ? (
                   <Box key={`open-${key}`} flexDirection="column" paddingLeft={2}>
-                    {quoted(ui, key, plainSlack(row.text))}
+                    {quoted(ui, key, plainText(platform, row.text))}
                     {row.summary !== undefined ? <Text wrap="wrap">{row.summary}</Text> : null}
                     <Text dimColor>{`${row.reason.replace(/_/g, ' ')} · ${STATE_WORD[row.state]}`}</Text>
                     <Box gap={1}>

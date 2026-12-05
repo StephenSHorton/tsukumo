@@ -18,6 +18,14 @@ export const MARK = '❖'
 export const MARK_PLAIN = '*'
 /** Slack blue, readable on light and dark: the box and the sender. */
 export const ACCENT = '#36C5F0'
+/** Discord's mark and colour (Blurple), as the tsukumo pane draws them. */
+export const DISCORD_MARK = '◈'
+export const DISCORD_ACCENT = '#5865F2'
+
+/** The mark and accent of a wake or tool call by its platform: Discord's for discord, else Slack's. */
+export function lookOf(platform: unknown): { mark: string; accent: string } {
+  return platform === 'discord' ? { mark: DISCORD_MARK, accent: DISCORD_ACCENT } : { mark: MARK, accent: ACCENT }
+}
 
 export type WakeMessage = {
   from: string

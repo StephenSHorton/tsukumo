@@ -1,7 +1,9 @@
 // What is wrong that the person should act on, in a session that is not the
-// assistant (design v2, 8.5 Card, U14). Pure: the router's answer in, words out.
+// assistant (design v2, 8.5 Card, U14). Pure: the router's answer in, words out,
+// each said in the name of the platform it is about (8.5 Per platform).
 
 import type { RouterStatus } from '../types'
+import { downPlatforms, namesOf, platformsOf } from './pane/platform'
 
 /** The socket is asked this often while all is well, and at every watchdog tick while something is wrong. */
 export const CHECK_EVERY_MS = 30_000
@@ -18,8 +20,8 @@ export function waitingCount(status: RouterStatus): number {
   return queued + delivered + appended
 }
 
-/** Slack itself is connected, on every workspace. */
-export function slackUp(status: RouterStatus): boolean {
+/** Every account is connected, on every platform. */
+export function allUp(status: RouterStatus): boolean {
   return status.accounts.length > 0 && status.accounts.every(a => a.state === 'up')
 }
 
@@ -35,8 +37,8 @@ export function isListening(status: RouterStatus): boolean {
 export function troubleOf(status: RouterStatus): string | null {
   if (status.starting) return null
   if (status.accounts.length === 0) return 'Slack: no account (/tsukumo setup)'
-  if (!slackUp(status)) return 'Slack disconnected'
-  if (!isListening(status) && !status.paused && waitingCount(status) > 0) return 'Slack: no session listening'
+  if (!allUp(status)) return `${namesOf(downPlatforms(status))} disconnected`
+  if (!isListening(status) && !status.paused && waitingCount(status) > 0) return `${namesOf(platformsOf(status))}: no session listening`
   return null
 }
 

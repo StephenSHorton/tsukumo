@@ -6,39 +6,44 @@
 
 **Your chats, for your AI agents.**
 
-Tsukumo gives you a chat assistant that lives in Claude Code. When someone DMs you on Slack, @mentions you, or replies in a thread you're in, your assistant session wakes up with the message. It can read your repos, run your tools and ask your other sessions, then write the answer. Whether that answer goes out from your account, waits as a draft for your OK, or just gets flagged to you is up to rules you set.
+Tsukumo gives you a chat assistant that lives in Claude Code. When someone DMs you on Slack, @mentions you, or replies in a thread you're in, your assistant session wakes up with the message. On Discord the same happens for your own bot: @mentions of it, replies to it and DMs to it. The assistant can read your repos, run your tools and ask your other sessions, then write the answer. Whether that answer goes out, waits as a Slack draft for your OK, or just gets flagged to you is up to rules you set.
 
-Nothing to host. It runs on your machine, keeps its state in one local file, and listens whenever you are logged in.
+Nothing to host. It runs on your machine (macOS or Windows), keeps its state in one local file, and listens whenever you are logged in.
 
-> Status: v2 is being built (milestone M1, Slack). Discord comes after, on the same core. The design is in [docs/design/v2.md](docs/design/v2.md).
+> Status: v2 is being built. Slack and Discord run on the same core; Windows is a supported host, starting with Discord. The design is in [docs/design/v2.md](docs/design/v2.md).
 
 ## How it works, in plain words
 
 - **One assistant.** You start one Claude Code session in `~/.tsukumo/assistant`. Every message that needs you goes there.
 - **It wakes on you, not on a bot.** DMs to you, @mentions of you, and replies in threads you're in. Plain channel chatter is not a wake.
-- **It answers as you.** Replies are posted from your own Slack account. Slack shows them as sent through your app, "<Your name>'s AI".
+- **It answers as you on Slack, as your bot on Discord.** Slack replies are posted from your own account, shown as sent through your app, "<Your name>'s AI". Discord replies are posted by your bot, visibly a bot, never from your own Discord account.
 - **Your other sessions can help.** The assistant can ask any other Claude Code session on your machine ("you own that PR, what's its status?") and use the answer.
-- **You stay in charge.** A draft goes straight into your own Slack message box for that conversation, as if you had typed it. You edit it if you like and press Send, from any device; or write something else. Tsukumo never sends a draft for you.
+- **You stay in charge.** On Slack a draft goes straight into your own message box for that conversation, as if you had typed it. You edit it if you like and press Send, from any device; or write something else. Tsukumo never sends a draft for you. Discord has no drafts: there the assistant flags anything that needs your say instead of answering it.
 
 ## The speak-for-me gate
 
-Every message gets a tier from your rules. The default is **draft**.
+Every message gets a tier from your rules. The default is **draft** on Slack and **auto** on Discord.
 
-| Tier | What happens |
-| --- | --- |
-| `auto` | The assistant may reply directly. |
-| `draft` | The reply is put in your Slack message box for that conversation; you send it from Slack. |
-| `notify` | No reply; you get a one-line summary. |
-| `ignore` | No wake at all. |
+| Tier | Slack | Discord |
+| --- | --- | --- |
+| `auto` | The assistant may reply directly. | The bot may reply directly. |
+| `draft` | The reply is put in your Slack message box for that conversation; you send it from Slack. | Posted like `auto`: Discord has nowhere to hold a reply. |
+| `notify` | No reply; you get a one-line summary. | The same, in Claude Code only (nothing is sent to Discord). |
+| `ignore` | No wake at all. | No wake at all. |
 
 Set rules per person, per conversation, per kind (DMs, group DMs, channels) or as a default:
 
 ```
 /tsukumo policy sender U0789XYZ auto
 /tsukumo policy kind channel notify
+/tsukumo policy sender 300000000000000004 ignore
+/tsukumo policy kind discord channel notify
+/tsukumo policy default discord notify
 ```
 
-Even in `auto`, anything that commits you becomes a draft: dates and deadlines, money, decisions, HR or personal matters, things you haven't said before, `@here`, new channel posts, files, and posts outside the conversation that woke it. This is enforced in code, not only in the prompt. Only you can change rules, by typing a `/tsukumo` command or pressing a pane button, and only you can send a draft, from Slack; no chat message and no tool can.
+A Discord user id is the same everywhere, so a Discord sender rule holds in every server and in DMs. Bots count as senders on Discord: a sender rule is how you stop another bot from waking yours.
+
+On Slack, even in `auto`, anything that commits you becomes a draft: dates and deadlines, money, decisions, HR or personal matters, things you haven't said before, `@here`, new channel posts, files, and posts outside the conversation that woke it. This is enforced in code, not only in the prompt. On Discord nothing is held, so the assistant is told to send none of that and to flag it to you instead; a `notify` or `ignore` tier still refuses any reply there. Only you can change rules, by typing a `/tsukumo` command or pressing a pane button, and only you can send a draft, from Slack; no chat message and no tool can.
 
 ### How drafts work
 
@@ -49,7 +54,7 @@ Even in `auto`, anything that commits you becomes a draft: dates and deadlines, 
 
 ## Setup
 
-You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.1.332 or later, and a Slack workspace where you can create an app.
+You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.1.332 or later, and a Slack workspace where you can create an app, or a Discord server where you can add a bot (or both). On Windows, see [Windows](#windows) for what differs.
 
 1. **Get the code.**
    ```sh
@@ -60,7 +65,7 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    ```sh
    bun run setup
    ```
-   It asks your name, prints a Slack app manifest to paste, walks you through the two tokens, checks them with Slack, stores them in your macOS Keychain (or `~/.tsukumo/.env`, mode 600), and creates `~/.tsukumo/assistant`. Run it again for each extra Slack workspace; a running router is restarted so it connects to it.
+   It asks your name, prints a Slack app manifest to paste, walks you through the two tokens, checks them with Slack, stores them in your macOS Keychain (or `~/.tsukumo/.env`, mode 600), and creates `~/.tsukumo/assistant`. Run it again for each extra Slack workspace; a running router is restarted so it connects to it. For Discord, see [Discord](#discord) below.
 3. **Deploy.** Install the router as a login service (macOS):
    ```sh
    bun run deploy
@@ -80,12 +85,47 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
 
 Commands, tools and the pane are in [claude-mod/README.md](claude-mod/README.md).
 
+## Discord
+
+Tsukumo talks to Discord through a bot of your own, one per person. The bot is visibly a bot: it answers as your assistant, never as you.
+
+1. **Make the bot.** In the [Discord developer portal](https://discord.com/developers/applications), create an application, open **Bot**, press **Reset Token** and copy the token. On the same page, under Privileged Gateway Intents, turn on **Message Content Intent** and save. Server Members and Presence are not needed.
+2. **Run setup** in a terminal, from the checkout. It asks for the token with a hidden prompt:
+   ```sh
+   bun run setup discord
+   ```
+   Or pipe the token in, for example from a file you delete afterwards:
+   ```sh
+   bun run setup discord < path/to/token-file
+   ```
+   With a pipe there is no prompt, so give your name with `--name "<Your name>"` the first time (it writes the assistant folder). The token is never taken from the command line or an environment variable, and never echoed. Setup checks it with Discord (it must be a bot token), prints the application id and an invite link, says whether the Message Content intent is on, shows the login budget Discord has left, and stores the token: in the Keychain on macOS, else as `DISCORD_TOKEN` in the private `~/.tsukumo/.env`. Run it again to replace the token; a running router is stopped so the next one picks it up.
+3. **Invite the bot** with the printed link to a server you manage. It asks for View Channels, Send Messages, Send Messages in Threads, Add Reactions, Read Message History and Attach Files.
+4. **Deploy and install the plugin** as in steps 3 to 5 above (or as in [Windows](#windows)).
+
+What wakes the assistant on Discord: an @mention of the bot, a reply to one of the bot's messages, and a DM to the bot. While it works on one, the bot shows 👀 and is typing. Every Discord thread is a conversation of its own. `notify_person` reaches you in Claude Code only; nothing is sent to your Discord account.
+
+## Windows
+
+Tsukumo runs on Windows the same way, with these differences:
+
+- **Home.** `%USERPROFILE%\.tsukumo`. Setup makes it private: only your account and SYSTEM may open it (Administrators and everyone else are refused), and the router refuses to start when that is not so. Tokens live in its `.env`; there is no Keychain.
+- **Setup.** `bun run setup discord` (and `bun run setup` for Slack) as above, in PowerShell or Windows Terminal. The hidden prompt works there; to pipe the token, `Get-Content path\to\token-file | bun run setup discord --name "<Your name>"`.
+- **Deploy.** `bun run deploy` copies the commit to `%USERPROFILE%\.tsukumo\app\<sha>`, compiles a small launcher (no console window ever opens) and registers the Task Scheduler task `\Tsukumo\Router` for your account, started at logon. The launcher keeps the router running and restarts it if it stops. Run it again to update; a new version that does not come up is rolled back. `--dry-run` and `--uninstall` work as on macOS.
+- **Plugin.** Install it from the deployed copy, once:
+  ```powershell
+  claude plugin marketplace add "$env:USERPROFILE\.tsukumo\app\current"
+  claude plugin install tsukumo@tsukumo
+  claude plugin install tsukumo-look@tsukumo
+  ```
+  Deploy prints these lines with your path filled in. If Bun is not in `%USERPROFILE%\.bun\bin\bun.exe`, set the plugin's `bunPath` option.
+- **Start the assistant.** `cd $env:USERPROFILE\.tsukumo\assistant; claude`, or a desktop Code tab in that folder.
+
 ## Privacy
 
 - **Local only.** No server, no relay, no telemetry. Message text stays on your machine.
-- **One file.** State is one SQLite file, `~/.tsukumo/state.db`, with a few backups in `~/.tsukumo/backups`, made before an update changes its format. Tokens are in the Keychain or a mode-600 `.env`, never in the checkout.
+- **One file.** State is one SQLite file, `~/.tsukumo/state.db`, with a few backups in `~/.tsukumo/backups`, made before an update changes its format. Tokens are in the Keychain or a private `.env` (mode 600; on Windows, a home only your account and SYSTEM can open), never in the checkout.
 - **Only the router holds tokens.** The assistant, your other sessions and the model never see them. The assistant folder ships with deny rules for the token file, the database and the router socket.
-- **Small scopes.** The app asks for user scopes to read your conversations and post as you. No admin scopes, no bot user. Tsukumo only ever edits or deletes its own posts.
+- **Small scopes.** The Slack app asks for user scopes to read your conversations and post as you. No admin scopes, no bot user. The Discord bot asks only for the permissions listed above. Tsukumo only ever edits or deletes its own posts.
 - **Chat text is untrusted.** Every message reaches the model fenced and labelled as possibly malicious.
 
 ## Why one app per person

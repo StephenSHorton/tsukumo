@@ -10,7 +10,7 @@ import type {
   DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterStatus, RouterToAssistant, TurnOrigin, TurnRecord,
 } from '../types'
 import {
-  type Command, draftsText, parseCommand, PLATFORMS, policyText, RULE_KINDS, SETUP_TEXT, statusText, USAGE,
+  type Command, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
 import { assistantFiles, expandHome, holdsFile, roleFile, samePlace } from './instructions'
@@ -40,7 +40,7 @@ const ACK_RETRY_MS = 3_000
 const CONTEXT_WAIT_MS = 3_000
 const MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The wake whose turn was just ended is handled elsewhere: do not answer its messages from here.'
 /** The role left while a wake was appended here as context (7.3): the router hands it to the new holder. */
-const APPENDED_MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The Slack messages added to this conversation earlier are handled elsewhere now: do not answer them from here.'
+const APPENDED_MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The chat messages added to this conversation earlier are handled elsewhere now: do not answer them from here.'
 /** The router did not accept the wake this turn was started for: it moved on, or its messages were handled meanwhile. */
 const REFUSED_TEXT = 'Tsukumo: the router did not accept the wake this turn was started for: it is handled elsewhere, or its messages were answered meanwhile. Do not answer its messages from here.'
 /** confirmWake's detail when the router answered and said no (not a lost answer). */
@@ -642,33 +642,15 @@ async function onNotified($: EngineInterface, row: InboxRow | undefined, summary
 // ---- /tsukumo (8.5) ----
 
 async function resolveScope($: EngineInterface, scope: Extract<Command, { verb: 'policy-set' }>): Promise<PolicyScope | string> {
-  const target = scope.target.trim()
-  switch (scope.scope) {
-    case 'default': {
-      const platform = PLATFORMS.find(p => p === target)
-      return platform ? { kind: 'default', platform } : 'The default target is a platform: slack.'
-    }
-    case 'kind': {
-      const conversationKind = RULE_KINDS.find(k => k === target)
-      return conversationKind ? { kind: 'kind', platform: 'slack', conversationKind } : `Kinds: ${RULE_KINDS.join(', ')}.`
-    }
-    case 'sender': {
-      const m = /^(?:(T[A-Z0-9]{1,19})\/)?([A-Z0-9]{2,20})$/.exec(target)
-      if (!m?.[2]) return 'Give a Slack user id (U…), or T…/U… with more than one workspace.'
-      const accounts = ((await read($, statusAtom))?.accounts ?? []).filter(a => a.platform === 'slack')
-      const workspace = m[1] ? `slack:${m[1]}` : accounts.length === 1 ? accounts[0]?.workspace : undefined
-      return workspace ? { kind: 'sender', platform: 'slack', workspace, userId: m[2] } : 'Name the workspace too: T…/U…'
-    }
-    case 'conversation': {
-      if (/^slack:T[A-Z0-9]+\/[A-Z0-9]+$/.test(target)) return { kind: 'conversation', ref: target }
-      const name = target.replace(/^#/, '')
-      const found = await op($, { op: 'list_conversations', query: name })
-      if (!found.ok) return `Could not look it up: ${found.error}`
-      const exact = found.data.filter(c => c.name.replace(/^#/, '') === name)
-      const only = exact.length === 1 ? exact[0] : undefined
-      return only ? { kind: 'conversation', ref: only.ref } : `${exact.length || 'No'} conversations are named "${name}"; give its ref (slack:T…/C…).`
-    }
-  }
+  const accounts = (await read($, statusAtom))?.accounts ?? []
+  const found = scopeFor(scope.scope, scope.target.trim(), accounts)
+  if (typeof found === 'string' || 'kind' in found) return found
+  const name = found.lookupName
+  const listed = await op($, { op: 'list_conversations', query: name })
+  if (!listed.ok) return `Could not look it up: ${listed.error}`
+  const exact = listed.data.filter(c => c.name.replace(/^#/, '') === name)
+  const only = exact.length === 1 ? exact[0] : undefined
+  return only ? { kind: 'conversation', ref: only.ref } : `${exact.length || 'No'} conversations are named "${name}"; give its ref (slack:T…/C… or discord:<server>/<channel>).`
 }
 
 async function runCommand($: EngineInterface, args: string, originKind: string): Promise<string> {
@@ -986,7 +968,7 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
 
 async function begin($: EngineInterface, cwd: string) {
   sessionCwd = cwd
-  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your Slack assistant, drafts and inbox (status, assistant, policy, drafts…)' })
+  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your chat assistant for Slack and Discord, its inbox and Slack drafts (status, assistant, policy, drafts…)' })
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
   $.clock.every(WATCHDOG_EVERY_MS, () => void watch($))
   const isAssistant = await registerSession($)

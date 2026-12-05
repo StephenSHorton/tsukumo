@@ -2,12 +2,13 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { draftsText, parseCommand, statusText, USAGE } from '../hooks/commands'
+import { DEFAULTS_LINE, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
 import { holdsFile } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
 import { isSlackLink } from '../hooks/notices'
 import { fitParts } from '../hooks/pane/band'
+import { leadingPlatform, platformOf, plainDiscord, plainText } from '../hooks/pane/platform'
 import { originAtStart, toolCallOrigin, wakeIdIn } from '../hooks/origin'
 import { enqueueWake, notifyText, rowsFrom, rowsNotified, withdrawFrom } from '../hooks/submit'
 import { buildOp, resultText, TOOLS } from '../hooks/tools'
@@ -1782,3 +1783,228 @@ function splitInTwo(text: string): [string, string] {
   const half = Math.floor(text.length / 2)
   return [text.slice(0, half), text.slice(half)]
 }
+
+// ---- Discord (8.5 Per platform, 8.3, U17) ----
+
+const G = '300000000000000001'
+const DCH = `discord:${G}/300000000000000002`
+const DMSG = `${DCH}/300000000000000003`
+const DISCORD_ACCOUNT = { platform: 'discord' as const, workspace: `discord:${G}`, workspaceName: 'Example Guild', selfUserId: '300000000000000009', state: 'up' as const }
+/** Discord only, with Slack-shaped leftovers that must not show: drafts and a notice. */
+const DISCORD_ONLY: RouterStatus = { ...QUIET, accounts: [DISCORD_ACCOUNT], pendingDrafts: 2, draftNotices: [NOTICE] }
+const DISCORD_DOWN: RouterStatus = { ...DISCORD_ONLY, accounts: [{ ...DISCORD_ACCOUNT, state: 'down' }] }
+const BOTH_DISCORD_DOWN: RouterStatus = { ...QUIET, accounts: [STATUS.accounts[0]!, { ...DISCORD_ACCOUNT, state: 'down' }] }
+
+function discordWake(): RouterToAssistant {
+  const conv = { ref: DCH, platform: 'discord' as const, workspace: `discord:${G}`, kind: 'channel' as const, name: '#general' }
+  const msg = {
+    ref: DMSG, platform: 'discord' as const, workspace: `discord:${G}`, conversation: DCH, conversationKind: 'channel' as const,
+    isThreadRoot: false, authorId: '300000000000000004', authorName: 'Sam', fromSelf: false, isBot: false,
+    text: 'hey <@300000000000000009> see <#300000000000000002> &amp; [the doc](https://example.com/doc) <:wave:300000000000000005>',
+    mentions: [], files: [], at: 0,
+  }
+  return {
+    type: 'wake', wakeId: WAKE, conversation: conv, tier: 'auto',
+    items: [{ msg, reason: 'mention' as const, tier: 'auto' as const }],
+    prompt: `[tsukumo wake ${WAKE}] discord · Example Guild · #general · tier auto · 1 message\n...`,
+  }
+}
+
+async function paneTexts($: Engine): Promise<string[]> {
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+  const texts = (await ui.findAll({ type: 'Text' })).map((t: { text: string }) => t.text)
+  await ui.unmount()
+  return texts
+}
+
+describe('Discord in the band and the pane (8.5 Per platform)', () => {
+  const discordOnly: Array<[string, RouterStatus]> = [
+    ['all quiet', DISCORD_ONLY],
+    ['messages waiting', { ...DISCORD_ONLY, inbox: { ...QUIET.inbox, queued: 2 } }],
+    ['disconnected', DISCORD_DOWN],
+    ['paused, with a warning', { ...DISCORD_ONLY, paused: true, warnings: ['w'] }],
+  ]
+  for (const [name, status] of discordOnly) {
+    test(`acceptance: with only Discord accounts the band never says Slack (${name})`, async ($, on) => {
+      const w = world(on, { attach: { chunks: [HELLO, pushed(status)], hold: NEVER } })
+      await start($, ASSISTANT_DIR)
+      await w.clock.settle()
+      const texts = await bandTexts($)
+      expect(texts.join(' ')).not.toContain('Slack')
+      expect(texts.slice(0, 2)).toEqual(['◈', 'Discord'])
+    })
+  }
+
+  test('the assistant band: Discord mark and name, waiting counts, and no draft parts', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...DISCORD_ONLY, inbox: { ...QUIET.inbox, queued: 2 } })], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['◈', 'Discord', '· 2 waiting'])
+  })
+
+  test('Discord disconnected: its mark and name grey, a short red message', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed(DISCORD_DOWN)], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['◈', 'Discord', '· disconnected'])
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect((await ui.find({ type: 'Text', text: '◈' }))?.props).toMatchObject({ dimColor: true })
+    await ui.unmount()
+  })
+
+  test('both platforms: each is named; only the one down is grey, and Slack keeps its drafts', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], pendingDrafts: 1 })], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    expect(await bandTexts($)).toEqual(['❖', 'Slack', '◈', 'Discord', '· 1 draft blocked'])
+  })
+
+  test('both platforms, Discord down: Slack stays coloured', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed(BOTH_DISCORD_DOWN)], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    expect((await ui.find({ type: 'Text', text: '❖' }))?.props.dimColor).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: '◈' }))?.props).toMatchObject({ dimColor: true })
+    expect((await ui.find({ type: 'Text', text: 'Discord' }))?.props).toMatchObject({ dimColor: true })
+    await ui.unmount()
+  })
+
+  test("off the terminal it draws Discord's logo, never Slack's", async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed(DISCORD_ONLY)], hold: NEVER } })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+    const svgs = await ui.findAll({ type: 'Svg' })
+    expect(svgs.map((s: { props: { alt?: string } }) => s.props.alt)).toEqual(['Discord'])
+    await ui.unmount()
+  })
+
+  const troubles: Array<[string, RouterStatus, string, string]> = [
+    ['Discord disconnected', DISCORD_DOWN, '◈', 'Discord disconnected'],
+    ['nobody listening on Discord', { ...DISCORD_ONLY, assistant: null, inbox: { ...QUIET.inbox, queued: 2 } }, '◈', 'Discord: no session listening'],
+    ['both platforms, Discord down', BOTH_DISCORD_DOWN, '◈', 'Discord disconnected'],
+    ['both platforms, nobody listening', { ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], assistant: null, inbox: { ...QUIET.inbox, queued: 1 } }, '❖', 'Slack and Discord: no session listening'],
+  ]
+  for (const [name, bad, glyph, text] of troubles) {
+    test(`every other session: ${name} is said in its platform's name and mark`, async ($, on) => {
+      const w = world(on, { socket: () => bad })
+      await start($)
+      await w.clock.advance(40_000)
+      expect(await bandTexts($)).toEqual([glyph, text])
+    })
+  }
+
+  test('the pane: a Discord row has its badge and plain Discord text; no drafts or notices, and no "Slack" anywhere', async ($, on) => {
+    const w = world(on, {
+      attach: { chunks: [HELLO, pushed(DISCORD_ONLY), line(discordWake())], hold: NEVER },
+      answer: r => (r.op === 'register_session' ? { ok: true, data: { secret: SECRET, isAssistant: true, status: DISCORD_ONLY } }
+        : r.op === 'status' ? { ok: true, data: DISCORD_ONLY } : r.op === 'list_drafts' ? { ok: true, data: [] } : undefined),
+    })
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    await commandAs($, '', 'composer')
+    await w.clock.settle()
+    const texts = await paneTexts($)
+    expect(texts.join(' ')).not.toContain('Slack')
+    expect(texts).not.toContain('Drafts')
+    expect(texts).toContain('◈ ')
+    expect(texts).toContain('◈')
+    expect(texts.join(' ')).toContain('Example Guild up')
+    expect(texts.find(t => t.startsWith('hey '))).toStartWith('hey @300000000000000009 see #300000000000000002')
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    await ui.press({ key: `row-i-${DMSG}` })
+    expect(await ui.find({ type: 'Text', text: '│ hey @300000000000000009 see #300000000000000002 &amp; the doc :wave:' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('the pane with both platforms keeps the Slack drafts section', async ($, on) => {
+    const both = { ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT] }
+    const w = world(on, { socket: () => both, answer: r => (r.op === 'status' ? { ok: true, data: both } : undefined) })
+    await start($)
+    await commandAs($, '', 'composer')
+    await w.clock.settle()
+    const texts = await paneTexts($)
+    expect(texts).toContain('Drafts')
+    expect(texts).toContain('❖')
+    expect(texts).toContain('◈')
+  })
+})
+
+describe('Discord words (8.3, 8.5, 15.2)', () => {
+  test('Discord markup reads plainly; Slack rules are not run on it, nor Discord rules on Slack text', () => {
+    expect(plainDiscord('<@300000000000000009> <@!300000000000000008> <@&300000000000000007> <#300000000000000002>')).toBe('@300000000000000009 @300000000000000008 @role #300000000000000002')
+    expect(plainDiscord('<a:party:300000000000000005> </deploy now:300000000000000006> <https://example.com/x> [docs](<https://example.com/d>)')).toBe(':party: /deploy now https://example.com/x docs')
+    expect(plainDiscord('at <t:1700000000:R>')).toBe('at 2023-11-14 22:13 UTC')
+    expect(plainDiscord('a &lt; b <x|y>')).toBe('a &lt; b <x|y>')
+    expect(plainText('slack', 'a &lt; b <https://e.com|y>')).toBe('a < b y')
+    expect(plainText('slack', '<#300000000000000002>')).toBe('<#300000000000000002>')
+    expect(plainText('discord', '<@300000000000000009>')).toBe('@300000000000000009')
+  })
+
+  test('a ref names its platform; our trouble lines name theirs first', () => {
+    expect(platformOf(DMSG)).toBe('discord')
+    expect(platformOf(MSG)).toBe('slack')
+    expect(platformOf('nope')).toBeNull()
+    expect(leadingPlatform('Discord disconnected')).toBe('discord')
+    expect(leadingPlatform('Slack: router not reachable')).toBe('slack')
+  })
+
+  test('tools speak for both platforms: the platform enum, ref examples, and no hold on Discord', () => {
+    const send = TOOLS.find(t => t.name === 'send_as_me')!
+    const props = send.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>
+    expect(props.platform?.enum).toEqual(['slack', 'discord'])
+    expect(props.platform?.description).not.toContain('later')
+    expect(props.reply_to?.description).toContain('discord:300000000000000001/300000000000000002/300000000000000003')
+    expect(props.reply_to?.description).toContain('slack:T0123ABCD/C0456EFGH/1700000000.000100')
+    expect(props.thread?.description).toContain('Slack only')
+    expect(send.description).toContain('On Discord it posts at once as the bot')
+    expect(send.description).toContain('needs_approval does not hold it')
+    expect(props.needs_approval?.description).toContain('Discord: holds nothing')
+    expect(TOOLS.find(t => t.name === 'list_drafts')!.description).toContain('Slack only (Discord has no drafts)')
+    expect(buildOp('send_as_me', { platform: 'discord', conversation: DCH, reply_to: DMSG, text: 'hi' })).toEqual({
+      ok: true, body: { op: 'send_as_me', platform: 'discord', conversation: DCH, replyTo: DMSG, text: 'hi' },
+    })
+  })
+
+  test('commands: setup names bun run setup discord; policy shows both defaults; status has no drafts line without Slack', () => {
+    expect(SETUP_TEXT).toContain('bun run setup discord')
+    expect(SETUP_TEXT).toContain('\\Tsukumo\\Router')
+    expect(USAGE).toContain('how to connect Slack or Discord')
+    expect(policyText([])).toBe(`No rules.\n${DEFAULTS_LINE}`)
+    expect(DEFAULTS_LINE).toContain('Slack draft, Discord auto')
+    const rule = { scope: { kind: 'sender' as const, platform: 'discord' as const, workspace: 'discord:@me', userId: '300000000000000004' }, tier: 'ignore' as const, setAt: 0, setVia: 'command' as const }
+    expect(policyText([rule]).split('\n')[0]).toBe('sender discord 300000000000000004 → ignore (set 1970-01-01T00:00:00.000Z by command)')
+    expect(statusText(DISCORD_ONLY, SESSION)).not.toContain('Drafts:')
+    expect(statusText(STATUS, SESSION)).toContain('Drafts: 1 pending')
+  })
+
+  test('policy targets on Discord (15.2): a sender is global, a kind names its platform when both are there', () => {
+    const discordOnly = [DISCORD_ACCOUNT]
+    const both = [STATUS.accounts[0]!, DISCORD_ACCOUNT]
+    expect(scopeFor('sender', '300000000000000004', both)).toEqual({ kind: 'sender', platform: 'discord', workspace: 'discord:@me', userId: '300000000000000004' })
+    expect(scopeFor('sender', 'discord:300000000000000004', discordOnly)).toEqual({ kind: 'sender', platform: 'discord', workspace: 'discord:@me', userId: '300000000000000004' })
+    expect(scopeFor('sender', 'U0789XYZ', both)).toEqual({ kind: 'sender', platform: 'slack', workspace: `slack:${T}`, userId: 'U0789XYZ' })
+    expect(scopeFor('kind', 'dm', discordOnly)).toEqual({ kind: 'kind', platform: 'discord', conversationKind: 'dm' })
+    expect(scopeFor('kind', 'dm', both)).toContain('Name the platform too')
+    expect(scopeFor('kind', 'discord channel', both)).toEqual({ kind: 'kind', platform: 'discord', conversationKind: 'channel' })
+    expect(scopeFor('kind', 'dm', [])).toEqual({ kind: 'kind', platform: 'slack', conversationKind: 'dm' })
+    expect(scopeFor('default', 'discord', both)).toEqual({ kind: 'default', platform: 'discord' })
+    expect(scopeFor('conversation', DCH, both)).toEqual({ kind: 'conversation', ref: DCH })
+    expect(scopeFor('conversation', `discord:@me/300000000000000002`, both)).toEqual({ kind: 'conversation', ref: 'discord:@me/300000000000000002' })
+    expect(scopeFor('conversation', '#general', both)).toEqual({ lookupName: 'general' })
+  })
+
+  test('a typed Discord sender rule reaches the router as a person op', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await commandAs($, 'policy sender 300000000000000004 ignore', 'composer')
+    expect(w.ops('set_policy')).toEqual([
+      expect.objectContaining({
+        scope: { kind: 'sender', platform: 'discord', workspace: 'discord:@me', userId: '300000000000000004' },
+        tier: 'ignore',
+        person: { secret: SECRET, via: 'command' },
+      }),
+    ])
+  })
+})

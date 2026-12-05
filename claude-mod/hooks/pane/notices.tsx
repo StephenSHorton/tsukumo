@@ -4,6 +4,7 @@
 import type { DraftNotice } from '../../types'
 import { age } from '../look'
 import { isSlackLink, noticeName } from '../notices'
+import { badge } from './platform'
 import type { Ui } from './row'
 
 export type NoticesModel = { notices: readonly DraftNotice[]; canOpen: boolean; now: number }
@@ -32,6 +33,7 @@ export function noticesSection(ui: Ui, model: NoticesModel, act: NoticesActions)
       <Text bold>In your Slack message box</Text>
       {model.notices.map(n => (
         <Box key={`n-${n.id}`} gap={1}>
+          {badge(ui, 'slack')}
           {noticeLink(ui, n, model.canOpen, `Draft for ${noticeName(n)}`, act.openNotice)}
           <Text dimColor>{age(model.now - n.at)}</Text>
           <Button key={`clear-${n.id}`} plain dimColor label="✕" onPress={() => act.clearNotice(n.id)} />

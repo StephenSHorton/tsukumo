@@ -1,5 +1,6 @@
-// How Slack items look: Slack's mark and colours, tier chips, ages and
-// one-line previews, as plain data the pane and the band paint.
+// How items look: Slack's mark and colours, tier chips, ages and one-line
+// previews, as plain data the pane and the band paint. Discord's look and
+// every platform's name are in pane/platform.tsx.
 
 import type { DraftView, Tier } from '../types'
 
@@ -90,9 +91,14 @@ export function plainSlack(text: string): string {
     .replace(/&amp;/g, '&')
 }
 
-/** Text on one line, cut to `max` characters with an ellipsis. */
+/** Plain text on one line, cut to `max` characters with an ellipsis; no markup rules. */
+export function flat(text: string, max: number): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  if (max <= 1) return line.slice(0, Math.max(0, max))
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line
+}
+
+/** Slack text on one line, cut to `max` characters with an ellipsis. */
 export function oneLine(text: string, max: number): string {
-  const flat = plainSlack(text).replace(/\s+/g, ' ').trim()
-  if (max <= 1) return flat.slice(0, Math.max(0, max))
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+  return flat(plainSlack(text), max)
 }

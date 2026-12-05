@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test'
 import { buildWakePrompt, type PromptItem, type WakePromptInput } from '../src/core/wake-prompt.ts'
 import type { Account, ChatMessage, Conversation } from '../src/core/types.ts'
-import { collapsed, footer, keyOf, readWake, timeOf } from '../claude-look/hooks/card.ts'
+import { ACCENT, collapsed, DISCORD_ACCENT, footer, keyOf, lookOf, MARK, readWake, timeOf } from '../claude-look/hooks/card.ts'
 
 const WS = 'slack:T0123ABCD'
 const DM = `${WS}/D0456EFGH`
@@ -102,5 +102,22 @@ describe('reading a wake back', () => {
     expect(readWake('hello')).toBeNull()
     expect(readWake('[tsukumo wake w_bad] slack · a · b · tier draft · 1 message')).toBeNull()
     expect(readWake(`x\n[tsukumo wake ${WAKE_ID}] slack · a · b · tier draft · 1 message`)).toBeNull()
+  })
+})
+
+describe('a Discord wake', () => {
+  const GUILD = 'discord:300000000000000001'
+  const CHANNEL = `${GUILD}/300000000000000002`
+  const discordAccount: Account = { platform: 'discord', workspace: GUILD, workspaceName: 'Example Guild', selfUserId: '300000000000000009' }
+  const discordConversation: Conversation = { ref: CHANNEL, platform: 'discord', workspace: GUILD, kind: 'channel', name: '#general' }
+  const discordMsg = msg('hey bot', { ref: `${CHANNEL}/300000000000000003`, platform: 'discord', workspace: GUILD, conversation: CHANNEL, conversationKind: 'channel', authorId: '300000000000000004', authorName: 'Sam' })
+
+  test("is read back as Discord's and drawn with Discord's mark, not Slack's", () => {
+    const card = readWake(buildWakePrompt({ wakeId: WAKE_ID, account: discordAccount, conversation: discordConversation, tier: 'auto', items: [{ msg: discordMsg, reason: 'mention', tier: 'auto' }], context: [] }))!
+    expect(card.platform).toBe('discord')
+    expect(card.workspace).toBe('Example Guild')
+    expect(collapsed(card)).toEqual({ where: '#general', said: 'Sam: hey bot', tail: 'auto' })
+    expect(lookOf(card.platform)).toEqual({ mark: '◈', accent: DISCORD_ACCENT })
+    expect(lookOf('slack')).toEqual({ mark: MARK, accent: ACCENT })
   })
 })

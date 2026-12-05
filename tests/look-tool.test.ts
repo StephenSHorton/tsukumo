@@ -66,3 +66,27 @@ describe('tool rows', () => {
     expect(placeOf('', '')).toBe('')
   })
 })
+
+describe('tool rows on Discord (U17: nothing is held there)', () => {
+  const CHANNEL = 'discord:300000000000000001/300000000000000002'
+  const DMS = 'discord:@me/300000000000000006'
+
+  test('needs_approval holds nothing on Discord: the row says Sending, not Drafting, and asks nothing of you', () => {
+    const running = toolLine(T('send_as_me'), { platform: 'discord', conversation: CHANNEL, text: 'x', needs_approval: true, reason: 'a date' }, undefined, false, false)!
+    expect(running).toMatchObject({ verb: 'Sending', detail: 'channel' })
+    const posted = toolLine(T('send_as_me'), { platform: 'discord', conversation: CHANNEL, text: 'x' }, JSON.stringify({ status: 'posted', platform: 'discord', why: 'tier auto' }), true, false)!
+    expect(posted).toMatchObject({ verb: 'Posted', outcome: 'sent as your bot', bad: false })
+    expect(posted.outcome).not.toContain('Slack')
+  })
+
+  test('Discord places: a server channel, and a DM with the bot', () => {
+    expect(placeOf(CHANNEL, '')).toBe('channel')
+    expect(placeOf(DMS, '')).toBe('DM')
+    expect(placeOf(`${CHANNEL}/300000000000000003`, '')).toBe('channel')
+  })
+
+  test('Slack rows are unchanged', () => {
+    expect(toolLine(T('send_as_me'), { platform: 'slack', conversation: DM, text: 'x', needs_approval: true }, undefined, false, false)).toMatchObject({ verb: 'Drafting' })
+    expect(toolLine(T('send_as_me'), { platform: 'slack', conversation: DM, text: 'x' }, JSON.stringify({ status: 'posted', why: 'tier auto' }), true, false)).toMatchObject({ outcome: 'sent from your account' })
+  })
+})
