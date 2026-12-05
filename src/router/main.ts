@@ -11,7 +11,9 @@ import { createLogger, emptyIfOver, rotatingFile, stderrLogger, type Logger } fr
 import { startRouterServer } from './server.ts'
 import { acquireLock, endSilentRouter, pidExists, sameRouter, type AcquireResult } from './singleton.ts'
 import { killQuiet, takeOver, type StatusProbe, type TakeoverOptions } from './takeover.ts'
-import { createRouterDeps, loadSlackWorkspaces, watchForWorkspaces, type RouterDeps } from './wiring.ts'
+import { loadDiscord, type DiscordLoader } from '../adapters/discord/index.ts'
+import { checkHomePrivate } from '../platform/windows.ts'
+import { createRouterDeps, loadWorkspaces, watchForWorkspaces, type RouterDeps } from './wiring.ts'
 
 export const ROUTER_VERSION: string = pkg.version
 
@@ -171,10 +173,20 @@ export async function runRouter(opts: RunRouterOptions): Promise<RunningRouter |
   pruneTimer = setInterval(prune, PRUNE_EVERY_MS)
 
   // 4.3: without the lock or the socket nobody reaches this router, and it would share the Slack app with the next one.
+  // `reachable` is awaited: on Windows it asks the pipe (T1); on POSIX it is a plain answer.
+  let checking = false
   lockTimer = setInterval(() => {
-    if (lock.held() && server.reachable()) return
-    log('error', lock.held() ? 'the socket is gone; stopping' : 'router.lock is no longer ours; stopping')
-    void stop()
+    if (checking) return
+    checking = true
+    void (async () => {
+      try {
+        if (lock.held() && (await server.reachable())) return
+        log('error', lock.held() ? 'the socket is gone; stopping' : 'router.lock is no longer ours; stopping')
+        void stop()
+      } finally {
+        checking = false
+      }
+    })()
   }, opts.lockCheckMs ?? LOCK_CHECK_MS)
 
   if (opts.service && sha) {
@@ -203,11 +215,18 @@ function processLogger(paths: RouterPaths): Logger {
   })
 }
 
-/** The router with its Slack adapters; as a service it also waits for tokens it could not read (4.3 "No tokens yet"). */
-export async function runSlackRouter(o: {
+/**
+ * The router with its Slack adapters and Discord facades (11); as a service it
+ * also waits for tokens it could not read (4.3 "No tokens yet"), a Discord
+ * token stored later included.
+ */
+export async function runChatRouter(o: {
   home: string; service: boolean; tokens: TokenStore; log: Logger; guard?: RunRouterOptions['guard']; tokenCheckMs?: number
+  /** The Discord loader (adapters/discord/index.ts); injected in tests. */
+  discord?: DiscordLoader
 }): Promise<RunningRouter | null> {
   let loaded = 0
+  let discordLoaded = false
   const router = await runRouter({
     home: o.home,
     log: o.log,
@@ -216,8 +235,9 @@ export async function runSlackRouter(o: {
     deps: () => createRouterDeps({
       home: o.home, version: ROUTER_VERSION, log: o.log,
       loadAdapters: async () => {
-        const got = await loadSlackWorkspaces(o.tokens, o.log)
-        loaded = got.adapters.length
+        const got = await loadWorkspaces(o.tokens, o.log, o.discord ?? loadDiscord)
+        loaded = got.adapters.filter((a) => a.platform === 'slack').length
+        discordLoaded = got.adapters.some((a) => a.platform === 'discord')
         // Only a service has the token watcher; an on-demand router looks at nothing again.
         return o.service ? got : got.adapters
       },
@@ -225,11 +245,14 @@ export async function runSlackRouter(o: {
   })
   // launchd starts it again; nobody would start an on-demand one.
   if (router && o.service) {
-    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
+    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, discordLoaded, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
     void router.done.then(stopWatch)
   }
   return router
 }
+
+/** The earlier name, kept while router/main.test.ts (Step 3, T1) still imports it. */
+export const runSlackRouter = runChatRouter
 
 async function main(): Promise<void> {
   const home = tsukumoHome()
@@ -249,8 +272,10 @@ async function main(): Promise<void> {
     }
     process.on('uncaughtException', fatal)
     process.on('unhandledRejection', fatal)
+    // 4.4: on Windows the whole home is private (setup made it so), or nothing runs on it; the refusal is logged.
+    checkHomePrivate(home)
     const tokens = openTokenStore({ home, storeEnv: process.env.TSUKUMO_TOKEN_STORE })
-    router = await runSlackRouter({ home, service, tokens, log })
+    router = await runChatRouter({ home, service, tokens, log })
   } catch (err) {
     log('error', 'router failed to start', err instanceof Error ? err : { err })
     // launchd's and the spawner's stderr file; the message is redacted like any log line.

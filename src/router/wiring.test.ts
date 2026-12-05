@@ -10,11 +10,15 @@ import { FakeAdapter } from '../adapters/fake.ts'
 import type { Account, ChatMessage, Conversation } from '../core/types.ts'
 import { request } from '../ipc/client.ts'
 import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
-import { envTokenStore, keychainTokenStore, securityRunner, type TokenStore } from '../secrets.ts'
+import { envTokenStore, keychainTokenStore, type TokenStore } from '../secrets.ts'
 import { openRepo } from '../store/repo.ts'
+import { makePrivateDir } from '../platform/windows.ts'
 import { runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
-import { createRouterDeps, loadSlackAdapters, loadSlackWorkspaces, watchForWorkspaces, type LoadedWorkspaces } from './wiring.ts'
+import { loadDiscord } from '../adapters/discord/index.ts'
+import {
+  createRouterDeps, loadDiscordWorkspaces, loadSlackAdapters, loadSlackWorkspaces, loadWorkspaces, watchForWorkspaces, type LoadedWorkspaces,
+} from './wiring.ts'
 
 const WS = 'slack:T0123ABCD'
 const DM = `${WS}/D0456EFGH`
@@ -115,7 +119,8 @@ describe('router wiring (WP5 last step)', () => {
   test('person-op secrets live in the store: they survive a restart; a wrong one is refused (9.3)', async () => {
     t = tempHome()
     const first = await start(async () => [])
-    const reg = await op({ op: 'register_session', sessionId: SID, cwd: '/home/x' })
+    // An absolute path on the running platform (W3).
+    const reg = await op({ op: 'register_session', sessionId: SID, cwd: process.platform === 'win32' ? 'C:\\home\\x' : '/home/x' })
     expect(reg.ok).toBe(true)
     const secret = reg.data.secret as string
     await first.stop()
@@ -172,9 +177,19 @@ describe('router wiring (WP5 last step)', () => {
   })
 })
 
+/** Each real Windows ACL check starts PowerShell for the owner. */
+const REAL_MS = 60_000
+
+/** A temp home a .env may be read from: on Windows made private first (4.4), as setup does. */
+function privateHome(): TempHome {
+  const home = tempHome()
+  if (process.platform === 'win32') makePrivateDir(home.home)
+  return home
+}
+
 describe('loadSlackAdapters (9.1)', () => {
   test('one adapter per workspace with both tokens; a workspace missing one is logged by team id and skipped', async () => {
-    t = tempHome()
+    t = privateHome()
     const env = join(t.home, '.env')
     writeFileSync(env, [
       'SLACK_APP_TOKEN_T0123ABCD=xapp-made-up-1',
@@ -186,10 +201,10 @@ describe('loadSlackAdapters (9.1)', () => {
     expect(adapters.map((a) => a.platform)).toEqual(['slack'])
     expect(lines.some((l) => l.includes('missing a token') && l.includes('T0456EFGH'))).toBe(true)
     expect(lines.join('')).not.toContain('made-up')
-  })
+  }, REAL_MS)
 
   test('only a workspace the watcher will read again is looked for: not one missing a token (4.3)', async () => {
-    t = tempHome()
+    t = privateHome()
     const env = join(t.home, '.env')
     writeFileSync(env, 'SLACK_APP_TOKEN_T0123ABCD=xapp-made-up-1\nSLACK_USER_TOKEN_T0123ABCD=xoxp-made-up-1\nSLACK_USER_TOKEN_T0456EFGH=xoxp-made-up-2\n', { mode: 0o600 })
     expect((await loadSlackWorkspaces(envTokenStore(t.home), memoryLog().log)).retried).toEqual(new Set())
@@ -199,7 +214,7 @@ describe('loadSlackAdapters (9.1)', () => {
     // Nothing listed: the list itself may be what went unread.
     writeFileSync(env, '', { mode: 0o600 })
     expect((await loadSlackWorkspaces(envTokenStore(t.home), memoryLog().log)).retried).toBe('all')
-  })
+  }, REAL_MS)
 
   test('a stored workspace nobody reads again is not shown down beside one that is up, so Slack reads connected (4.3)', async () => {
     t = tempHome()
@@ -229,17 +244,26 @@ describe('loadSlackAdapters when the Keychain asks and nobody answers (4.3 No to
   function keychain(secret: (account: string) => 'stuck' | 'slow' | 'now'): { store: TokenStore; asked: string[] } {
     t = tempHome()
     const asked: string[] = []
-    const run = securityRunner('/bin/sh', 20_000)
     const dump = ['T0123ABCD', 'T0456EFGH'].map((id) => `keychain: "/x"\n    "acct"<blob>="slack-user-token:${id}"\n    "svce"<blob>="tsukumo"\n`).join('')
+    // In process, keeping securityRunner's contract (secrets.test.ts runs the real one on a real
+    // process): nothing starts once the signal has ended, and the signal ends a read as a failure.
+    // A spawned stand-in's start-up time (seconds on a busy Windows PC) would eat the limits tested here.
+    const run = (stdout: string, delayMs: number | null, signal?: AbortSignal): Promise<{ code: number; stdout: string }> => {
+      if (signal?.aborted) return Promise.resolve({ code: 1, stdout: '' })
+      return new Promise((done) => {
+        const timer = delayMs === null ? undefined : setTimeout(() => done({ code: 0, stdout }), delayMs)
+        signal?.addEventListener('abort', () => (clearTimeout(timer), done({ code: 1, stdout: '' })), { once: true })
+      })
+    }
+    const delays = { stuck: null, slow: 300, now: 0 }
     return {
       asked,
       store: keychainTokenStore((args, signal) => {
-        if (args[0] === 'dump-keychain') return run(['-c', `printf '%s' '${dump}'`], signal)
+        if (args[0] === 'dump-keychain') return run(dump, 0, signal)
         const account = args[4]!
         // The runner starts nothing once the time is up (secrets.test.ts).
         if (!signal?.aborted) asked.push(account)
-        const how = secret(account)
-        return run(['-c', how === 'stuck' ? 'exec sleep 15' : `${how === 'slow' ? 'sleep 0.3; ' : ''}echo made-up`], signal)
+        return run('made-up\n', delays[secret(account)], signal)
       }),
     }
   }
@@ -365,5 +389,116 @@ describe('watchForWorkspaces (4.3 No tokens yet)', () => {
     stopSlow()
     await Bun.sleep(100)
     expect(more).toBe(0)
+  })
+})
+
+describe('Discord beside Slack (6.3, 11)', () => {
+  /** A made-up token in Discord's shape; not a real one. */
+  const DTOKEN = `${'M'.repeat(24)}.${'G'.repeat(6)}.${'x'.repeat(27)}`
+  function memStore(over: { discord?: string | null; discordStored?: boolean; teams?: string[] } = {}) {
+    const gets: string[] = []
+    const store: TokenStore = {
+      backend: 'env',
+      slackTeams: async () => over.teams ?? [],
+      get: async (k) => (gets.push(k.kind), k.kind === 'discord-token' ? (over.discord ?? null) : null),
+      has: async (k) => (k.kind === 'discord-token' ? (over.discordStored ?? over.discord != null) : false),
+    }
+    return { store, gets }
+  }
+  const facade = (workspace: string): FakeAdapter =>
+    new FakeAdapter({ platform: 'discord', workspace, workspaceName: 'Guild', selfUserId: '400000000000000001' })
+
+  test('no Discord token: no loader call, no facades, no warning', async () => {
+    const { store, gets } = memStore()
+    const { log, lines } = memoryLog()
+    let calls = 0
+    const got = await loadDiscordWorkspaces(store, log, AbortSignal.timeout(1_000), async () => (calls++, { adapters: [], retried: [] }))
+    expect(got).toEqual({ adapters: [], retried: [] })
+    expect(calls).toBe(0)
+    expect(gets).toEqual([])
+    expect(lines).toEqual([])
+  })
+
+  test('the stored token goes to the loader with the start-up signal; its facades and retried come back', async () => {
+    const { store } = memStore({ discord: DTOKEN })
+    const signal = AbortSignal.timeout(1_000)
+    const seen: Array<{ token: string; signal: AbortSignal }> = []
+    const a = facade('discord:400000000000000010')
+    const got = await loadDiscordWorkspaces(store, memoryLog().log, signal, async (token, deps) => {
+      seen.push({ token, signal: deps.signal })
+      return { adapters: [a], retried: ['discord:400000000000000020'] }
+    })
+    expect(seen).toEqual([{ token: DTOKEN, signal }])
+    expect(got).toEqual({ adapters: [a], retried: ['discord:400000000000000020'] })
+  })
+
+  test('a token stored but not given waits (discord:*); a loader that throws is logged without the token', async () => {
+    const notGiven = await loadDiscordWorkspaces(memStore({ discord: null, discordStored: true }).store, memoryLog().log, AbortSignal.timeout(1_000), async () => {
+      throw new Error('not called')
+    })
+    expect(notGiven).toEqual({ adapters: [], retried: ['discord:*'] })
+    const { log, lines } = memoryLog()
+    const failed = await loadDiscordWorkspaces(memStore({ discord: DTOKEN }).store, log, AbortSignal.timeout(1_000), async (token) => {
+      throw new Error(`login refused for ${token}`)
+    })
+    expect(failed).toEqual({ adapters: [], retried: [] })
+    expect(lines.join('')).toContain('Discord did not load')
+    expect(lines.join('')).not.toContain(DTOKEN)
+  })
+
+  test('the stub loader says the adapter is not built yet (T2 replaces its body)', async () => {
+    await expect(loadDiscord(DTOKEN, { log: memoryLog().log, signal: AbortSignal.timeout(1_000), now: Date.now })).rejects.toThrow('Discord adapter not built')
+  })
+
+  test('both platforms merge; Slack\'s all becomes slack:* only; no Slack warning when Discord is set up', async () => {
+    const { store } = memStore({ discord: DTOKEN })
+    const { log, lines } = memoryLog()
+    const a = facade('discord:400000000000000010')
+    const got = await loadWorkspaces(store, log, async () => ({ adapters: [a], retried: [] }), 1_000)
+    expect(got.adapters).toEqual([a])
+    expect(got.retried).toEqual(new Set(['slack:*']))
+    expect(lines.some((l) => l.includes('no Slack workspace configured'))).toBe(false)
+    const none = memoryLog()
+    await loadWorkspaces(memStore().store, none.log, async () => ({ adapters: [], retried: [] }), 1_000)
+    expect(none.lines.some((l) => l.includes('no Slack workspace configured'))).toBe(true)
+  })
+
+  test('slack:* shows Slack rows down, never a Discord row; discord:* covers the facades', async () => {
+    t = tempHome()
+    const old = openRepo(join(t.home, 'state.db'))
+    old.accounts.upsert({ platform: 'slack', workspace: 'slack:T0456EFGH', workspaceName: 'Gone Co', selfUserId: 'U0222SELF', connectedAt: 1, lastEventAt: null })
+    old.accounts.upsert({ platform: 'discord', workspace: 'discord:400000000000000010', workspaceName: 'Guild', selfUserId: '400000000000000001', connectedAt: 1, lastEventAt: null })
+    old.close()
+    await start(async () => ({ adapters: [], retried: new Set(['slack:*']) }))
+    let status = await op({ op: 'status', sessionId: SID })
+    for (let i = 0; i < 100 && status.data.accounts.some((a: { state: string }) => a.state === 'connecting'); i++) {
+      await Bun.sleep(20)
+      status = await op({ op: 'status', sessionId: SID })
+    }
+    expect(status.data.accounts.map((a: { workspace: string; state: string }) => [a.workspace, a.state])).toEqual([['slack:T0456EFGH', 'down']])
+  })
+
+  test('a router without Discord restarts once a Discord token is stored; one with it does not watch for it', async () => {
+    const s = { stored: false, reads: 0 }
+    const store: TokenStore = {
+      backend: 'keychain',
+      slackTeams: async () => [],
+      get: async (k) => (s.reads++, k.kind === 'discord-token' && s.stored ? DTOKEN : null),
+      has: async (k) => k.kind === 'discord-token' && s.stored,
+    }
+    let more = 0
+    const stop = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void more++, everyMs: 10, discordLoaded: false })
+    await Bun.sleep(60)
+    expect(more).toBe(0)
+    // `has` asks nobody; nothing is read while no token is there.
+    expect(s.reads).toBe(0)
+    s.stored = true
+    await waitFor(() => more === 1)
+    stop()
+    let again = 0
+    const none = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void again++, everyMs: 10, discordLoaded: true })
+    await Bun.sleep(60)
+    expect(again).toBe(0)
+    none()
   })
 })

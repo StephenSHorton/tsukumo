@@ -1,9 +1,11 @@
 // The seam where the router gets its Engine, store and session-secret store
 // (design v2, 4.1 and 13 WP5): the Repo on $TSUKUMO_HOME/state.db, the core
-// Engine, and one Slack adapter per workspace whose tokens are stored (9.1).
+// Engine, one Slack adapter per workspace whose tokens are stored, and the
+// Discord facades of the stored bot token (9.1, 6.3).
 
 import { join } from 'node:path'
 import type { Adapter } from '../adapters/adapter.ts'
+import type { DiscordLoader } from '../adapters/discord/index.ts'
 import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
 import { createEngine } from '../core/engine.ts'
@@ -72,8 +74,10 @@ export async function loadSlackAdapters(store: TokenStore, log: Logger, withinMs
  * workspace missing a token, or no longer listed, is not looked for: it needs
  * setup, so its stored row is not shown down for ever.
  */
-export async function loadSlackWorkspaces(store: TokenStore, log: Logger, withinMs: number = LOAD_MS): Promise<LoadedWorkspaces> {
-  const signal = AbortSignal.timeout(withinMs)
+export async function loadSlackWorkspaces(
+  store: TokenStore, log: Logger, withinMs: number = LOAD_MS, opts: { signal?: AbortSignal; discordStored?: boolean } = {},
+): Promise<LoadedWorkspaces> {
+  const signal = opts.signal ?? AbortSignal.timeout(withinMs)
   const adapters: Adapter[] = []
   const late = new Set<string>()
   const listed = await store.slackTeams(signal)
@@ -97,9 +101,50 @@ export async function loadSlackWorkspaces(store: TokenStore, log: Logger, within
     adapters.push(new SlackAdapter(tokens))
   }
   if (adapters.length === 0 && signal.aborted) log('warn', 'no Slack workspace loaded: the token store did not answer in time', { store: store.backend })
-  else if (adapters.length === 0) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
+  // A router that runs Discord only (this PC, U19) needs no Slack workspace.
+  else if (adapters.length === 0 && !opts.discordStored) log('warn', 'no Slack workspace configured; run bun run setup', { store: store.backend })
   // An empty list may be one the store did not give (locked at login): the watcher looks for any.
   return { adapters, retried: listed.length === 0 ? 'all' : late }
+}
+
+/**
+ * The Discord facades of the stored bot token (6.3): none, and no warning,
+ * when no token is stored. A token not given in time, or refused, is looked
+ * for again (`discord:*`); a loader that fails is logged, and its facades are
+ * looked for again only when it says so.
+ */
+export async function loadDiscordWorkspaces(
+  store: TokenStore, log: Logger, signal: AbortSignal, loader: DiscordLoader, now: () => number = Date.now,
+): Promise<{ adapters: Adapter[]; retried: string[] }> {
+  if (!(await store.has({ kind: 'discord-token' }))) return { adapters: [], retried: [] }
+  const token = await store.get({ kind: 'discord-token' }, signal)
+  if (!token) {
+    log('warn', 'the token store did not give the Discord token; Discord waits', { store: store.backend })
+    return { adapters: [], retried: ['discord:*'] }
+  }
+  try {
+    return await loader(token, { log, signal, now })
+  } catch (err) {
+    log('warn', 'Discord did not load', { err })
+    return { adapters: [], retried: [] }
+  }
+}
+
+/**
+ * Both platforms (11): Slack's workspaces, then Discord's facades. `retried`
+ * per platform: Slack's `all` (its list itself went unread) covers only
+ * `slack:*`, never a Discord row.
+ */
+export async function loadWorkspaces(
+  store: TokenStore, log: Logger, loader: DiscordLoader, withinMs: number = LOAD_MS, now: () => number = Date.now,
+): Promise<LoadedWorkspaces> {
+  const signal = AbortSignal.timeout(withinMs)
+  const discordStored = await store.has({ kind: 'discord-token' })
+  const slack = await loadSlackWorkspaces(store, log, withinMs, { signal, discordStored })
+  const discord = await loadDiscordWorkspaces(store, log, signal, loader, now)
+  const retried = new Set<string>(slack.retried === 'all' ? ['slack:*'] : slack.retried)
+  for (const w of discord.retried) retried.add(w)
+  return { adapters: [...slack.adapters, ...discord.adapters], retried }
 }
 
 /** Both tokens of a workspace are stored; asks nobody for access. */
@@ -127,8 +172,13 @@ const TOKEN_CHECK_MAX_MS = 60 * 60_000
  */
 export async function watchForWorkspaces(opts: {
   store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number; maxMs?: number
+  /** Whether Discord loaded at start. When not, a Discord token appearing (setup discord) also counts as more. */
+  discordLoaded?: boolean
 }): Promise<() => void> {
-  if (opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded) return () => {}
+  // Without the flag (a Slack-only caller), Discord is not watched.
+  const watchDiscord = opts.discordLoaded === false
+  const slackDone = opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded
+  if (slackDone && !watchDiscord) return () => {}
   const everyMs = opts.everyMs ?? TOKEN_CHECK_MS
   let delay = everyMs
   let stopped = false
@@ -140,6 +190,14 @@ export async function watchForWorkspaces(opts: {
   const check = async (): Promise<void> => {
     let loadable = 0
     try {
+      // `has` asks nobody; the read after it may, so it runs only once the token is there.
+      if (watchDiscord && (await opts.store.has({ kind: 'discord-token' })) && (await opts.store.get({ kind: 'discord-token' }))) {
+        if (stopped) return
+        opts.log('info', 'a Discord token is stored now; restarting')
+        stop()
+        opts.onMore()
+        return
+      }
       const stored = await storedWorkspaces(opts.store)
       if (stored.length <= opts.loaded) delay = everyMs
       else {

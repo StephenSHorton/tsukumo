@@ -42,8 +42,10 @@ export interface EngineDeps {
   sleep?: (ms: number) => Promise<void>
   /**
    * Stored workspaces with no adapter that the router will read the token
-   * store for again (4.3 No tokens yet): `all` when it read none, else the
-   * ones whose read ran out of time. Only these show `down`; any other stored
+   * store for again (4.3 No tokens yet): `all` when it read no Slack list
+   * (Slack rows only), else the ones whose read ran out of time, by workspace
+   * or as `<platform>:*` (every row of that platform, as Discord's facades
+   * when the bot token went unread). Only these show `down`; any other stored
    * row without an adapter (a token gone, a workspace no longer in the store,
    * a router nobody restarts) is not shown. Default: none.
    */
@@ -1706,7 +1708,10 @@ class CoreEngineImpl implements CoreEngine {
       const failed = [...this.failedStarts.values()].find((f) => failedFor(f, account))
       if (failed) return [{ ...account, state: failed.retryAt === null ? 'disabled' as const : 'down' as const, detail: failed.detail }]
       if (!this.started) return [{ ...account, state: 'connecting' as const }]
-      const looked = this.retried === 'all' || this.retried.has(account.workspace)
+      // `all` is Slack's (its workspace list went unread); `<platform>:*` covers one platform's rows.
+      const looked = this.retried === 'all'
+        ? account.platform === 'slack'
+        : this.retried.has(account.workspace) || this.retried.has(`${account.platform}:*`)
       return looked ? [{ ...account, state: 'down' as const, detail: 'its tokens could not be read yet; trying again' }] : []
     })
   }
