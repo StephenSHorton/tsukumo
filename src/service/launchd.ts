@@ -2,8 +2,7 @@
 // plist and the launchctl calls, behind the ServiceBackend interface.
 
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { appPaths } from './app.ts'
+import { join, posix } from 'node:path'
 import { writeAtomic, type ServiceBackend, type ServiceSpec, type ServiceWaits } from './service-backend.ts'
 
 export const SERVICE_LABEL = 'dev.tsukumo.router'
@@ -23,7 +22,8 @@ const str = (s: string): string => `<string>${xml(s)}</string>`
 
 export function plistFor(p: PlistInput): string {
   if (!p.bun.startsWith('/')) throw new Error(`the bun path must be absolute: ${p.bun}`)
-  const args = [p.bun, '--no-env-file', `${appPaths(p.home).current}/src/router/main.ts`, '--service']
+  // macOS paths whatever host builds the plist (appPaths joins with the host's separator).
+  const args = [p.bun, '--no-env-file', posix.join(p.home, 'app', 'current', 'src', 'router', 'main.ts'), '--service']
   const env: Array<[string, string]> = [['HOME', p.userHome], ['PATH', SERVICE_PATH], ['TSUKUMO_HOME', p.home]]
   if (p.tokenStore) env.push(['TSUKUMO_TOKEN_STORE', p.tokenStore])
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -104,7 +104,7 @@ export function launchdBackend(fx: LaunchdEffects): ServiceBackend {
     isRegistered: loaded,
     async isRunning() {
       const r = await print()
-      return r.code === 0 && /state = running/.test(r.output)
+      return r.code === 0 && /\bstate = running\b/.test(r.output)
     },
     async install(w: ServiceWaits = {}) {
       // A label the person disabled once stays disabled until enabled; harmless otherwise.

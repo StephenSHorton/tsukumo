@@ -1,4 +1,5 @@
-// The LaunchAgent is macOS only; its Windows twin is winsched.test.ts.
+// The LaunchAgent is macOS only (its Windows twin is winsched.test.ts), but its plist
+// and backend are checked on every host; only plutil needs macOS.
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { writeFileSync } from 'node:fs'
@@ -8,10 +9,11 @@ import { launchdBackend, plistFor, plistHome, SERVICE_LABEL } from './launchd.ts
 
 const input = { home: '/h', userHome: '/Users/x', bun: '/opt/bun', errLog: '/h/router.err.log' }
 
-let t: TempHome | null = null
-afterEach(() => t?.cleanup())
+const homes: TempHome[] = []
+afterEach(() => { for (const h of homes.splice(0)) h.cleanup() })
+const home = (): TempHome => { const h = tempHome(); homes.push(h); return h }
 
-describe.if(process.platform === 'darwin')('plist (4.6)', () => {
+describe('plist (4.6)', () => {
   test('starts at login, restarts, and needs nothing from a shell', () => {
     const p = plistFor(input)
     expect(SERVICE_LABEL).toBe('dev.tsukumo.router')
@@ -41,17 +43,16 @@ describe.if(process.platform === 'darwin')('plist (4.6)', () => {
     expect(plistHome('junk')).toBeNull()
   })
 
-  test('is a plist macOS reads', () => {
-    t = tempHome()
-    const file = join(t.home, 'x.plist')
+  test.if(process.platform === 'darwin')('is a plist macOS reads', () => {
+    const file = join(home().home, 'x.plist')
     writeFileSync(file, plistFor({ ...input, home: '/a&b' }))
     expect(Bun.spawnSync(['/usr/bin/plutil', '-lint', file]).exitCode).toBe(0)
   })
 })
 
-describe.if(process.platform === 'darwin')('the LaunchAgent backend (4.6)', () => {
+describe('the LaunchAgent backend (4.6)', () => {
   function backend(answers: Record<string, { code: number; output: string }>) {
-    t = tempHome()
+    const t = home()
     const calls: string[][] = []
     let clock = 0
     const b = launchdBackend({
@@ -80,6 +81,8 @@ describe.if(process.platform === 'darwin')('the LaunchAgent backend (4.6)', () =
     expect(await b.start()).toEqual({ code: 0, output: '' })
     expect(calls.at(-1)).toEqual(['kickstart', 'gui/501/dev.tsukumo.router'])
     expect(await b.isRunning()).toBe(true)
+    expect(await backend({ print: { code: 0, output: 'state = not running' } }).b.isRunning()).toBe(false)
+    expect(await backend({ print: { code: 113, output: '' } }).b.isRunning()).toBe(false)
     const refused = backend({ bootstrap: { code: 5, output: 'Bootstrap failed' } })
     await expect(refused.b.install({ deadlineMs: 1_000, pollMs: 100 })).rejects.toThrow('Bootstrap failed')
   })
