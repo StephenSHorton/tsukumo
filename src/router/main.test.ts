@@ -5,6 +5,7 @@ import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/cli
 import { ICACLS, makePrivateDir, runSystem } from '../platform/windows.ts'
 import { EnvFileModeError, type TokenStore } from '../secrets.ts'
 import { DevCopyRefused } from '../service/app.ts'
+import { FakeAdapter } from '../adapters/fake.ts'
 import { openRepo } from '../store/repo.ts'
 import { runChatRouter, runRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
 import { fakeEngine, isolatedHomeEnv, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
@@ -259,6 +260,21 @@ describe('the router process (4.6)', () => {
       await r!.stop()
       if (!service) t.cleanup()
     }
+  })
+
+  test('a Discord-only service whose facades loaded does not read the token store again (4.3)', async () => {
+    t = tempHome()
+    const s = { teams: 0 }
+    const tokens: TokenStore = {
+      backend: 'env', slackTeams: async () => (s.teams++, []), has: async (k) => k.kind === 'discord-token',
+      get: async (k) => (k.kind === 'discord-token' ? `${'M'.repeat(24)}.${'G'.repeat(6)}.${'x'.repeat(27)}` : null),
+    }
+    const facade = new FakeAdapter({ platform: 'discord', workspace: 'discord:400000000000000010', workspaceName: 'Guild', selfUserId: '400000000000000001' })
+    const r = await runChatRouter({ home: t.home, service: true, tokens, log: memoryLog().log, tokenCheckMs: 10, discord: async () => ({ adapters: [facade], retried: [] }) })
+    running.push(r!)
+    const after = s.teams
+    await Bun.sleep(200)
+    expect(s.teams - after).toBeLessThanOrEqual(1)
   })
 
   test('only a service shows a stored workspace it could not read as down: nobody looks again for an on-demand one (4.3)', async () => {

@@ -563,6 +563,20 @@ describe('Discord beside Slack (6.3, 11)', () => {
     none()
   })
 
+  test('a Discord-only router whose facades loaded watches nothing: the store (and the .env with the token) is not read again', async () => {
+    const s = { teams: 0, gets: 0, has: 0 }
+    const store: TokenStore = {
+      backend: 'env',
+      slackTeams: async () => (s.teams++, []),
+      get: async () => (s.gets++, DTOKEN),
+      has: async () => (s.has++, true),
+    }
+    const stop = await watchForWorkspaces({ store, loaded: 0, discordLoaded: true, log: memoryLog().log, onMore: () => {}, everyMs: 10 })
+    await Bun.sleep(200)
+    stop()
+    expect(s).toEqual({ teams: 1, gets: 0, has: 0 })
+  })
+
   test('a stored token the store will not give is asked for ever more rarely, and never restarts the router', async () => {
     const s = { gets: 0 }
     const store: TokenStore = {

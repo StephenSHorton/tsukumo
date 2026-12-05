@@ -203,6 +203,8 @@ const TOKEN_CHECK_MAX_MS = 60 * 60_000
  */
 export async function watchForWorkspaces(opts: {
   store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number; maxMs?: number
+  /** Discord's facades loaded: with every stored Slack workspace loaded too (none, on a Discord-only router), nothing is watched. */
+  discordLoaded?: boolean
   /**
    * The Discord token was missing or not given at start (LoadedWorkspaces.discordWaits):
    * once it is stored and readable, that counts as more. Never after a token that was read.
@@ -216,7 +218,8 @@ export async function watchForWorkspaces(opts: {
   retryDiscord?: () => Promise<boolean>
 }): Promise<() => void> {
   const watchDiscord = opts.watchDiscord === true
-  const slackDone = opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded
+  // A router that loaded nothing at all keeps looking; one that loaded an account and every stored workspace does not.
+  const slackDone = (opts.loaded > 0 || opts.discordLoaded === true) && (await opts.store.slackTeams()).length <= opts.loaded
   if (slackDone && !watchDiscord && !opts.retryDiscord) return () => {}
   const everyMs = opts.everyMs ?? TOKEN_CHECK_MS
   let delay = everyMs
