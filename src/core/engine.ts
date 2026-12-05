@@ -1236,10 +1236,12 @@ class CoreEngineImpl implements CoreEngine {
   private async lookupOwnPost(adapter: Adapter, id: string): Promise<string | null> {
     const row = this.repo.agentPosts.get(id)
     if (!row) return null
+    // From the stored rows, so a lookup after a restart has it too: a later part answers what its first part did.
+    const replyTo = row.partOf === null ? row.replyTo : (this.repo.agentPosts.get(row.partOf)?.replyTo ?? null)
     for (let check = 0; check < LOOKUP_CHECKS; check++) {
       if (check > 0) await this.sleep(LOOKUP_GAP_MS)
       try {
-        const ref = await adapter.findOwnPost(row.conversation, row.thread ?? undefined, id, row.startedAt)
+        const ref = await adapter.findOwnPost(row.conversation, row.thread ?? undefined, id, row.startedAt, replyTo)
         if (ref !== null && this.repo.agentPosts.confirm(id, ref, this.now())) return ref
       } catch (err) {
         this.log('warn', 'findOwnPost failed', { err })

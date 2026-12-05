@@ -171,6 +171,48 @@ describe('posting on Discord (6.1, 6.3, 7.4)', () => {
   })
 })
 
+describe('a reply cut by a restart (7.4, 6.3 Unclear posts)', () => {
+  /** Like Discord's facade: no memory of earlier posts, so it finds a post only by what the stored row says it answered. */
+  class ByReplyTo extends FakeAdapter {
+    readonly lookups: Array<{ postId: string; replyTo: string | null | undefined }> = []
+    constructor(private readonly landed: Map<string, string>) {
+      super(accountOf(GUILD))
+      this.seedConversation(conversation(CH, 'channel'))
+    }
+    override async findOwnPost(_c: string, _t: string | undefined, postId: string, _since: number, replyTo?: string | null): Promise<string | null> {
+      this.lookups.push({ postId, replyTo })
+      return typeof replyTo === 'string' ? (this.landed.get(replyTo) ?? null) : null
+    }
+  }
+
+  test('a landed reply left posting is found from its reply_to: the item is answered and rule 2 stays closed', async () => {
+    h = discordHarness(GUILD)
+    await h.start()
+    await h.live(dmsg(CH, 1))
+    h.repo.agentPosts.reserve({
+      id: 'p_CUT0001', conversation: CH, thread: null, replyTo: dref(CH, 1), textHash: 'x', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+    }, 0)
+    h.repo.agentPosts.reserve({
+      id: 'p_CUT0002', conversation: CH, thread: null, replyTo: null, textHash: 'y', sessionId: ASSISTANT,
+      draftId: null, allowDup: false, partOf: 'p_CUT0001', startedAt: h.clock.t,
+    }, 0)
+    const adapter = new ByReplyTo(new Map([[dref(CH, 1), dref(CH, 50)]]))
+    const prev = h
+    h = harness({ dir: prev.dir, adapter })
+    await h.start()
+    // The later part is looked up by what its first part answered.
+    expect(new Set(adapter.lookups.map((l) => l.replyTo))).toEqual(new Set([dref(CH, 1)]))
+    expect(h.repo.agentPosts.get('p_CUT0001')).toMatchObject({ state: 'posted', ref: dref(CH, 50) })
+    expect(h.repo.inbox.get(dref(CH, 1))!.state).toBe('answered')
+    expect(await send({ replyTo: dref(CH, 1), turnOrigin: { kind: 'person' } })).toMatchObject({ status: 'refused', why: 'duplicate' })
+    expect(adapter.posts).toEqual([])
+    // The restarted harness shares the folder: close it, then afterEach removes the first one's.
+    h.cleanup()
+    h = prev
+  })
+})
+
 describe('files on an adapter that cannot upload (6.1 Files, A37)', () => {
   test('refused files_not_supported, nothing posted', async () => {
     h = discordHarness(GUILD, { files: false })

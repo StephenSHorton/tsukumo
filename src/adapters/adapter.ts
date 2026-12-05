@@ -80,8 +80,13 @@ export interface Changed {
 
 /** After an unclear failure (7.4). */
 export interface PostLookup {
-  /** The ref of our post carrying `postId`, made in that conversation/thread since `since` (epoch ms), or null. */
-  findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number): Promise<string | null>
+  /**
+   * The ref of our post carrying `postId`, made in that conversation/thread
+   * since `since` (epoch ms), or null. `replyTo` is the message ref the post
+   * answered, from its stored row (a later part: its first part's), null for
+   * none: Discord matches on it, as it has no per-post id to find (6.3).
+   */
+  findOwnPost(conversation: string, thread: string | undefined, postId: string, since: number, replyTo?: string | null): Promise<string | null>
 }
 
 export interface Adapter {
