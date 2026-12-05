@@ -20,8 +20,22 @@ type AssistantFile = (typeof ASSISTANT_FILES)[number]['file']
 
 const SLOT = /\{\{([A-Z_]+)\}\}/g
 
+/**
+ * The home as Claude Code's permission rules spell an absolute path (10.2): a
+ * POSIX path as it is; a Windows one with forward slashes and the drive as a
+ * folder, `C:\Users\x` as `/c/Users/x`, so a rule's `//` prefix makes it
+ * absolute. It has no backslash, so it needs no escaping in JSON either.
+ */
+export function ruleHome(home: string): string {
+  const drive = /^([A-Za-z]):[\\/]/.exec(home)
+  if (!drive) return home
+  return `/${drive[1]!.toLowerCase()}/${home.slice(3).replaceAll('\\', '/')}`.replace(/\/+$/, '')
+}
+
+/** Fills `{{KEY}}` slots; `{{TSUKUMO_HOME_RULE}}` follows from TSUKUMO_HOME (settings.json uses it, CLAUDE.md the path itself). */
 export function fillTemplate(text: string, values: Record<string, string>): string {
-  return text.replace(SLOT, (whole, key: string) => values[key] ?? whole)
+  const all = values.TSUKUMO_HOME !== undefined && values.TSUKUMO_HOME_RULE === undefined ? { ...values, TSUKUMO_HOME_RULE: ruleHome(values.TSUKUMO_HOME) } : values
+  return text.replace(SLOT, (whole, key: string) => all[key] ?? whole)
 }
 
 /** The name with which `template` renders to exactly `text` ('' when it has no name in it), or null when none does. */

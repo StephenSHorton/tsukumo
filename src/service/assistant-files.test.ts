@@ -4,7 +4,10 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readRecord, recordFile, recordPath, renderedName, updateAssistantFiles, type UpdateDeps } from './assistant-files.ts'
+import { makePrivateDir, privateProblem } from '../platform/windows.ts'
+import { fillTemplate, readRecord, recordFile, recordPath, renderedName, ruleHome, updateAssistantFiles, type UpdateDeps } from './assistant-files.ts'
+
+const WIN = process.platform === 'win32'
 
 const V1 = '# {{NAME}}\n{{NAME}} in {{TSUKUMO_HOME}}\n'
 const V2 = '# {{NAME}}, v2\n{{TSUKUMO_HOME}}\n'
@@ -31,7 +34,7 @@ const update = (over: Partial<UpdateDeps> = {}) => updateAssistantFiles({
 const deps = { earlier: async () => [V2, V1] }
 
 describe('the assistant files (10.4 step 7)', () => {
-  test('a file with the recorded hash is replaced for the recorded name, backed up, mode kept, and recorded again', async () => {
+  test.if(!WIN)('a file with the recorded hash is replaced for the recorded name, backed up, mode kept, and recorded again', async () => {
     wrote(rendered(V1))
     chmodSync(mine, 0o640)
     recordFile(home, 'CLAUDE.md', rendered(V1), 'Sam $& (x)')
@@ -45,6 +48,18 @@ describe('the assistant files (10.4 step 7)', () => {
     await update({ template: async (p) => (p.endsWith('CLAUDE.md') ? V1 : null), now: () => 1_700_000_001_000 })
     expect(read()).toBe(rendered(V1))
   })
+
+  test.if(WIN)('Windows: in a private home the replacement and its backup are private too, inherited from the home (4.4)', async () => {
+    makePrivateDir(home)
+    wrote(rendered(V1))
+    recordFile(home, 'CLAUDE.md', rendered(V1), 'Sam $& (x)')
+    await update()
+    expect(read()).toBe(rendered(V2))
+    const [b] = backups()
+    expect(readFileSync(join(home, 'backups/assistant', b!), 'utf8')).toBe(rendered(V1))
+    for (const file of [mine, join(home, 'backups/assistant', b!)]) expect(privateProblem(file, { home, kind: 'file' })).toBeNull()
+    expect(readdirSync(join(home, 'assistant'))).toEqual(['CLAUDE.md'])
+  }, 30_000)
 
   test('one byte edited: reported, not written, whatever the history has', async () => {
     wrote(rendered(V1) + ' ')
@@ -153,6 +168,29 @@ describe('the assistant files (10.4 step 7)', () => {
     await update({ now: () => { wrote('mine now\n'); return 1_700_000_000_000 } })
     expect(said.join()).toContain('it changed while deploy ran')
     expect(backups()).toEqual([])
+  })
+
+  test('permission rules spell the home without backslashes: a Windows drive is a folder (10.2)', () => {
+    expect(ruleHome('/Users/sam/.tsukumo')).toBe('/Users/sam/.tsukumo')
+    expect(ruleHome('C:\\Users\\Sam Example\\.tsukumo')).toBe('/c/Users/Sam Example/.tsukumo')
+    expect(ruleHome('D:/x/')).toBe('/d/x')
+    const settings = '{"deny": ["Read(/{{TSUKUMO_HOME_RULE}}/.env)"]}'
+    expect(JSON.parse(fillTemplate(settings, { TSUKUMO_HOME: 'C:\\Users\\x\\.tsukumo' }))).toEqual({ deny: ['Read(//c/Users/x/.tsukumo/.env)'] })
+    expect(fillTemplate('{{TSUKUMO_HOME}}', { TSUKUMO_HOME: 'C:\\h' })).toBe('C:\\h')
+    expect(renderedName(`{{NAME}} ${settings}`, `Sam {"deny": ["Read(/${ruleHome(home)}/.env)"]}`, home)).toBe('Sam')
+  })
+
+  test('the settings template renders to valid JSON for a Windows home and a POSIX one, without a slot left', () => {
+    const text = readFileSync(join(import.meta.dir, '..', '..', 'templates', 'assistant', 'settings.json'), 'utf8')
+    for (const h of ['C:\\Users\\Sam Example\\.tsukumo', '/Users/sam/.tsukumo']) {
+      const deny = (JSON.parse(fillTemplate(text, { TSUKUMO_HOME: h })) as { permissions: { deny: string[] } }).permissions.deny
+      expect(deny.some((r) => r.includes('{{'))).toBe(false)
+      expect(deny).toContain(`Read(/${ruleHome(h)}/.env)`)
+      // Each command rule for both shells.
+      expect(deny.filter((r) => r.startsWith('Bash(')).map((r) => r.slice(4))).toEqual(deny.filter((r) => r.startsWith('PowerShell(')).map((r) => r.slice(10)))
+    }
+    expect(text).toContain('*schtasks*')
+    expect(text).toContain('*icacls*.tsukumo*')
   })
 
   test('renderedName: one name everywhere, and exactly', () => {
