@@ -61,11 +61,16 @@ export function serviceInstalled(home: string, label: string): boolean {
   }
 }
 
+/** How long a rename waits out a reader on Windows. */
+const RENAME_RETRY_MS = 5_000
+
 /**
  * Writes `path` in one rename from a synced temp file beside it, so it is never
  * missing or half written. Opened `r+` to sync: Windows syncs only a writable handle (10.4).
+ * Windows refuses to rename over a file another process has open, as the launcher
+ * has the pointer while it reads it: the rename is tried again until it is let go.
  */
-export function writeAtomic(path: string, data: string | Uint8Array): void {
+export function writeAtomic(path: string, data: string | Uint8Array, platform: NodeJS.Platform = process.platform): void {
   const tmp = `${path}.new`
   writeFileSync(tmp, data)
   const fd = openSync(tmp, 'r+')
@@ -74,5 +79,15 @@ export function writeAtomic(path: string, data: string | Uint8Array): void {
   } finally {
     closeSync(fd)
   }
-  renameSync(tmp, path)
+  const until = Date.now() + RENAME_RETRY_MS
+  for (;;) {
+    try {
+      renameSync(tmp, path)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (platform !== 'win32' || !(code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') || Date.now() >= until) throw err
+      Bun.sleepSync(10)
+    }
+  }
 }
