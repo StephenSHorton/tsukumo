@@ -56,12 +56,12 @@ const DISCORD_CONVERSATION = /^discord:(?:\d{17,20}|@me)\/\d{17,20}$/
 /**
  * What `/tsukumo policy <scope> <target>` names, from the target as typed and
  * the router's accounts (15.2). Where one platform is meant it is the only one
- * with an account, else it must be named. A Discord sender rule holds in every
+ * with an account, else (both, or none known) it must be named. A Discord sender rule holds in every
  * server and in DMs, so its workspace is the DM one.
  */
 export function scopeFor(scope: ScopeKind, target: string, accounts: ReadonlyArray<{ platform: Platform; workspace: string }>): ScopeTarget {
   const platforms = PLATFORMS.filter(p => accounts.some(a => a.platform === p))
-  const only = platforms.length === 1 ? platforms[0] : platforms.length === 0 ? 'slack' : undefined
+  const only = platforms.length === 1 ? platforms[0] : undefined
   switch (scope) {
     case 'default': {
       const platform = PLATFORMS.find(p => p === target)
@@ -148,8 +148,11 @@ export const SETUP_TEXT = [
   '            a Slack app of your own (one per person and per listening machine), made from slack/manifest.json;',
   '            its tokens go in the Keychain (elsewhere in a private .env).',
   '  Discord:  bun run setup discord',
-  '            your bot token, from a hidden prompt or a pipe (bun run setup discord < token-file), checked and stored;',
-  '            it prints the invite link. On Discord replies go out as the bot, and nothing is held for you.',
+  '            your bot token, from a hidden prompt or a pipe, checked and stored. A pipe, in a POSIX shell:',
+  '              bun run setup discord < token-file',
+  '            in PowerShell:',
+  '              Get-Content token-file | bun run setup discord',
+  '            It prints the invite link. On Discord replies go out as the bot, and nothing is held for you.',
   'Then  bun run deploy  installs the router as a login service (macOS: launchd; Windows: the Task Scheduler task \\Tsukumo\\Router), so it is always on.',
   'It prints the commands that install this plugin from the deployed copy, if this is not that one already.',
   'Never paste a token into a chat.',

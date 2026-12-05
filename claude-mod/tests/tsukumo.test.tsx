@@ -1968,7 +1968,8 @@ describe('Discord words (8.3, 8.5, 15.2)', () => {
   })
 
   test('commands: setup names bun run setup discord; policy shows both defaults; status has no drafts line without Slack', () => {
-    expect(SETUP_TEXT).toContain('bun run setup discord')
+    expect(SETUP_TEXT).toContain('bun run setup discord < token-file')
+    expect(SETUP_TEXT).toContain('Get-Content token-file | bun run setup discord')
     expect(SETUP_TEXT).toContain('\\Tsukumo\\Router')
     expect(USAGE).toContain('how to connect Slack or Discord')
     expect(policyText([])).toBe(`No rules.\n${DEFAULTS_LINE}`)
@@ -1988,7 +1989,8 @@ describe('Discord words (8.3, 8.5, 15.2)', () => {
     expect(scopeFor('kind', 'dm', discordOnly)).toEqual({ kind: 'kind', platform: 'discord', conversationKind: 'dm' })
     expect(scopeFor('kind', 'dm', both)).toContain('Name the platform too')
     expect(scopeFor('kind', 'discord channel', both)).toEqual({ kind: 'kind', platform: 'discord', conversationKind: 'channel' })
-    expect(scopeFor('kind', 'dm', [])).toEqual({ kind: 'kind', platform: 'slack', conversationKind: 'dm' })
+    expect(scopeFor('kind', 'dm', [])).toContain('Name the platform too')
+    expect(scopeFor('kind', 'slack dm', [])).toEqual({ kind: 'kind', platform: 'slack', conversationKind: 'dm' })
     expect(scopeFor('default', 'discord', both)).toEqual({ kind: 'default', platform: 'discord' })
     expect(scopeFor('conversation', DCH, both)).toEqual({ kind: 'conversation', ref: DCH })
     expect(scopeFor('conversation', `discord:@me/300000000000000002`, both)).toEqual({ kind: 'conversation', ref: 'discord:@me/300000000000000002' })
