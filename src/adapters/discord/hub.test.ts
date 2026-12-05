@@ -139,15 +139,34 @@ describe('one login per process (6.3)', () => {
     await settle()
     expect(resolved).toBe(false)
     k.sched.advance(1)
+    const gaveUpAt = k.clock.t
     await starting
     expect(resolved).toBe(true)
     expect(k.gateway.isConnecting()).toBe(true)
     // A later facade does not wait another 30 s.
-    await k.hub.facade(GUILD_B, 'B').start(k.ctx())
+    const ctxB = k.ctx()
+    await k.hub.facade(GUILD_B, 'B').start(ctxB)
+    // The engine caught up over REST when start resolved; minutes pass before the gateway is in.
+    k.clock.t += 5 * 60_000
     k.gateway.ready()
     await settle()
     expect(ctx.of('connection').map((e) => e.state)).toEqual(['connecting', 'up'])
     expect(k.gateway.connects).toBe(1)
+    // What came between that catch-up and the login is read again.
+    expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `discord:${GUILD_A}`, since: gaveUpAt, why: 'reconnect' }])
+    expect(ctxB.of('gap')).toEqual([{ type: 'gap', workspace: `discord:${GUILD_B}`, since: gaveUpAt, why: 'reconnect' }])
+  })
+
+  test('a login that lands within 30 s emits no gap: the start waited for it', async () => {
+    const k = kit()
+    await budget(k)
+    const ctx = k.ctx()
+    const starting = k.hub.facade(GUILD_A, 'A').start(ctx)
+    await settle()
+    k.sched.advance(START_GIVE_UP_MS - 1)
+    k.gateway.ready()
+    await starting
+    expect(ctx.of('gap')).toEqual([])
   })
 
   test('a login that fails after start gave up is retried by the hub, budget first', async () => {
@@ -157,6 +176,7 @@ describe('one login per process (6.3)', () => {
     const starting = k.hub.facade(GUILD_A, 'A').start(ctx)
     await settle()
     k.sched.advance(START_GIVE_UP_MS)
+    const gaveUpAt = k.clock.t
     await starting
     k.gateway.failLogin(new Error('socket hang up'))
     await settle()
@@ -169,6 +189,7 @@ describe('one login per process (6.3)', () => {
     k.gateway.ready()
     await settle()
     expect(ctx.of('connection').at(-1)?.state).toBe('up')
+    expect(ctx.of('gap')).toEqual([{ type: 'gap', workspace: `discord:${GUILD_A}`, since: gaveUpAt, why: 'reconnect' }])
   })
 
   test('a 4014 after start gave up is not retried: disabled with the reason', async () => {

@@ -53,6 +53,11 @@ export class DiscordHub {
   private attempt: { promise: Promise<void>; gaveUp: Promise<'gave_up'>; timer: unknown } | null = null
   /** A start resolved without the login: the hub retries a failed login itself. */
   private startsGaveUp = false
+  /**
+   * When the first start gave up: the engine ran catch-up then, over REST, so
+   * what came after it until the login lands is read again with a gap.
+   */
+  private gaveUpAt: number | null = null
   private permanent: AdapterError | null = null
   private cooldown: { until: number; error: AdapterError } | null = null
   private failures = 0
@@ -108,7 +113,10 @@ export class DiscordHub {
     const attempt = this.attempt
     if (!attempt) return promise.then(() => 'up' as const)
     const r = await Promise.race([promise.then(() => 'up' as const), attempt.gaveUp])
-    if (r === 'gave_up') this.startsGaveUp = true
+    if (r === 'gave_up') {
+      this.startsGaveUp = true
+      this.gaveUpAt ??= this.now()
+    }
     return r
   }
 
@@ -184,6 +192,10 @@ export class DiscordHub {
       return
     }
     this.broadcast({ type: 'connection', state: 'up' })
+    // A start that gave up let the engine catch up before the gateway was in: read the span since again.
+    const since = this.gaveUpAt
+    this.gaveUpAt = null
+    if (since !== null) for (const f of this.started) f.emit({ type: 'gap', workspace: f.account.workspace, since, why: 'reconnect' })
   }
 
   private loginFailed(err: AdapterError): void {
