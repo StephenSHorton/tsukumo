@@ -180,6 +180,8 @@ class CoreEngineImpl implements CoreEngine {
   private readonly recovered = new Set<string>()
   /** Conversations whose typing loop this engine started (6.3 Working indicator). */
   private readonly typingIn = new Set<string>()
+  /** Items whose 👀 removal is under way, so two closes send one removal. */
+  private readonly clearingWorking = new Set<string>()
   private readonly warnings = new Set<string>()
   /** Workspace → what its last catch-up could not do (7.5 step 10). */
   private readonly catchupFailures = new Map<string, string>()
@@ -692,9 +694,18 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
+  /**
+   * The row goes only once the 👀 is off (or its message is gone), so a removal
+   * that fails is tried again at the next re-attach (R17) or the hard stop.
+   */
   private async clearWorking(ref: string): Promise<void> {
-    if (!this.repo.ourReactions.remove(ref, EYES)) return
-    await this.removeReaction(ref, EYES)
+    if (!this.repo.ourReactions.has(ref, EYES) || this.clearingWorking.has(ref)) return
+    this.clearingWorking.add(ref)
+    try {
+      if (await this.removeReaction(ref, EYES)) this.repo.ourReactions.remove(ref, EYES)
+    } finally {
+      this.clearingWorking.delete(ref)
+    }
   }
 
   /** 6.3: typing starts once `ack_wake started` is accepted, so it shows only work that is happening. */
@@ -723,12 +734,15 @@ class CoreEngineImpl implements CoreEngine {
     if (adapter?.typing) this.track(adapter.typing(conversation, false).catch((err: unknown) => this.log('warn', 'typing failed', { err })))
   }
 
-  private async removeReaction(ref: string, emoji: string): Promise<void> {
+  /** False when the removal failed (logged). */
+  private async removeReaction(ref: string, emoji: string): Promise<boolean> {
     const adapter = this.adapterFor(ref)
     try {
       await adapter?.react(ref, emoji, false)
+      return true
     } catch (err) {
       this.log('warn', 'reaction removal failed', { err })
+      return false
     }
   }
 

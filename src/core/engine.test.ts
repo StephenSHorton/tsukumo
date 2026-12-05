@@ -1931,6 +1931,21 @@ describe('inbox ops (7.6, 8.5)', () => {
     expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 2), emoji: '👀', on: false })
   })
 
+  test('R17: a 👀 removal that fails keeps its row, so the next re-attach removes it', async () => {
+    await setPolicyAuto(BOB)
+    await h.live(msg(DM, 2, { authorId: BOB, authorName: 'Bob' }))
+    h.adapter.reactErrors.push(new RateLimited(350))
+    await h.data({ op: 'skip', sessionId: ASSISTANT, ref: ref(DM, 2) })
+    await h.engine.idle()
+    expect(h.adapter.present.has(`${ref(DM, 2)} 👀`)).toBe(true)
+    expect(h.repo.ourReactions.has(ref(DM, 2), '👀')).toBe(true)
+    h.attach()
+    await h.engine.idle()
+    expect(h.adapter.reactions.filter((r) => !r.on)).toHaveLength(2)
+    expect(h.adapter.present.has(`${ref(DM, 2)} 👀`)).toBe(false)
+    expect(h.repo.ourReactions.has(ref(DM, 2), '👀')).toBe(false)
+  })
+
   test('R17/U12: a placed draft answers its item as a post would: our 👀 goes, also when a retry places it', async () => {
     await setPolicyAuto(BOB)
     await h.live(msg(DM, 2, { authorId: BOB, authorName: 'Bob' }))

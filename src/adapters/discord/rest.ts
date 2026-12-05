@@ -1,7 +1,8 @@
 // Discord over REST (design 6.3): our own @discordjs/rest instance, API v10,
 // no retries inside it, a 15 s timeout, and rate limits raised for every
-// method but GET. Reads are asked again on a transient failure (3 tries);
-// writes never are (6.1). Every id reaching a route is a validated snowflake.
+// method but GET, and but the bot's own reactions while the wait is short.
+// Reads are asked again on a transient failure (3 tries); writes never are
+// (6.1). Every id reaching a route is a validated snowflake.
 
 import { REST } from 'discord.js'
 import { isValidId } from '../../core/refs.ts'
@@ -30,12 +31,27 @@ export interface RestLike {
 
 export const REST_TIMEOUT_MS = 15_000
 
+/**
+ * The longest a reaction waits on its rate limit (Discord: 1 per 250 ms per
+ * channel). Several 👀 in one channel at once are normal, and one refused is
+ * never put right, so these wait in the client's queue; a longer or global
+ * limit is still raised (6.3 Working indicator).
+ */
+export const REACTION_WAIT_MS = 5_000
+const REACTION_ROUTE = /\/reactions\/:reaction$/
+
+/** Whether a request held by a rate limit is refused at once (true) or waits its turn. */
+export function rejectOnRateLimit(d: { method: string; route: string; global: boolean; retryAfter: number }): boolean {
+  if (d.method === 'GET') return false
+  return !(REACTION_ROUTE.test(d.route) && !d.global && d.retryAfter <= REACTION_WAIT_MS)
+}
+
 export function createRest(token: string, makeRequest?: Fetch): RestLike {
   const rest = new REST({
     version: '10',
     retries: 0,
     timeout: REST_TIMEOUT_MS,
-    rejectOnRateLimit: (d) => d.method !== 'GET',
+    rejectOnRateLimit,
     ...(makeRequest && { makeRequest: makeRequest as never }),
   })
   return rest.setToken(token) as unknown as RestLike

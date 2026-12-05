@@ -198,8 +198,13 @@ export class FakeAdapter implements Adapter {
   /** Reactions already on a message, as `${ref} ${emoji}`: an add of one resolves false, as Slack's already_reacted. */
   readonly present = new Set<string>()
 
+  /** Thrown, one per call, by the next react() calls (a rate limit, a lost connection). */
+  readonly reactErrors: Error[] = []
+
   async react(ref: string, emoji: string, on: boolean): Promise<boolean> {
     this.reactions.push({ ref, emoji, on })
+    const error = this.reactErrors.shift()
+    if (error) throw error
     const key = `${ref} ${emoji}`
     const changed = on !== this.present.has(key)
     if (on) this.present.add(key)

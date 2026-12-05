@@ -3,7 +3,7 @@ import { DiscordAPIError } from 'discord.js'
 import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend, Unknown } from '../adapter.ts'
 import { FAKE_TOKEN, FakeDiscordApi, GENERAL, GUILD_A, PRIVATE_THREAD, THREAD, discordError, fixture } from '../../../tests/fixtures/discord/fakes.ts'
 import { toAdapterError } from './errors.ts'
-import { DiscordRest, createRest, snowflakeAt, snowflakeTime } from './rest.ts'
+import { DiscordRest, createRest, rejectOnRateLimit, snowflakeAt, snowflakeTime } from './rest.ts'
 
 let apis: FakeDiscordApi[] = []
 function rest() {
@@ -100,5 +100,63 @@ describe('toAdapterError (6.3 Errors)', () => {
     expect(toAdapterError(new Error('fetch failed', { cause: Object.assign(new Error('x'), { code: 'ENOTFOUND' }) }), 'm')).toBeInstanceOf(TransientBeforeSend)
     expect(toAdapterError(Object.assign(new Error('x'), { code: 'ECONNRESET' }), 'm')).toBeInstanceOf(Unknown)
     expect(toAdapterError(new DOMException('aborted', 'AbortError'), 'm')).toBeInstanceOf(Unknown)
+  })
+})
+
+describe('rate limits on our own reactions (6.3 Working indicator)', () => {
+  /** Discord's answer with a bucket of `limit` per `resetAfter` s; every call recorded. */
+  function bucket(resetAfter: string, status = 204) {
+    const calls: string[] = []
+    const makeRequest = async (url: string, init: RequestInit): Promise<Response> => {
+      calls.push(`${init.method} ${new URL(url).pathname}`)
+      const body = status === 204 ? null : JSON.stringify({ id: '300000000000000901', channel_id: GENERAL })
+      return new Response(body, { status, headers: {
+        ...(body !== null && { 'content-type': 'application/json' }), 'x-ratelimit-bucket': 'b1', 'x-ratelimit-limit': '1', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset-after': resetAfter,
+      } })
+    }
+    return { calls, rest: new DiscordRest(createRest(FAKE_TOKEN, makeRequest as never), async () => {}) }
+  }
+  const msg = (n: number): string => String(300000000000000200n + BigInt(n))
+
+  test('two 👀 removals in one channel at once both reach Discord: the second waits out the 250 ms bucket', async () => {
+    const { calls, rest: r } = bucket('0.25')
+    expect(await Promise.all([r.ownReaction(GENERAL, msg(1), '👀', false), r.ownReaction(GENERAL, msg(2), '👀', false)])).toEqual([true, true])
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(2)
+  })
+
+  test('back-to-back 👀 adds in one channel all go on', async () => {
+    const { calls, rest: r } = bucket('0.25')
+    for (let i = 1; i <= 4; i++) expect(await r.ownReaction(GENERAL, msg(i), '👀', true)).toBe(true)
+    expect(calls.filter((c) => c.startsWith('PUT'))).toHaveLength(4)
+  })
+
+  test('a long wait on a reaction, and any wait on another write, is still raised RateLimited at once', async () => {
+    // The client learns the bucket from the first answer or two; within three calls one is held.
+    const outcomes = async (call: () => Promise<unknown>): Promise<unknown[]> => {
+      const out: unknown[] = []
+      for (let i = 0; i < 3; i++) out.push(await call().then(() => 'ok', (err: unknown) => err))
+      return out
+    }
+    const started = Date.now()
+    const long = bucket('30')
+    let n = 0
+    const reactions = await outcomes(() => long.rest.ownReaction(GENERAL, msg(++n), '👀', false))
+    expect(reactions.some((o) => o instanceof RateLimited)).toBe(true)
+    const post = bucket('0.25', 200)
+    const posts = await outcomes(() => post.rest.post(GENERAL, { content: 'x' }, []))
+    expect(posts.some((o) => o instanceof RateLimited)).toBe(true)
+    expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  test('only a short, non-global wait on the reaction route waits; GET always does', () => {
+    const route = '/channels/:id/messages/:id/reactions/:reaction'
+    const d = { method: 'DELETE', route, global: false, retryAfter: 350 }
+    expect(rejectOnRateLimit(d)).toBe(false)
+    expect(rejectOnRateLimit({ ...d, method: 'PUT' })).toBe(false)
+    expect(rejectOnRateLimit({ ...d, global: true })).toBe(true)
+    expect(rejectOnRateLimit({ ...d, retryAfter: 5_001 })).toBe(true)
+    expect(rejectOnRateLimit({ ...d, route: '/channels/:id/messages' })).toBe(true)
+    expect(rejectOnRateLimit({ ...d, method: 'PATCH', route: '/channels/:id/messages/:id' })).toBe(true)
+    expect(rejectOnRateLimit({ ...d, method: 'GET', retryAfter: 60_000 })).toBe(false)
   })
 })
