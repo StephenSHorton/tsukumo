@@ -363,11 +363,11 @@ describe('runSetup', () => {
 
 describe('the closing text on each shell (10.2)', () => {
   test('Windows PowerShell 5.1 has no &&: the assistant is started with two lines, the path quoted its way', () => {
-    const dir = "C:/Users/a b/it's/.tsukumo/assistant"
+    const dir = "D:/a b/it's/home/assistant"
     const lines = startLines('win32', dir)
     expect(lines.join(' ')).not.toContain('&&')
-    expect(lines.slice(1)).toEqual(["  cd 'C:/Users/a b/it''s/.tsukumo/assistant'", '  claude'])
-    expect(startLines('darwin', '/Users/a/.tsukumo/assistant')).toEqual(['Then start the assistant: cd /Users/a/.tsukumo/assistant && claude'])
+    expect(lines.slice(1)).toEqual(["  cd 'D:/a b/it''s/home/assistant'", '  claude'])
+    expect(startLines('darwin', '/h/assistant')).toEqual(['Then start the assistant: cd /h/assistant && claude'])
   })
 })
 
