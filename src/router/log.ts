@@ -39,15 +39,26 @@ function sizeOf(path: string): number {
   }
 }
 
-/** A line sink that appends to `path` (mode 600) and rotates it. Logging never throws. */
-export function rotatingFile(path: string, maxBytes = LOG_MAX_BYTES): (line: string) => void {
+/**
+ * A line sink that appends to `path` (mode 600; on Windows private through the
+ * home's ACL, 4.4) and rotates it. Logging never throws. A rotation that fails
+ * (on Windows a reader holding the file open makes the rename EPERM) keeps
+ * appending and tries again once another `retryBytes` are written.
+ */
+export function rotatingFile(path: string, maxBytes = LOG_MAX_BYTES, retryBytes = Math.max(1, Math.floor(maxBytes / 16))): (line: string) => void {
   let size = sizeOf(path)
+  let retryAt = 0
   return (line) => {
-    try {
-      if (size > 0 && size + Buffer.byteLength(line) > maxBytes) {
+    if (size > 0 && size + Buffer.byteLength(line) > maxBytes && size >= retryAt) {
+      try {
         renameSync(path, `${path}.1`)
         size = 0
+        retryAt = 0
+      } catch {
+        retryAt = size + retryBytes
       }
+    }
+    try {
       appendFileSync(path, line, { mode: 0o600 })
       size += Buffer.byteLength(line)
     } catch {

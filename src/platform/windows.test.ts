@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  aclProblem, checkPrivate, currentSid, ICACLS, makePrivateDir, parseDacl, POWERSHELL, privateProblem, profileHome, REG, type Runner,
+  aclProblem, checkHomePrivate, checkPrivate, currentSid, ICACLS, makePrivateDir, parseDacl, POWERSHELL, privateProblem, profileHome, REG, type Runner,
   runSystem, WHOAMI, WindowsAclError,
 } from './windows.ts'
 
@@ -100,6 +100,15 @@ describe('the runners (fake): absolute System32 paths, explicit env', () => {
     expect(privateProblem(dir, { home: dir, kind: 'home', run: fakeRunner({ save: `D:PAI(A;OICI;FA;;;${SID})\r\nother\r\nD:P` }).run })).toContain('could not be read')
     expect(privateProblem(dir, { home: dir, kind: 'home', run: fakeRunner({ owner: OTHER }).run })).toContain('owned by another')
     expect(() => checkPrivate(dir, { home: dir, kind: 'home', run: fakeRunner({ owner: OTHER }).run })).toThrow('bun run setup')
+  })
+
+  test('checkHomePrivate checks the home on Windows only', () => {
+    dir = mkdtempSync(join(tmpdir(), 'tsk-win-'))
+    const { run, calls } = fakeRunner({ save: `D:AI(A;OICIID;FA;;;${SID})(A;OICIID;FA;;;BA)` })
+    expect(() => checkHomePrivate(dir, { platform: 'linux', run })).not.toThrow()
+    expect(calls).toEqual([])
+    expect(() => checkHomePrivate(dir, { platform: 'win32', run })).toThrow(/inherits permissions.*bun run setup/)
+    expect(() => checkHomePrivate(dir, { platform: 'win32', run: fakeRunner({}).run })).not.toThrow()
   })
 
   test('makePrivateDir grants the user only, then resets what is inside', () => {

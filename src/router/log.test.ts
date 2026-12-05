@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { emptyIfOver, rotatingFile } from './log.ts'
@@ -28,7 +29,8 @@ describe('log files (4.6)', () => {
     t = tempHome()
     const write = rotatingFile(t.paths.log, 100)
     for (let i = 0; i < 50; i++) write(`line ${String(i).padStart(3, '0')} ----------\n`)
-    expect(statSync(t.paths.log).mode & 0o777).toBe(0o600)
+    // Windows has no mode bits; there the file is private through the home's ACL (4.4, platform/windows.test.ts).
+    if (process.platform !== 'win32') expect(statSync(t.paths.log).mode & 0o777).toBe(0o600)
     expect(statSync(t.paths.log).size).toBeLessThanOrEqual(100)
     expect(statSync(`${t.paths.log}.1`).size).toBeLessThanOrEqual(100)
     expect(readdirSync(t.home).sort()).toEqual(['router.log', 'router.log.1'])
@@ -36,6 +38,36 @@ describe('log files (4.6)', () => {
     // A new process counts what is there already.
     rotatingFile(t.paths.log, 100)('x'.repeat(99) + '\n')
     expect(statSync(t.paths.log).size).toBe(100)
+  })
+
+  test('a rotation that fails keeps appending, and is tried again after more lines', () => {
+    t = tempHome()
+    let renames = 0
+    let fail = true
+    const realRename = fs.renameSync
+    const spy = spyOn(fs, 'renameSync').mockImplementation(((from: string, to: string) => {
+      renames++
+      if (fail) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+      realRename(from, to)
+    }) as typeof fs.renameSync)
+    try {
+      const write = rotatingFile(t.paths.log, 100, 50)
+      for (let i = 0; i < 9; i++) write('0123456789\n')
+      expect(renames).toBe(0)
+      write('0123456789\n')
+      expect(renames).toBe(1)
+      // Lines are kept while the file cannot be rotated; no retry on every line.
+      for (let i = 0; i < 4; i++) write('0123456789\n')
+      expect(renames).toBe(1)
+      expect(statSync(t.paths.log).size).toBe(14 * 11)
+      fail = false
+      write('0123456789\n')
+      expect(renames).toBe(2)
+      expect(statSync(`${t.paths.log}.1`).size).toBe(14 * 11)
+      expect(statSync(t.paths.log).size).toBe(11)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   test('logging to an unwritable place does not throw', () => {

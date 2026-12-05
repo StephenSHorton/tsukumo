@@ -161,3 +161,13 @@ export function makePrivateDir(dir: string, run: Runner = runSystem): void {
   }
   checkPrivate(dir, { home: dir, kind: 'home', run })
 }
+
+/**
+ * 4.4 at router start: on Windows the whole home must be private, not only
+ * `.env` (state.db, backups and the logs inherit its ACL). Elsewhere a no-op:
+ * mode bits are checked per file. Throws WindowsAclError naming `bun run setup`.
+ */
+export function checkHomePrivate(home: string, opts: { platform?: NodeJS.Platform; run?: Runner } = {}): void {
+  if ((opts.platform ?? process.platform) !== 'win32') return
+  checkPrivate(home, { home, kind: 'home', run: opts.run })
+}

@@ -1,9 +1,11 @@
 // Token storage (design v2, 9.1 and 10.3): the macOS Keychain when available,
-// else $TSUKUMO_HOME/.env (mode 600). Only the router reads tokens.
+// else $TSUKUMO_HOME/.env (mode 600; on Windows, an ACL private to the person,
+// 4.4). Only the router reads tokens.
 
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isValidId } from './core/refs.ts'
+import { privateProblem } from './platform/windows.ts'
 
 export type TokenKind = 'slack-app-token' | 'slack-user-token' | 'discord-token'
 
@@ -47,18 +49,37 @@ export function envName(key: TokenKey): string {
 }
 
 export class EnvFileModeError extends Error {
-  constructor(readonly path: string, readonly mode: number) {
-    super(`${path} is readable by group or others (mode ${mode.toString(8)}); run chmod 600 on it`)
+  /** `mode` on POSIX; on Windows null, and `problem` says what is wrong with the ACL. */
+  constructor(readonly path: string, readonly mode: number | null, problem?: string) {
+    super(mode === null
+      ? `${path} is not private to this account: ${problem ?? 'its permissions could not be read'}; run bun run setup to make the Tsukumo home private again`
+      : `${path} is readable by group or others (mode ${mode.toString(8)}); run chmod 600 on it`)
   }
 }
 
-/** Throws EnvFileModeError when `.env` exists and is group- or world-accessible (9.1). */
-export function checkEnvFileMode(home: string): void {
+/** How `.env`'s privacy is checked: mode bits on POSIX, the 4.4 ACL rules on Windows. Injected by tests. */
+export interface EnvCheck {
+  platform?: NodeJS.Platform
+  /** Windows: why `path` (a file in `home`) is not private, or null. */
+  aclProblem?: (path: string, home: string) => string | null
+}
+
+/**
+ * Throws EnvFileModeError when `.env` exists and others can read it (9.1):
+ * mode bits for group or others on POSIX; on Windows an ACL that is not the
+ * person's alone (4.4), mode bits meaning nothing there.
+ */
+export function checkEnvFileMode(home: string, check: EnvCheck = {}): void {
   const path = join(home, '.env')
   let mode: number
   try {
     mode = statSync(path).mode & 0o777
   } catch {
+    return
+  }
+  if ((check.platform ?? process.platform) === 'win32') {
+    const problem = (check.aclProblem ?? ((p, h) => privateProblem(p, { home: h, kind: 'file' })))(path, home)
+    if (problem !== null) throw new EnvFileModeError(path, null, problem)
     return
   }
   if (mode & 0o077) throw new EnvFileModeError(path, mode)
@@ -81,9 +102,9 @@ export function parseEnv(text: string): Map<string, string> {
   return out
 }
 
-export function envTokenStore(home: string): TokenStore {
+export function envTokenStore(home: string, check: EnvCheck = {}): TokenStore {
   const read = (): Map<string, string> => {
-    checkEnvFileMode(home)
+    checkEnvFileMode(home, check)
     try {
       return parseEnv(readFileSync(join(home, '.env'), 'utf8'))
     } catch (err) {
