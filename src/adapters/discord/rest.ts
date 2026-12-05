@@ -6,7 +6,7 @@
 
 import { REST } from 'discord.js'
 import { isValidId } from '../../core/refs.ts'
-import { Invalid, RateLimited, type AdapterError } from '../adapter.ts'
+import { AuthRevoked, Invalid, RateLimited, type AdapterError } from '../adapter.ts'
 import { DISCORD_CODE, discordCode, isTransient, toAdapterError } from './errors.ts'
 
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
@@ -121,6 +121,12 @@ export function snowflake(id: string, what: string): string {
 
 export class DiscordRest {
   private readonly channels = new Map<string, RawChannel>()
+  /**
+   * The first 401: @discordjs/rest then drops its token, so every later call
+   * would fail as a plain error (Unknown). Each one is AuthRevoked instead,
+   * before the client is called (6.3 Errors).
+   */
+  private revoked: AuthRevoked | null = null
 
   constructor(
     private readonly rest: RestLike,
@@ -131,10 +137,11 @@ export class DiscordRest {
   async read<T>(method: string, fn: () => Promise<unknown>): Promise<T> {
     let last: AdapterError | undefined
     for (let i = 0; i < READ_TRIES; i++) {
+      this.checkRevoked(method)
       try {
         return (await fn()) as T
       } catch (err) {
-        last = toAdapterError(err, method)
+        last = this.typed(err, method)
         if (!isTransient(last) || i === READ_TRIES - 1) throw last
         await this.sleep(last instanceof RateLimited ? Math.max(last.retryAfterMs, READ_BACKOFF_MS) : READ_BACKOFF_MS * 2 ** i)
       }
@@ -144,11 +151,22 @@ export class DiscordRest {
 
   /** A write: tried once, its failure typed. */
   async write<T>(method: string, fn: () => Promise<unknown>): Promise<T> {
+    this.checkRevoked(method)
     try {
       return (await fn()) as T
     } catch (err) {
-      throw toAdapterError(err, method)
+      throw this.typed(err, method)
     }
+  }
+
+  private checkRevoked(method: string): void {
+    if (this.revoked) throw new AuthRevoked(`${method}: not sent; Discord refused the token earlier (${this.revoked.message})`)
+  }
+
+  private typed(err: unknown, method: string): AdapterError {
+    const e = toAdapterError(err, method)
+    if (e instanceof AuthRevoked) this.revoked ??= e
+    return e
   }
 
   async botUser(signal?: AbortSignal): Promise<RawUser> {

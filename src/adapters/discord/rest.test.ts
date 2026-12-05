@@ -103,6 +103,20 @@ describe('toAdapterError (6.3 Errors)', () => {
   })
 })
 
+describe('after a 401 (6.3 Errors)', () => {
+  test('every later call is AuthRevoked too, without reaching Discord: reads, writes and the login budget', async () => {
+    const { api, rest: r } = rest()
+    api.on('POST', `/channels/${GENERAL}/messages`, () => discordError(401, 0, '401: Unauthorized'))
+    await expect(r.post(GENERAL, { content: 'x' }, [])).rejects.toBeInstanceOf(AuthRevoked)
+    const sent = api.calls.length
+    await expect(r.post(GENERAL, { content: 'y' }, [])).rejects.toBeInstanceOf(AuthRevoked)
+    await expect(r.messages(GENERAL, { limit: 1 })).rejects.toBeInstanceOf(AuthRevoked)
+    await expect(r.loginBudget()).rejects.toBeInstanceOf(AuthRevoked)
+    await expect(r.ownReaction(GENERAL, '1300000000000000001', '👀', false)).rejects.toBeInstanceOf(AuthRevoked)
+    expect(api.calls.length).toBe(sent)
+  })
+})
+
 describe('rate limits on our own reactions (6.3 Working indicator)', () => {
   /** Discord's answer with a bucket of `limit` per `resetAfter` s; every call recorded. */
   function bucket(resetAfter: string, status = 204) {
