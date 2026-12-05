@@ -295,6 +295,18 @@ describe('reads', () => {
     ])
   })
 
+  test('a literal <@bot> with an empty mentions array mentions the bot, live and over REST alike (v1 parity)', async () => {
+    const { k, f, ctx } = await started()
+    const literal = { ...(await fixture<{ id: string }>('from-bot')), content: `<@!${BOT_ID}> can you check this?`, mentions: [] }
+    k.gateway.dispatch('MESSAGE_CREATE', literal)
+    await settle()
+    expect(ctx.of('message')[0]).toMatchObject({ msg: { mentions: [BOT_ID] } })
+    k.api.on('GET', POSTS, () => [literal])
+    const got = []
+    for await (const m of f.history(CONV, { limit: 5 })) got.push(m.mentions)
+    expect(got).toEqual([[BOT_ID]])
+  })
+
   test('replies yields nothing (no message is a thread root)', async () => {
     const { f } = await started()
     const got = []
