@@ -34,6 +34,22 @@ describe('isInside (6.1 Files)', () => {
     expect(isInside(join(home, 'state.db'), link)).toBe(true)
   })
 
+  test.if(process.platform === 'win32')('a Windows 8.3 short name into the home is resolved', () => {
+    root = mkdtempSync(join(tmpdir(), 'tsk-inside-'))
+    const home = join(root, 'longhomename-tsukumo')
+    mkdirSync(home)
+    writeFileSync(join(home, '.env'), 'PLACEHOLDER=1')
+    const ps = Bun.spawnSync(
+      ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${home}').ShortPath`],
+      { windowsHide: true },
+    )
+    const short = ps.stdout.toString().trim()
+    // 8.3 names can be turned off per volume; then there is nothing to resolve.
+    if (short === '' || short.toLowerCase() === home.toLowerCase()) return
+    expect(short).toContain('~')
+    expect(isInside(join(short, '.env'), home)).toBe(true)
+  })
+
   test.if(process.platform === 'win32')('Windows compares without case', () => {
     root = mkdtempSync(join(tmpdir(), 'tsk-inside-'))
     const home = join(root, 'Home')
