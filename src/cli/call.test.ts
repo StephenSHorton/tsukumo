@@ -2,12 +2,15 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
-import { parseHolder } from '../router/singleton.ts'
+import { makePrivateDir, privateProblem } from '../platform/windows.ts'
+import { parseHolder, pidExists } from '../router/singleton.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
+import { killQuiet } from '../router/takeover.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, type TempHome } from '../router/testkit.ts'
 import { runCall } from './call.ts'
 
 const CALL = join(import.meta.dir, 'call.ts')
+const WIN = process.platform === 'win32'
 
 let t: TempHome
 let router: RunningRouter | null = null
@@ -17,10 +20,12 @@ afterEach(async () => {
   router = null
   hung?.stop()
   hung = null
-  // A router started by a spawned call.ts: stop it and wait for it to let go.
-  if (t && (await probeStatus(t.paths.sock))) {
+  // A router started by a spawned process: POST /stop (on Windows the only graceful stop), then wait until its process is gone.
+  const spawned = t ? await probeStatus(t.paths.sock) : null
+  if (spawned && spawned.pid !== process.pid) {
     await request(t.paths.sock, 'POST', '/stop', undefined).catch(() => {})
-    for (let i = 0; i < 50 && (await probeStatus(t.paths.sock)); i++) await Bun.sleep(20)
+    for (let i = 0; i < 250 && pidExists(spawned.pid); i++) await Bun.sleep(20)
+    killQuiet(spawned.pid, 'SIGKILL')
   }
   t?.cleanup()
 })
@@ -100,6 +105,13 @@ describe('runCall', () => {
 })
 
 describe('call.ts process (4.4 CLI contract)', () => {
+  /** 4.4: the router a call starts runs only on a private home. */
+  function home(): TempHome {
+    const h = tempHome()
+    if (WIN) makePrivateDir(h.home)
+    return h
+  }
+
   function spawnCall(input: string) {
     return Bun.spawn([process.execPath, CALL], {
       stdin: new Blob([input]), stdout: 'pipe', stderr: 'pipe',
@@ -113,7 +125,7 @@ describe('call.ts process (4.4 CLI contract)', () => {
   }
 
   test('no router running: starts it and answers, exit 0, exactly one stdout line (A22)', async () => {
-    t = tempHome()
+    t = home()
     const { code, out } = await result(spawnCall(JSON.stringify({ op: 'status', sessionId: 'sess-0001' }) + '\n'))
     expect(code).toBe(0)
     expect(out.endsWith('\n')).toBe(true)
@@ -123,11 +135,13 @@ describe('call.ts process (4.4 CLI contract)', () => {
     expect(r.data.pid).not.toBe(process.pid)
     // The detached router outlives its starter, and its log is private.
     expect((await probeStatus(t.paths.sock))?.pid).toBe(r.data.pid)
-    expect(statSync(t.paths.log).mode & 0o777).toBe(0o600)
-  }, 20_000)
+    if (!WIN) expect(statSync(t.paths.log).mode & 0o777).toBe(0o600)
+    // Windows: the log inherits the private home's ACL (4.4).
+    else expect(privateProblem(t.paths.log, { home: t.home, kind: 'file' })).toBeNull()
+  }, 30_000)
 
   test('racing starts: exactly one router, both calls succeed (R6)', async () => {
-    t = tempHome()
+    t = home()
     const req = JSON.stringify({ op: 'status', sessionId: 'sess-0001' })
     const [a, b, c] = await Promise.all([result(spawnCall(req)), result(spawnCall(req)), result(spawnCall(req))])
     const pids = [a, b, c].map((x) => {
@@ -138,7 +152,7 @@ describe('call.ts process (4.4 CLI contract)', () => {
     })
     expect(new Set(pids).size).toBe(1)
     expect(parseHolder(await Bun.file(t.paths.lock).text())?.pid).toBe(pids[0]!)
-  }, 20_000)
+  }, 30_000)
 
   test('a failure is still exit 0 with {ok:false}', async () => {
     t = tempHome()

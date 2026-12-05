@@ -2,11 +2,16 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { probeStatus, request, routerPaths, SocketPathTooLong } from '../ipc/client.ts'
+import { ICACLS, makePrivateDir, runSystem } from '../platform/windows.ts'
 import { EnvFileModeError, type TokenStore } from '../secrets.ts'
 import { DevCopyRefused } from '../service/app.ts'
 import { openRepo } from '../store/repo.ts'
-import { runRouter, runSlackRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
+import { runChatRouter, runRouter, type RunningRouter, type RunRouterOptions } from './main.ts'
 import { fakeEngine, isolatedHomeEnv, memoryLog, memorySessionSecrets, tempHome, waitFor, type TempHome } from './testkit.ts'
+
+const WIN = process.platform === 'win32'
+/** icacls and PowerShell on a real temp folder take a while. */
+const REAL_MS = 30_000
 
 let t: TempHome
 const running: RunningRouter[] = []
@@ -170,7 +175,7 @@ describe('router lifecycle (4.3)', () => {
     expect(existsSync(t.paths.sock)).toBe(true)
   })
 
-  test('a router whose socket file is gone stops, so launchd or the next call starts one that can be reached', async () => {
+  test('a router whose socket file is gone stops, so the service or the next call starts one that can be reached', async () => {
     t = tempHome()
     const { log, lines } = memoryLog()
     const r = await run({ lockCheckMs: 20, log })
@@ -215,13 +220,23 @@ describe('router lifecycle (4.3)', () => {
     }
   })
 
-  test('refuses to start with a group-readable .env (9.1)', async () => {
+  test.if(!WIN)('refuses to start with a group-readable .env (9.1)', async () => {
     t = tempHome()
     writeFileSync(join(t.home, '.env'), 'X=1\n')
     chmodSync(join(t.home, '.env'), 0o644)
     await expect(run()).rejects.toThrow(EnvFileModeError)
     expect(existsSync(t.paths.lock)).toBe(false)
   })
+
+  test.if(WIN)('Windows: refuses to start with a .env others may read (4.4)', async () => {
+    t = tempHome()
+    makePrivateDir(t.home)
+    const env = join(t.home, '.env')
+    writeFileSync(env, 'X=1\n')
+    expect(runSystem([ICACLS, env, '/grant', '*S-1-1-0:(R)'], { env: {}, timeoutMs: 15_000 }).code).toBe(0)
+    await expect(run()).rejects.toThrow(EnvFileModeError)
+    expect(existsSync(t.paths.lock)).toBe(false)
+  }, REAL_MS)
 
   test('a home whose socket path exceeds the unix limit fails with a clear error', () => {
     expect(() => routerPaths('/tmp/' + 'x'.repeat(100))).toThrow(SocketPathTooLong)
@@ -237,7 +252,7 @@ describe('the router process (4.6)', () => {
     for (const service of [false, true]) {
       t = tempHome()
       teams.length = 0
-      const r = await runSlackRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 10 })
+      const r = await runChatRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 10 })
       running.push(r!)
       teams.push('T0123ABCD')
       expect(await Promise.race([r!.done.then(() => 'restarted'), Bun.sleep(service ? 5_000 : 150).then(() => 'stayed')])).toBe(service ? 'restarted' : 'stayed')
@@ -253,7 +268,7 @@ describe('the router process (4.6)', () => {
       const repo = openRepo(join(t.home, 'state.db'))
       repo.accounts.upsert({ platform: 'slack', workspace: 'slack:T0123ABCD', workspaceName: 'Example Co', selfUserId: 'U0111SELF', connectedAt: 1, lastEventAt: null })
       repo.close()
-      const r = await runSlackRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 60_000 })
+      const r = await runChatRouter({ home: t.home, service, tokens, log: memoryLog().log, tokenCheckMs: 60_000 })
       running.push(r!)
       const status = (await (await request(t.paths.sock, 'GET', '/status', undefined)).json()) as { accounts: Array<{ state: string }> }
       expect(status.accounts.map((a) => a.state)).toEqual(service ? ['down'] : [])
@@ -266,6 +281,8 @@ describe('the router process (4.6)', () => {
 
   /** main.ts on a temp home with no tokens, and `early` run in it first. */
   async function main(early: string): Promise<{ code: number; log: string; err: string }> {
+    // 4.4: a router process starts only on a private home.
+    if (WIN) makePrivateDir(t.home)
     const preload = join(t.home, 'early.ts')
     writeFileSync(preload, early)
     const p = Bun.spawn([process.execPath, '--no-env-file', '--preload', preload, join(import.meta.dir, 'main.ts')], {
@@ -273,7 +290,9 @@ describe('the router process (4.6)', () => {
       env: { PATH: process.env.PATH ?? '', ...isolatedHomeEnv(join(t.home, 'user')), TSUKUMO_HOME: t.home, TSUKUMO_TOKEN_STORE: 'env', SECRET },
     })
     const err = await new Response(p.stderr).text()
-    return { code: await p.exited, log: readFileSync(t.paths.log, 'utf8'), err }
+    const code = await p.exited
+    // A process that exits early (the error-file case) may have logged nothing yet.
+    return { code, log: existsSync(t.paths.log) ? readFileSync(t.paths.log, 'utf8') : '', err }
   }
 
   for (const [what, code] of [['exception', 'throw'], ['rejection', 'void Promise.reject']] as const) {
@@ -285,13 +304,13 @@ describe('the router process (4.6)', () => {
       expect(r.log).toContain('uncaught error, exiting')
       expect(r.log).toContain('bad [redacted]')
       expect(r.log + r.err).not.toContain(SECRET)
-    }, 20_000)
+    }, REAL_MS)
   }
 
-  test('launchd\'s error file, which nothing rotates, is emptied at start when it is large', async () => {
+  test('the service\'s error file, which nothing rotates, is emptied at start when it is large', async () => {
     t = tempHome()
     writeFileSync(t.paths.err, 'x'.repeat(1024 * 1024 + 1))
     await main('setTimeout(() => process.exit(0), 700)')
     expect(statSync(t.paths.err).size).toBe(0)
-  }, 20_000)
+  }, REAL_MS)
 })

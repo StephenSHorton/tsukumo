@@ -3,6 +3,7 @@
 
 import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import type { RouterPaths } from '../ipc/client.ts'
+import { POWERSHELL, runSystem, systemRoot, type Runner } from '../platform/windows.ts'
 
 export interface LockHolder { pid: number; startedAt: number }
 
@@ -46,12 +47,19 @@ export function pidExists(pid: number): boolean {
   }
 }
 
+/** A router's command line, with either separator (Windows). */
+const ROUTER_COMMAND = /\brouter(?:[\\/]main)?\.ts\b/
+
 /**
  * Whether `pid` is the process that wrote a lock at `startedAt`, not one that
  * got its number later: it runs a router and started before the lock was
- * written. False when in doubt.
+ * written. False when in doubt. Windows has no `ps`: Win32_Process (4.3).
  */
-export function sameRouter(holder: LockHolder): boolean {
+export function sameRouter(holder: LockHolder, o: { platform?: NodeJS.Platform; run?: Runner } = {}): boolean {
+  if ((o.platform ?? process.platform) === 'win32') {
+    const p = winProcess(holder.pid, o.run)
+    return p !== null && p.created <= holder.startedAt && ROUTER_COMMAND.test(p.commandLine)
+  }
   const r = Bun.spawnSync(['/bin/ps', '-ww', '-o', 'lstart=,command=', '-p', String(holder.pid)], {
     env: { LC_ALL: 'C', TZ: 'UTC' }, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5_000,
   })
@@ -63,13 +71,41 @@ export function isRouterLine(line: string, startedAt: number): boolean {
   const m = /^\s*(\w{3}\s+\w{3}\s+\d+ [\d:]+ \d{4})\s+(.*)$/s.exec(line)
   if (!m) return false
   const started = Date.parse(`${m[1]} UTC`)
-  return started <= startedAt && /\brouter(\/main)?\.ts\b/.test(m[2]!)
+  return started <= startedAt && ROUTER_COMMAND.test(m[2]!)
+}
+
+/** What Windows says about a process: when it was created (epoch ms) and its command line. */
+export interface WinProcess { created: number; commandLine: string }
+
+/**
+ * Win32_Process of `pid` through PowerShell with env `{SystemRoot}` (4.3
+ * Process identity on Windows): CreationDate as UTC ISO on one line, the
+ * command line after it. Null when there is no such process or the answer
+ * does not parse.
+ */
+export function winProcess(pid: number, run: Runner = runSystem): WinProcess | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  const script = `$ProgressPreference='SilentlyContinue'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o'); $p.CommandLine }`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const r = run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { env: { SystemRoot: systemRoot() }, timeoutMs: 15_000 })
+  return r.code === 0 ? parseWinProcess(r.stdout) : null
+}
+
+/** The answer `winProcess` asks for: a UTC ISO time, then the command line. */
+export function parseWinProcess(out: string): WinProcess | null {
+  const [first, ...rest] = out.replace(/^﻿/, '').split(/\r?\n/)
+  const when = first?.trim() ?? ''
+  const created = Date.parse(when)
+  const commandLine = rest.join('\n').trim()
+  return Number.isFinite(created) && /(?:Z|[+-]00:00)$/.test(when) && commandLine !== '' ? { created, commandLine } : null
 }
 
 export interface EndHolderEffects {
   /** The pid the socket reports, asked once more: a sleeping machine can cost one probe. */
   probePid: () => Promise<number | null>
   sameRouter: (holder: LockHolder) => boolean
+  /** Windows has no graceful signal: one hard kill (4.3 Signals on Windows). */
+  platform?: NodeJS.Platform
   pidExists: (pid: number) => boolean
   kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
   log: (level: 'warn', msg: string, data?: object) => void
@@ -92,6 +128,11 @@ export async function endSilentRouter(holder: LockHolder, fx: EndHolderEffects):
     return !fx.pidExists(holder.pid)
   }
   fx.log('warn', 'the router holding the lock does not answer; ending it', { pid: holder.pid })
+  if ((fx.platform ?? process.platform) === 'win32') {
+    // SIGTERM is TerminateProcess there too, and a silent holder has nothing to flush: killed once.
+    fx.kill(holder.pid, 'SIGKILL')
+    return gone((fx.termMs ?? 5_000) + (fx.killMs ?? 2_000))
+  }
   fx.kill(holder.pid, 'SIGTERM')
   if (await gone(fx.termMs ?? 5_000)) return true
   // Checked again: the pid may have changed hands while we waited.

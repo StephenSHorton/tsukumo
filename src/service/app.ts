@@ -4,7 +4,8 @@
 
 import { readFileSync, realpathSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { currentSid, profileHome, type Runner } from '../platform/windows.ts'
 
 /** The root of the copy this code runs from. Bun resolves symlinks, so `app/current` reads as `app/<sha>`. */
 export const COPY_ROOT = resolve(import.meta.dir, '..', '..')
@@ -15,7 +16,14 @@ const SHA = /^[0-9a-f]{40}$/
 
 export interface AppPaths {
   app: string
+  /** A symlink to the live copy; on Windows a junction, a convenience only (10.4). */
   current: string
+  /** Windows: `{sha, bun}` of the live copy, the authoritative pointer (10.4). */
+  pointer: string
+  /** Windows: the service's launcher (4.6). */
+  launcher: string
+  /** Windows: `{pid, startedAt}` of the running launcher (4.6). */
+  launcherPid: string
   deployLock: string
   /** A deploy that has not finished, and what it must be able to go back to (10.4). */
   journal: string
@@ -29,6 +37,9 @@ export function appPaths(home: string): AppPaths {
   return {
     app,
     current: join(app, 'current'),
+    pointer: join(app, 'current.json'),
+    launcher: join(app, 'launcher.exe'),
+    launcherPid: join(home, 'launcher.pid'),
     deployLock: join(app, 'deploy.lock'),
     journal: join(app, 'deploying.json'),
     backups: join(home, 'backups'),
@@ -60,17 +71,40 @@ export function realPath(path: string): string {
   }
 }
 
+/** Windows paths name one file whatever their case. */
+export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 /** The commit a copy was deployed from: its real path is `<home>/app/<sha>`. Null for any other copy. */
 export function deployedSha(home: string, root: string = COPY_ROOT): string | null {
   const real = realPath(root)
   const sha = basename(real)
-  return SHA.test(sha) && dirname(real) === realPath(appPaths(home).app) ? sha : null
+  return SHA.test(sha) && samePath(dirname(real), realPath(appPaths(home).app)) ? sha : null
 }
 
-/** The account's home folder by the user database, or null. Bun's `userInfo()` and `homedir()` both follow `$HOME`. */
-function accountHome(): string | null {
+/** Windows: the live copy (10.4 The pointer). */
+export interface Pointer { sha: string; bun: string }
+
+/** `app/current.json`, or null when it is missing or not one of ours. */
+export function readPointer(home: string): Pointer | null {
   try {
-    if (process.platform === 'darwin') {
+    const p = JSON.parse(readFileSync(appPaths(home).pointer, 'utf8')) as Partial<Pointer>
+    return typeof p.sha === 'string' && SHA.test(p.sha) && typeof p.bun === 'string' && isAbsolute(p.bun) ? { sha: p.sha, bun: p.bun } : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The account's home folder by the user database, or null. Bun's `userInfo()`
+ * and `homedir()` both follow `$HOME`, and on Windows `USERPROFILE`, so
+ * Windows asks the registry (ProfileList, by the user's SID).
+ */
+export function accountHome(platform: NodeJS.Platform = process.platform, run?: Runner): string | null {
+  try {
+    if (platform === 'win32') return profileHome(currentSid(run), run)
+    if (platform === 'darwin') {
       const r = Bun.spawnSync(['/usr/bin/id', '-P'], { env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5_000 })
       return r.stdout.toString().trim().split(':')[8] || null
     }
@@ -82,7 +116,7 @@ function accountHome(): string | null {
   }
 }
 
-/** The default home by `$HOME` and by the account, so a changed HOME does not get round the guard. */
+/** The default home by `$HOME`/`USERPROFILE` and by the account, so a changed one does not get round the guard. */
 export function liveHomes(): string[] {
   const homes = [homedir(), userInfo().homedir, accountHome()]
   return [...new Set(homes.filter((h) => h !== null))].map((h) => join(h, '.tsukumo'))
@@ -100,7 +134,7 @@ export interface HomeGuard {
 export function devCopyRefusal(g: HomeGuard): string | null {
   const root = g.root ?? COPY_ROOT
   const home = realPath(g.home)
-  if (!(g.live ?? liveHomes()).some((l) => realPath(l) === home)) return null
+  if (!(g.live ?? liveHomes()).some((l) => samePath(realPath(l), home))) return null
   if (deployedSha(g.home, root)) return null
   if ((g.env ?? process.env)[ALLOW_DEV_HOME] === '1') return null
   return `${root} is a development copy; it does not run the router on the live home ${g.home}. `

@@ -18,7 +18,7 @@ import { killQuiet } from '../../src/router/takeover.ts'
 import { isolatedHomeEnv, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 import { appPaths, PLUGIN_OPTIONS_NOTE, pluginCommands } from '../../src/service/app.ts'
 import { dbSchema, deploy, DeployError, prune, restore, uninstall, type DeployEffects, type DeployOptions, type DeployTarget } from '../../src/service/deploy.ts'
-import { serviceInstalled } from '../../src/service/launchd.ts'
+import { serviceInstalled } from '../../src/service/service-backend.ts'
 import { fileTime, openDb } from '../../src/store/db.ts'
 import { SCHEMA_VERSION } from '../../src/store/schema.ts'
 
@@ -223,7 +223,7 @@ describe('deploy (10.4)', () => {
     expect(await old.exited).toBe(0)
     expect(current()).toBe(sha)
     expect(readFileSync(t.paths.log, 'utf8')).toContain(sha)
-    expect(serviceInstalled(t.home)).toBe(true)
+    expect(serviceInstalled(t.home, 'dev.tsukumo.router')).toBe(true)
     expect(readFileSync(join(target.agents, 'dev.tsukumo.router.plist'), 'utf8')).toContain(`${app().current}/src/router/main.ts`)
     for (const line of pluginCommands(app().current)) expect(output()).toContain(line)
     expect(output()).toContain(PLUGIN_OPTIONS_NOTE)
@@ -328,7 +328,7 @@ describe('deploy (10.4)', () => {
     expect(existsSync(t.paths.lock)).toBe(false)
     // The next login starts nothing that cannot run; clients are still told to deploy.
     expect(readdirSync(target.agents)).toEqual([])
-    expect(serviceInstalled(t.home)).toBe(true)
+    expect(serviceInstalled(t.home, 'dev.tsukumo.router')).toBe(true)
     expect(existsSync(app().journal)).toBe(true)
   }, 40_000)
 
@@ -340,7 +340,7 @@ describe('deploy (10.4)', () => {
     commit()
     await expect(go({ verifyMs: 1_000 })).rejects.toThrow(/cannot be read.*move it aside/)
     expect(readdirSync(target.agents)).toEqual([])
-    expect(serviceInstalled(t.home)).toBe(false)
+    expect(serviceInstalled(t.home, 'dev.tsukumo.router')).toBe(false)
     expect(launchd.isLoaded).toBe(false)
   }, 30_000)
 
@@ -624,7 +624,7 @@ describe('deploy (10.4)', () => {
     commit()
     expect(await go({ verifyMs: 1_000 })).toBe(false)
     expect(current()).toBeNull()
-    expect(serviceInstalled(t.home)).toBe(false)
+    expect(serviceInstalled(t.home, 'dev.tsukumo.router')).toBe(false)
     expect(launchd.isLoaded).toBe(false)
     expect(readdirSync(target.agents)).toEqual([])
     expect(output()).toContain('none runs there until bun run deploy succeeds')
@@ -757,7 +757,7 @@ describe('uninstall and the running service (4.6, 10.4)', () => {
     expect(await probeStatus(t.paths.sock)).toBeNull()
     expect(launchd.isLoaded).toBe(false)
     expect(readdirSync(target.agents)).toEqual([])
-    expect(serviceInstalled(t.home)).toBe(false)
+    expect(serviceInstalled(t.home, 'dev.tsukumo.router')).toBe(false)
     expect(current()).not.toBeNull()
     expect(dbSchema(t.home)).toBe(SCHEMA_VERSION)
     await uninstall(target, fx(), FAST)

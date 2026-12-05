@@ -29,7 +29,7 @@ function world(over: Partial<TakeoverOptions> = {}): { w: World; opts: TakeoverO
       },
       pidExists: (pid) => w.alive.has(pid),
       endHolder: async () => true,
-      pollMs: 5, standbyMs: 5, termAfterMs: 60, killAfterMs: 120, goneMs: 100,
+      pollMs: 5, standbyMs: 5, termAfterMs: 60, killAfterMs: 120, goneMs: 100, platform: 'darwin',
       ...over,
     },
   }
@@ -43,6 +43,14 @@ describe('takeOver (4.6)', () => {
     expect(w.stops).toBe(1)
     expect(w.kills[0]).toEqual([OTHER, 'SIGTERM'])
     expect(w.kills.at(-1)).toEqual([OTHER, 'SIGKILL'])
+  })
+
+  test('Windows: POST /stop is the only graceful step; after it, one hard kill, never a SIGTERM (4.3 Signals on Windows)', async () => {
+    const { w, opts } = world({ platform: 'win32' })
+    const held = await takeOver(opts)
+    expect(held?.acquired).toBe(true)
+    expect(w.stops).toBe(1)
+    expect(w.kills).toEqual([[OTHER, 'SIGKILL']])
   })
 
   test('with the lock, it waits for the displaced process to be gone', async () => {

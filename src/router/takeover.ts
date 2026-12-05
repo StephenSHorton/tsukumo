@@ -1,7 +1,12 @@
-// The service's hand-over (design v2, 4.6): a router started by launchd never
-// gives up because the lock is held. It displaces an on-demand router (whatever
-// copy that runs from), waits for another service, and returns only with the
-// lock and with every process it displaced gone.
+// The service's hand-over (design v2, 4.6): a router started by the service
+// never gives up because the lock is held. It displaces an on-demand router
+// (whatever copy that runs from), waits for another service, and returns only
+// with the lock and with every process it displaced gone.
+//
+// POST /stop is the graceful step everywhere. On Windows it is the only one:
+// SIGTERM sent to another process is TerminateProcess, a hard kill like
+// SIGKILL (4.3 Signals on Windows), so there the SIGTERM step is left out and
+// the 25 s step is one hard kill.
 
 import type { RouterPaths } from '../ipc/client.ts'
 import type { Logger } from './log.ts'
@@ -32,6 +37,7 @@ export interface TakeoverOptions {
   killAfterMs?: number
   /** For a displaced process to exit once we hold the lock. Below the lock's 30 s start grace. */
   goneMs?: number
+  platform?: NodeJS.Platform
 }
 
 export type Held = Extract<AcquireResult, { acquired: true }>
@@ -67,8 +73,9 @@ export async function takeOver(opts: TakeoverOptions): Promise<Held | null> {
     } else if (r.holder?.pid === other.pid) {
       // Signals only to a pid that holds the lock and answers on the socket: never a reused one.
       const waited = opts.now() - since
+      const graceful = (opts.platform ?? process.platform) !== 'win32'
       if (waited >= (opts.killAfterMs ?? 25_000)) opts.kill(other.pid, 'SIGKILL')
-      else if (waited >= (opts.termAfterMs ?? 15_000)) opts.kill(other.pid, 'SIGTERM')
+      else if (graceful && waited >= (opts.termAfterMs ?? 15_000)) opts.kill(other.pid, 'SIGTERM')
     }
     await Bun.sleep(pollMs)
   }

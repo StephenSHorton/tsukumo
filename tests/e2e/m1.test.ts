@@ -1,10 +1,13 @@
 // M1 end to end (design v2, 13 WP-M1 and 12.4 criteria 1-3, 5): E1-E4 through
 // the real router, call.ts and attach.ts, with the fake adapter as Slack.
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import type { SendResult } from '../../src/ipc/protocol.ts'
 import { waitFor } from '../../src/router/testkit.ts'
 import { ALICE, ASSISTANT, CHAN, DM, SELF, SELF_DM, startE2E, type E2E, type Wake } from './harness.ts'
+
+// Every op is a `bun call.ts` process; starting one costs far more on Windows, and a test makes dozens.
+setDefaultTimeout(60_000)
 
 let e: E2E | null = null
 afterEach(async () => {

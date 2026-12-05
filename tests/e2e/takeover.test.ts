@@ -1,12 +1,50 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { dlopen, FFIType } from 'bun:ffi'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { runAttach } from '../../src/cli/attach.ts'
-import { probeStatus } from '../../src/ipc/client.ts'
+import { probeStatus, request } from '../../src/ipc/client.ts'
 import type { RouterStatus } from '../../src/ipc/protocol.ts'
 import { isolatedHomeEnv, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
 
 const SCRIPT = join(import.meta.dir, 'takeover-router.ts')
+const WIN = process.platform === 'win32'
+
+/**
+ * Stops a process in place: it exists and answers nothing. SIGSTOP on POSIX;
+ * Windows has no such signal, so NtSuspendProcess (afterEach's kill ends it
+ * suspended or not).
+ */
+function stall(p: Bun.Subprocess): void {
+  if (!WIN) {
+    p.kill('SIGSTOP')
+    return
+  }
+  const PROCESS_SUSPEND_RESUME = 0x0800
+  const kernel32 = dlopen('kernel32.dll', {
+    OpenProcess: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.ptr },
+    CloseHandle: { args: [FFIType.ptr], returns: FFIType.bool },
+  })
+  const ntdll = dlopen('ntdll.dll', { NtSuspendProcess: { args: [FFIType.ptr], returns: FFIType.i32 } })
+  try {
+    const handle = kernel32.symbols.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.pid)
+    if (handle === null) throw new Error(`OpenProcess failed for ${p.pid}`)
+    try {
+      expect(ntdll.symbols.NtSuspendProcess(handle)).toBe(0)
+    } finally {
+      kernel32.symbols.CloseHandle(handle)
+    }
+  } finally {
+    ntdll.close()
+    kernel32.close()
+  }
+}
+
+/** How a hard kill shows: a signal on POSIX; on Windows TerminateProcess, exit code 1 and no signal. */
+function expectKilled(p: Bun.Subprocess): void {
+  if (WIN) expect([p.exitCode, p.signalCode]).toEqual([1, null])
+  else expect(p.signalCode).toBe('SIGKILL')
+}
 
 let t: TempHome
 const procs: Bun.Subprocess[] = []
@@ -67,7 +105,7 @@ describe('service hand-over, real processes (4.6, A24)', () => {
     let alive = true
     let hellos = 0
     const attach = runAttach({
-      paths: t.paths, sessionId: 'sess-0001', cwd: '/x', modVersion: 't', pid: 1,
+      paths: t.paths, sessionId: 'sess-0001', cwd: WIN ? 'C:\\x' : '/x', modVersion: 't', pid: 1,
       out: (l) => (void (l.includes('"hello"') && hellos++), true),
       parentAlive: () => alive, spawner: () => void start(), backoff: { initialMs: 1, maxMs: 20 }, checkMs: 20,
     })
@@ -94,8 +132,10 @@ describe('service hand-over, real processes (4.6, A24)', () => {
     await Bun.sleep(1_500)
     expect((await probeStatus(t.paths.sock))?.pid).toBe(first.pid)
     expect(second.exitCode).toBeNull()
-    first.kill('SIGTERM')
+    // The graceful stop on every platform (on Windows a SIGTERM would be a hard kill).
+    await request(t.paths.sock, 'POST', '/stop', undefined)
     await until((s) => s?.pid === second.pid)
+    expect(await first.exited).toBe(0)
     expect(mostConnected()).toBe(1)
   }, 20_000)
 
@@ -114,10 +154,11 @@ describe('service hand-over, real processes (4.6, A24)', () => {
       t = tempHome()
       const old = start()
       await until((s) => s?.pid === old.pid)
-      old.kill('SIGSTOP')
+      stall(old)
       const next = start(...(arg ? [arg] : []))
       await until((s) => s?.pid === next.pid, 40_000)
-      expect(old.signalCode).toBe('SIGKILL')
+      await old.exited
+      expectKilled(old)
       // The killed one wrote no "down": count it out by its exit.
       expect(readFileSync(join(t.home, 'slack.txt'), 'utf8')).toBe(`up ${old.pid}\nup ${next.pid}\n`)
       await Bun.sleep(300)

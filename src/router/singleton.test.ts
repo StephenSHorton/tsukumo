@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
-import { acquireLock, endSilentRouter, isRouterLine, parseHolder, sameRouter, type EndHolderEffects, type SingletonOptions } from './singleton.ts'
+import { POWERSHELL, type Runner } from '../platform/windows.ts'
+import {
+  acquireLock, endSilentRouter, isRouterLine, parseHolder, parseWinProcess, sameRouter, winProcess, type EndHolderEffects, type SingletonOptions,
+} from './singleton.ts'
 import { tempHome, type TempHome } from './testkit.ts'
 
 const NOW = 1_700_000_000_000
@@ -164,7 +167,7 @@ describe('a holder that does not answer (4.3)', () => {
     return {
       kills,
       fx: {
-        probePid: async () => null, sameRouter: () => true, pidExists: () => alive, log: () => {}, termMs: 40, killMs: 40,
+        probePid: async () => null, sameRouter: () => true, pidExists: () => alive, log: () => {}, termMs: 40, killMs: 40, platform: 'darwin',
         kill: (_pid, sig) => {
           kills.push(sig)
           if (sig === 'SIGKILL') alive = false
@@ -180,6 +183,15 @@ describe('a holder that does not answer (4.3)', () => {
     expect(kills).toEqual(['SIGTERM', 'SIGKILL'])
     const stubborn = effects({ pidExists: () => true })
     expect(await endSilentRouter(HOLDER, stubborn.fx)).toBe(false)
+  })
+
+  test('Windows: one hard kill, no SIGTERM first (4.3 Signals on Windows); a reused pid is still never touched', async () => {
+    const { kills, fx } = effects({ platform: 'win32' })
+    expect(await endSilentRouter(HOLDER, fx)).toBe(true)
+    expect(kills).toEqual(['SIGKILL'])
+    const reused = effects({ platform: 'win32', sameRouter: () => false })
+    expect(await endSilentRouter(HOLDER, reused.fx)).toBe(true)
+    expect(reused.kills).toEqual([])
   })
 
   test('another process with its pid is never signalled, nor one that answers the second probe', async () => {
@@ -203,7 +215,31 @@ describe('a holder that does not answer (4.3)', () => {
     expect(isRouterLine('', at)).toBe(false)
   })
 
+  test('Windows: Win32_Process says when it started (UTC) and what it runs; either separator is a router', () => {
+    const at = Date.parse('2026-11-30T21:43:45Z')
+    const answer = (cmd: string, when = '2026-11-30T21:43:44.1234567Z') => `${when}\r\n${cmd}\r\n`
+    const runner = (out: string, code = 0): { run: Runner; calls: string[][]; envs: Array<Record<string, string>> } => {
+      const calls: string[][] = []
+      const envs: Array<Record<string, string>> = []
+      return { calls, envs, run: (argv, o) => (calls.push(argv), envs.push(o.env), { code, stdout: out }) }
+    }
+    const holder = { pid: 1234, startedAt: at }
+    const r = runner(answer('C:\\bun.exe --no-env-file C:\\h\\app\\abc\\src\\router\\main.ts --service'))
+    expect(sameRouter(holder, { platform: 'win32', run: r.run })).toBe(true)
+    // Absolute PowerShell, nothing of the environment but SystemRoot, the pid in the script only.
+    expect(r.calls[0]![0]).toBe(POWERSHELL)
+    expect(Object.keys(r.envs[0]!)).toEqual(['SystemRoot'])
+    expect(sameRouter(holder, { platform: 'win32', run: runner(answer('C:/bun.exe C:/h/src/router/main.ts')).run })).toBe(true)
+    expect(sameRouter({ ...holder, startedAt: at - 60_000 }, { platform: 'win32', run: runner(answer('C:\\bun.exe C:\\x\\src\\router\\main.ts')).run })).toBe(false)
+    expect(sameRouter(holder, { platform: 'win32', run: runner(answer('C:\\bun.exe C:\\x\\src\\cli\\deploy.ts')).run })).toBe(false)
+    expect(sameRouter(holder, { platform: 'win32', run: runner('', 0).run })).toBe(false)
+    expect(sameRouter(holder, { platform: 'win32', run: runner(answer('x'), 1).run })).toBe(false)
+    // A local time is not taken for UTC.
+    expect(parseWinProcess(answer('C:\\src\\router\\main.ts', '2026-11-30T21:43:44.1234567-08:00'))).toBeNull()
+    expect(winProcess(0, runner('x').run)).toBeNull()
+  })
+
   test('sameRouter reads the real process table: this test is not a router', () => {
     expect(sameRouter({ pid: process.pid, startedAt: Date.now() })).toBe(false)
-  })
+  }, 30_000)
 })
