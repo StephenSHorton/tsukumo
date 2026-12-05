@@ -226,7 +226,7 @@ export async function runChatRouter(o: {
   discord?: DiscordLoader
 }): Promise<RunningRouter | null> {
   let loaded = 0
-  let discordLoaded = false
+  let discordWaits = false
   const router = await runRouter({
     home: o.home,
     log: o.log,
@@ -237,7 +237,7 @@ export async function runChatRouter(o: {
       loadAdapters: async () => {
         const got = await loadWorkspaces(o.tokens, o.log, o.discord ?? loadDiscord)
         loaded = got.adapters.filter((a) => a.platform === 'slack').length
-        discordLoaded = got.adapters.some((a) => a.platform === 'discord')
+        discordWaits = got.discordWaits === true
         // Only a service has the token watcher; an on-demand router looks at nothing again.
         return o.service ? got : got.adapters
       },
@@ -245,7 +245,7 @@ export async function runChatRouter(o: {
   })
   // launchd starts it again; nobody would start an on-demand one.
   if (router && o.service) {
-    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, discordLoaded, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
+    const stopWatch = await watchForWorkspaces({ store: o.tokens, loaded, watchDiscord: discordWaits, log: o.log, onMore: () => void router.stop(), everyMs: o.tokenCheckMs })
     void router.done.then(stopWatch)
   }
   return router

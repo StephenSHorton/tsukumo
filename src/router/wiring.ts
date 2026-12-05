@@ -55,6 +55,13 @@ const LOAD_MS = 45_000
 export interface LoadedWorkspaces {
   adapters: Adapter[]
   retried: ReadonlySet<string> | 'all'
+  /**
+   * The Discord token was not stored, or not given, at start: the watcher looks
+   * for it. False once it was read, whether the facades then loaded or not: a
+   * loader that failed on a read token (refused, intent off) is not retried by
+   * restarts, each of which would be a login against the budget.
+   */
+  discordWaits?: boolean
 }
 
 /**
@@ -115,18 +122,18 @@ export async function loadSlackWorkspaces(
  */
 export async function loadDiscordWorkspaces(
   store: TokenStore, log: Logger, signal: AbortSignal, loader: DiscordLoader, now: () => number = Date.now,
-): Promise<{ adapters: Adapter[]; retried: string[] }> {
-  if (!(await store.has({ kind: 'discord-token' }))) return { adapters: [], retried: [] }
+): Promise<{ adapters: Adapter[]; retried: string[]; waits: boolean }> {
+  if (!(await store.has({ kind: 'discord-token' }))) return { adapters: [], retried: [], waits: true }
   const token = await store.get({ kind: 'discord-token' }, signal)
   if (!token) {
     log('warn', 'the token store did not give the Discord token; Discord waits', { store: store.backend })
-    return { adapters: [], retried: ['discord:*'] }
+    return { adapters: [], retried: ['discord:*'], waits: true }
   }
   try {
-    return await loader(token, { log, signal, now })
+    return { ...(await loader(token, { log, signal, now })), waits: false }
   } catch (err) {
     log('warn', 'Discord did not load', { err })
-    return { adapters: [], retried: [] }
+    return { adapters: [], retried: [], waits: false }
   }
 }
 
@@ -144,7 +151,7 @@ export async function loadWorkspaces(
   const discord = await loadDiscordWorkspaces(store, log, signal, loader, now)
   const retried = new Set<string>(slack.retried === 'all' ? ['slack:*'] : slack.retried)
   for (const w of discord.retried) retried.add(w)
-  return { adapters: [...slack.adapters, ...discord.adapters], retried }
+  return { adapters: [...slack.adapters, ...discord.adapters], retried, discordWaits: discord.waits }
 }
 
 /** Both tokens of a workspace are stored; asks nobody for access. */
@@ -172,15 +179,20 @@ const TOKEN_CHECK_MAX_MS = 60 * 60_000
  */
 export async function watchForWorkspaces(opts: {
   store: TokenStore; loaded: number; log: Logger; onMore: () => void; everyMs?: number; maxMs?: number
-  /** Whether Discord loaded at start. When not, a Discord token appearing (setup discord) also counts as more. */
-  discordLoaded?: boolean
+  /**
+   * The Discord token was missing or not given at start (LoadedWorkspaces.discordWaits):
+   * once it is stored and readable, that counts as more. Never after a token that was read.
+   */
+  watchDiscord?: boolean
 }): Promise<() => void> {
-  // Without the flag (a Slack-only caller), Discord is not watched.
-  const watchDiscord = opts.discordLoaded === false
+  const watchDiscord = opts.watchDiscord === true
   const slackDone = opts.loaded > 0 && (await opts.store.slackTeams()).length <= opts.loaded
   if (slackDone && !watchDiscord) return () => {}
   const everyMs = opts.everyMs ?? TOKEN_CHECK_MS
   let delay = everyMs
+  // A stored Discord token the store would not give is asked for ever more rarely, as Slack's are.
+  let discordDelay = everyMs
+  let discordReadAt = 0
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const stop = (): void => {
@@ -190,13 +202,17 @@ export async function watchForWorkspaces(opts: {
   const check = async (): Promise<void> => {
     let loadable = 0
     try {
-      // `has` asks nobody; the read after it may, so it runs only once the token is there.
-      if (watchDiscord && (await opts.store.has({ kind: 'discord-token' })) && (await opts.store.get({ kind: 'discord-token' }))) {
-        if (stopped) return
-        opts.log('info', 'a Discord token is stored now; restarting')
-        stop()
-        opts.onMore()
-        return
+      // `has` asks nobody; the read after it may, so it runs only once the token is there, and backs off.
+      if (watchDiscord && Date.now() >= discordReadAt && (await opts.store.has({ kind: 'discord-token' }))) {
+        if (await opts.store.get({ kind: 'discord-token' })) {
+          if (stopped) return
+          opts.log('info', 'a Discord token is stored now; restarting')
+          stop()
+          opts.onMore()
+          return
+        }
+        discordReadAt = Date.now() + discordDelay
+        discordDelay = Math.min(discordDelay * 2, opts.maxMs ?? TOKEN_CHECK_MAX_MS)
       }
       const stored = await storedWorkspaces(opts.store)
       if (stored.length <= opts.loaded) delay = everyMs

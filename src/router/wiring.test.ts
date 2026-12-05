@@ -13,7 +13,7 @@ import type { OpResult, RouterToAssistant } from '../ipc/protocol.ts'
 import { envTokenStore, keychainTokenStore, type TokenStore } from '../secrets.ts'
 import { openRepo } from '../store/repo.ts'
 import { makePrivateDir } from '../platform/windows.ts'
-import { runRouter, type RunningRouter } from './main.ts'
+import { runChatRouter, runRouter, type RunningRouter } from './main.ts'
 import { memoryLog, tempHome, waitFor, type TempHome } from './testkit.ts'
 import { loadDiscord } from '../adapters/discord/index.ts'
 import {
@@ -413,7 +413,7 @@ describe('Discord beside Slack (6.3, 11)', () => {
     const { log, lines } = memoryLog()
     let calls = 0
     const got = await loadDiscordWorkspaces(store, log, AbortSignal.timeout(1_000), async () => (calls++, { adapters: [], retried: [] }))
-    expect(got).toEqual({ adapters: [], retried: [] })
+    expect(got).toEqual({ adapters: [], retried: [], waits: true })
     expect(calls).toBe(0)
     expect(gets).toEqual([])
     expect(lines).toEqual([])
@@ -429,19 +429,20 @@ describe('Discord beside Slack (6.3, 11)', () => {
       return { adapters: [a], retried: ['discord:400000000000000020'] }
     })
     expect(seen).toEqual([{ token: DTOKEN, signal }])
-    expect(got).toEqual({ adapters: [a], retried: ['discord:400000000000000020'] })
+    expect(got).toEqual({ adapters: [a], retried: ['discord:400000000000000020'], waits: false })
   })
 
   test('a token stored but not given waits (discord:*); a loader that throws is logged without the token', async () => {
     const notGiven = await loadDiscordWorkspaces(memStore({ discord: null, discordStored: true }).store, memoryLog().log, AbortSignal.timeout(1_000), async () => {
       throw new Error('not called')
     })
-    expect(notGiven).toEqual({ adapters: [], retried: ['discord:*'] })
+    expect(notGiven).toEqual({ adapters: [], retried: ['discord:*'], waits: true })
     const { log, lines } = memoryLog()
     const failed = await loadDiscordWorkspaces(memStore({ discord: DTOKEN }).store, log, AbortSignal.timeout(1_000), async (token) => {
       throw new Error(`login refused for ${token}`)
     })
-    expect(failed).toEqual({ adapters: [], retried: [] })
+    // A token that was read is not waited for: restarts would only log in again (A).
+    expect(failed).toEqual({ adapters: [], retried: [], waits: false })
     expect(lines.join('')).toContain('Discord did not load')
     expect(lines.join('')).not.toContain(DTOKEN)
   })
@@ -457,6 +458,8 @@ describe('Discord beside Slack (6.3, 11)', () => {
     const got = await loadWorkspaces(store, log, async () => ({ adapters: [a], retried: [] }), 1_000)
     expect(got.adapters).toEqual([a])
     expect(got.retried).toEqual(new Set(['slack:*']))
+    expect(got.discordWaits).toBe(false)
+    expect((await loadWorkspaces(memStore().store, memoryLog().log, async () => ({ adapters: [], retried: [] }), 1_000)).discordWaits).toBe(true)
     expect(lines.some((l) => l.includes('no Slack workspace configured'))).toBe(false)
     const none = memoryLog()
     await loadWorkspaces(memStore().store, none.log, async () => ({ adapters: [], retried: [] }), 1_000)
@@ -487,7 +490,7 @@ describe('Discord beside Slack (6.3, 11)', () => {
       has: async (k) => k.kind === 'discord-token' && s.stored,
     }
     let more = 0
-    const stop = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void more++, everyMs: 10, discordLoaded: false })
+    const stop = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void more++, everyMs: 10, watchDiscord: true })
     await Bun.sleep(60)
     expect(more).toBe(0)
     // `has` asks nobody; nothing is read while no token is there.
@@ -496,9 +499,51 @@ describe('Discord beside Slack (6.3, 11)', () => {
     await waitFor(() => more === 1)
     stop()
     let again = 0
-    const none = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void again++, everyMs: 10, discordLoaded: true })
+    const none = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void again++, everyMs: 10, watchDiscord: false })
     await Bun.sleep(60)
     expect(again).toBe(0)
     none()
+  })
+
+  test('a stored token the store will not give is asked for ever more rarely, and never restarts the router', async () => {
+    const s = { gets: 0 }
+    const store: TokenStore = {
+      backend: 'keychain',
+      slackTeams: async () => [],
+      get: async () => (s.gets++, null),
+      has: async (k) => k.kind === 'discord-token',
+    }
+    let more = 0
+    const stop = await watchForWorkspaces({ store, loaded: 1, log: memoryLog().log, onMore: () => void more++, everyMs: 10, maxMs: 1_000, watchDiscord: true })
+    await Bun.sleep(500)
+    stop()
+    expect(more).toBe(0)
+    // Every 10 ms would be about 50 reads; doubling from 10 ms gives a handful.
+    expect(s.gets).toBeGreaterThan(2)
+    expect(s.gets).toBeLessThan(9)
+  })
+
+  test('the service: a token read at start whose loader fails is not watched for, so the router does not restart over it', async () => {
+    t = tempHome()
+    const tokens: TokenStore = {
+      backend: 'env', slackTeams: async () => [], has: async (k) => k.kind === 'discord-token', get: async (k) => (k.kind === 'discord-token' ? DTOKEN : null),
+    }
+    let loads = 0
+    const r = await runChatRouter({
+      home: t.home, service: true, tokens, log: memoryLog().log, tokenCheckMs: 10,
+      discord: async () => {
+        loads++
+        throw new Error('intent off')
+      },
+    })
+    if (!r) throw new Error('router did not start')
+    running.push(r)
+    await waitFor(() => loads === 1)
+    await Bun.sleep(200)
+    expect(loads).toBe(1)
+    let stopped = false
+    void r.done.then(() => (stopped = true))
+    await Bun.sleep(50)
+    expect(stopped).toBe(false)
   })
 })
