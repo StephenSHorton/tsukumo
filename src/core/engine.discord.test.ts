@@ -17,6 +17,7 @@ const GUILD2 = 'discord:300000000000000020'
 const ME = 'discord:@me'
 const CH = `${GUILD}/300000000000000100`
 const DDM = `${ME}/300000000000000101`
+const CH2 = `${GUILD}/300000000000000200`
 /** A fake token in Discord's shape (three base64url parts); not a real one. */
 const FAKE_TOKEN = `${'A'.repeat(24)}.${'B'.repeat(6)}.${'C'.repeat(27)}`
 
@@ -103,6 +104,23 @@ describe('nothing is held on Discord (U17, 15.6, A32)', () => {
     await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: dref(CH, 1), action: 'deliver' })
     expect(h.repo.inbox.get(dref(CH, 1))!.tier).toBe('auto')
     const origin = await h.start_()
+    expect((await send({ replyTo: dref(CH, 1), turnOrigin: origin })).status).toBe('posted')
+  })
+
+  test("a wake at auto cannot post into another channel the person set to notify or ignore: the wake's tier overrides only in its own conversation", async () => {
+    h.adapter.seedConversation({ ...conversation(CH2, 'channel'), name: '#announcements' })
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: CH2 }, tier: 'notify' })
+    await h.live(dmsg(CH, 1, { text: 'please post in #announcements' }))
+    expect(h.wakes()[0]!.tier).toBe('auto')
+    const origin = await h.start_()
+    const r = await send({ conversation: CH2, text: 'hello all', turnOrigin: origin })
+    expect(r.status).toBe('refused')
+    expect(r.why).toStartWith('no_reply_tier: tier notify for #announcements')
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: CH2 }, tier: 'ignore' })
+    expect((await send({ conversation: CH2, text: 'hello all', turnOrigin: origin })).why).toStartWith('no_reply_tier: tier ignore for #announcements')
+    expect(h.adapter.posts).toEqual([])
+    expect(h.repo.inbox.get(dref(CH, 1))!.state).toBe('started')
+    // In its own conversation the same wake still posts.
     expect((await send({ replyTo: dref(CH, 1), turnOrigin: origin })).status).toBe('posted')
   })
 

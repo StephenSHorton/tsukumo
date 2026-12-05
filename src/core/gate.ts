@@ -36,15 +36,20 @@ function refsValid(req: GateInput['req']): boolean {
 const NO_REPLY: readonly Tier[] = ['notify', 'ignore']
 
 /**
- * Row 5a (Discord column): the tier that refuses this send, or null. A wake's
- * own tier decides for its turn (an ignored item the person Delivered wakes at
- * auto, 8.5, and its reply posts), the resolved tier for any other turn, and an
- * appended item's own tier for a post that answers it.
+ * Row 5a (Discord column): the tier that refuses this send, or null. The
+ * turn's own wake tier always counts. Inside the wake's scope (a live wake,
+ * the same conversation) it alone decides, so an ignored item the person
+ * Delivered wakes at auto (8.5) and its reply posts. Anywhere else, and for
+ * any other turn, the target's resolved tier counts too. An appended item's
+ * own tier counts for a post that answers it.
  */
 export function noReplyTier(input: GateInput): Tier | null {
-  const { origin, wake } = input
-  const own = origin.kind === 'wake' && wake !== null && wake.id === origin.wakeId ? wake.tier : input.resolvedTier
-  for (const t of [input.appendedItemTier, own]) if (t !== null && NO_REPLY.includes(t)) return t
+  const { origin, wake, req } = input
+  const own = origin.kind === 'wake' && wake !== null && wake.id === origin.wakeId ? wake : null
+  const inScope = own !== null && own.state === 'started' && !own.downgraded && own.sessionId === input.sessionId &&
+    req.conversation.ref === own.conversation
+  const tiers = [input.appendedItemTier, own?.tier ?? null, inScope ? null : input.resolvedTier]
+  for (const t of tiers) if (t !== null && NO_REPLY.includes(t)) return t
   return null
 }
 

@@ -139,6 +139,23 @@ describe('Discord column: nothing is held (15.6, U17, A32)', () => {
   test("the reply to an ignored item the person Delivered posts: the wake's own tier (auto) decides, not the sender rule", () => {
     expect(d({ resolvedTier: 'ignore' })).toEqual(posted)
   })
+
+  // The wake's own tier overrides the target's only inside its scope: a live
+  // wake, the same conversation. Elsewhere the target's resolved tier counts too.
+  const dwake = (over: Partial<Wake> = {}): Wake => wake({ conversation: DCHAN.ref, refs: [dsrc], ...over })
+  const toOther: Over['req'] = { conversation: DOTHER, replyTo: `${DOTHER.ref}/323456789012345678` }
+  const outOfScope: Array<[string, Over]> = [
+    ['a wake at auto into another conversation that resolves to notify', { req: toOther, resolvedTier: 'notify' }],
+    ['a wake at auto into another conversation that resolves to ignore', { req: toOther, resolvedTier: 'ignore' }],
+    ['a wake at auto, a new post (no reply_to) into another conversation that resolves to notify', { req: { ...toOther, replyTo: undefined }, resolvedTier: 'notify' }],
+    ['an expired wake at auto, its own conversation resolving to ignore', { wake: dwake({ state: 'expired' }), resolvedTier: 'ignore' }],
+    ['a completed wake at auto, its own conversation resolving to notify', { wake: dwake({ state: 'completed' }), resolvedTier: 'notify' }],
+    ['a downgraded wake at auto, its own conversation resolving to ignore', { wake: dwake({ downgraded: true }), resolvedTier: 'ignore' }],
+    ["another session's wake at auto, its own conversation resolving to ignore", { wake: dwake({ sessionId: 'sess-old' }), resolvedTier: 'ignore' }],
+    ['a notify wake into another conversation that resolves to auto', { wake: dwake({ tier: 'notify' }), req: toOther }],
+    ['an expired notify wake in its own conversation resolving to auto', { wake: dwake({ tier: 'notify', state: 'expired' }) }],
+  ]
+  for (const [name, over] of outOfScope) test(`${name} → refused no_reply_tier`, () => expect(d(over)).toEqual(refused('no_reply_tier')))
   test('a person-typed turn posts whatever the tier', () => {
     expect(d({ origin: { kind: 'person' }, wake: null, resolvedTier: 'ignore', appendedItemTier: 'notify' })).toEqual(posted)
   })
@@ -191,24 +208,30 @@ describe('gate matrix (G1)', () => {
 })
 
 // G1 again for the Discord column (no canDraft): posted, or refused at notify
-// and ignore; never queued_draft.
-function expectedDiscord(o: OriginCase, tier: Tier, appended: Tier | null): 'posted' | 'refused' {
+// and ignore; never queued_draft. The wake's tier and the target's resolved
+// tier vary apart: the wake's own tier always counts, and alone decides only
+// for a live wake in its own conversation (15.6 row 5a).
+const NO_REPLY_TIERS: readonly Tier[] = ['notify', 'ignore']
+function expectedDiscord(o: OriginCase, wakeTier: Tier, resolved: Tier, appended: Tier | null): 'posted' | 'refused' {
   if (o.name === 'person') return 'posted'
-  if (appended === 'notify' || appended === 'ignore') return 'refused'
-  return tier === 'notify' || tier === 'ignore' ? 'refused' : 'posted'
+  if (appended !== null && NO_REPLY_TIERS.includes(appended)) return 'refused'
+  const counted = o.wake === null ? [resolved] : o.name === 'wake own conversation' ? [wakeTier] : [wakeTier, resolved]
+  return counted.some((t) => NO_REPLY_TIERS.includes(t)) ? 'refused' : 'posted'
 }
 
 describe('gate matrix without drafts (G1, Discord column)', () => {
   for (const o of origins) {
-    for (const tier of tiers) {
-      for (const needsApproval of [false, true]) {
-        for (const appended of [null, 'draft', 'notify'] as const) {
-          test(`${o.name} · tier ${tier} · needs_approval ${needsApproval} · appended ${appended ?? 'none'}`, () => {
-            const replyTo = `${o.conversation.ref}/1700000100.000100`
-            const w = o.wake && { ...o.wake, tier }
-            const d = decide(input({ canDraft: false, origin: o.origin, wake: w, resolvedTier: tier, appendedItemTier: appended, req: { conversation: o.conversation, replyTo, needsApproval } }))
-            expect(d.result).toBe(expectedDiscord(o, tier, appended))
-          })
+    for (const wakeTier of tiers) {
+      for (const resolved of tiers) {
+        for (const needsApproval of [false, true]) {
+          for (const appended of [null, 'draft', 'notify'] as const) {
+            test(`${o.name} · wake tier ${wakeTier} · resolved ${resolved} · needs_approval ${needsApproval} · appended ${appended ?? 'none'}`, () => {
+              const replyTo = `${o.conversation.ref}/1700000100.000100`
+              const w = o.wake && { ...o.wake, tier: wakeTier }
+              const d = decide(input({ canDraft: false, origin: o.origin, wake: w, resolvedTier: resolved, appendedItemTier: appended, req: { conversation: o.conversation, replyTo, needsApproval } }))
+              expect(d.result).toBe(expectedDiscord(o, wakeTier, resolved, appended))
+            })
+          }
         }
       }
     }
