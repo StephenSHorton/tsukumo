@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { SETTING_DEFAULTS, type ChatMessage, type Conversation } from '../core/types.ts'
 import { openRepo } from './repo.ts'
 import { SCHEMA_VERSION } from './schema.ts'
-import type { DraftRow, InboxRow, NewAgentPost, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
+import type { DraftRow, InboxRow, NewAgentPost, ReplyDeliveryRow, ReplyMarkerRow, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
 
 const T0 = 1_800_000_000_000
 const WS = 'slack:T0123ABCD'
@@ -607,10 +607,320 @@ describe('sessions', () => {
   })
 })
 
+const DAY = 24 * 3_600_000
+const markerId = (n: number): string => `m_${String(n).padStart(26, '0')}`
+const deliveryId = (n: number): string => `r_${String(n).padStart(26, '0')}`
+
+function marker(n: number, over: Partial<ReplyMarkerRow> = {}): ReplyMarkerRow {
+  return {
+    id: markerId(n), sessionId: 's1', sessionLabel: 'work (main)', platform: 'slack', conversation: CHAN, thread: m(CHAN, n),
+    fromUser: null, note: 'waiting for the numbers', source: 'post', draftId: null, hintOnly: false,
+    createdAt: T0, expiresAt: T0 + 3 * DAY, ...over,
+  }
+}
+
+function delivery(n: number, over: Partial<ReplyDeliveryRow> = {}): Omit<ReplyDeliveryRow, 'updatedAt'> {
+  return {
+    id: deliveryId(n), ref: m(CHAN, 100 + n), sessionId: 's1', markerId: markerId(1), sessionLabel: 'work (main)',
+    note: 'waiting for the numbers', hintOnly: false, state: 'waiting', turnId: null, createdAt: T0 + n, sentAt: null,
+    startedAt: null, ...over,
+  }
+}
+
+const ids = (rows: Array<{ id: string }>): string[] => rows.map((r) => r.id)
+
+describe('replyMarkers (7.8)', () => {
+  test('upsert stores every column; get, list and listBySession read it back', () => {
+    const a = marker(1, { fromUser: 'U0789XYZ', source: 'draft', draftId: 'd_aaaaaaaa', hintOnly: true, expiresAt: T0 + 2 * DAY })
+    expect(repo.replyMarkers.upsert(a)).toEqual(a)
+    expect(repo.replyMarkers.get(a.id)).toEqual(a)
+    expect(repo.replyMarkers.get(markerId(9))).toBeNull()
+    repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + DAY }))
+    repo.replyMarkers.upsert(marker(3, { sessionId: 's2', expiresAt: T0 + 5 * DAY }))
+    // Soonest to expire first.
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(2), markerId(1), markerId(3)])
+    expect(ids(repo.replyMarkers.listBySession('s1'))).toEqual([markerId(2), markerId(1)])
+    expect(repo.replyMarkers.listBySession('s9')).toEqual([])
+  })
+
+  test('list, listBySession and countLive with a time leave out what has expired: live is expiresAt > now', () => {
+    repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+    repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + 2 * DAY, hintOnly: true, thread: null }))
+    repo.replyMarkers.upsert(marker(3, { sessionId: 's2', expiresAt: T0 + 2 * DAY }))
+    expect(ids(repo.replyMarkers.list(T0 + DAY - 1))).toEqual([markerId(1), markerId(2), markerId(3)])
+    expect(ids(repo.replyMarkers.list(T0 + DAY))).toEqual([markerId(2), markerId(3)])
+    expect(ids(repo.replyMarkers.listBySession('s1', T0 + DAY))).toEqual([markerId(2)])
+    expect(repo.replyMarkers.countLive('s1', T0)).toBe(2)
+    expect(repo.replyMarkers.countLive('s1', T0 + DAY)).toBe(1)
+    expect(repo.replyMarkers.countLive('s1', T0 + 2 * DAY)).toBe(0)
+    expect(repo.replyMarkers.countLive('s9', T0)).toBe(0)
+  })
+
+  test('one per session and place: a second one keeps the id and createdAt, and takes the note, expiry, source and draft', () => {
+    repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
+    const again = repo.replyMarkers.upsert(marker(2, {
+      thread: m(CHAN, 1), note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply', draftId: null,
+      createdAt: T0 + DAY, expiresAt: T0 + 9 * DAY,
+    }))
+    expect(again).toEqual(marker(1, {
+      note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply', draftId: null, expiresAt: T0 + 9 * DAY,
+    }))
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(1)])
+    // The refreshed one no longer belongs to the draft.
+    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+  })
+
+  test('a live reply marker that stands on a post or an await_reply is not tied to a later draft there: the draft ending does not remove it', () => {
+    repo.replyMarkers.upsert(marker(1, { source: 'await_reply' }))
+    const again = repo.replyMarkers.upsert(marker(2, {
+      thread: m(CHAN, 1), note: 'my answer', source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 5 * DAY,
+    }))
+    expect(again).toEqual(marker(1, { source: 'await_reply', draftId: null, note: 'my answer', expiresAt: T0 + 5 * DAY }))
+    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+    expect(repo.replyMarkers.get(markerId(1))).not.toBeNull()
+    // One draft's reply marker refreshed by a later draft follows the later draft.
+    repo.replyMarkers.upsert(marker(3, { source: 'draft', draftId: 'd_bbbbbbbb' }))
+    repo.replyMarkers.upsert(marker(4, { thread: m(CHAN, 3), source: 'draft', draftId: 'd_cccccccc' }))
+    expect(repo.replyMarkers.removeByDraft('d_bbbbbbbb')).toEqual([])
+    expect(ids(repo.replyMarkers.removeByDraft('d_cccccccc'))).toEqual([markerId(3)])
+  })
+
+  test('an expired reply marker refreshed by a draft is that draft\'s: it goes when the draft is withdrawn', () => {
+    repo.replyMarkers.upsert(marker(1, { source: 'post', expiresAt: T0 + DAY }))
+    const again = repo.replyMarkers.upsert(marker(2, {
+      thread: m(CHAN, 1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 4 * DAY,
+    }))
+    expect(again).toMatchObject({ id: markerId(1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY })
+    expect(ids(repo.replyMarkers.removeByDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
+  })
+
+  test('a refresh of an expired reply marker starts again: createdAt moves, so nothing said in between matches', () => {
+    repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+    const again = repo.replyMarkers.upsert(marker(2, { thread: m(CHAN, 1), createdAt: T0 + DAY, expiresAt: T0 + 4 * DAY }))
+    expect(again).toMatchObject({ id: markerId(1), createdAt: T0 + DAY, expiresAt: T0 + 4 * DAY })
+  })
+
+  test('the place is session, conversation, thread and fromUser; NULL thread and NULL fromUser are places of their own', () => {
+    repo.replyMarkers.upsert(marker(1, { conversation: DM, thread: null, fromUser: null }))
+    repo.replyMarkers.upsert(marker(2, { conversation: DM, thread: null, fromUser: 'U0789XYZ' }))
+    repo.replyMarkers.upsert(marker(3, { conversation: DM, thread: m(DM, 1), fromUser: null }))
+    repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: m(DM, 1), fromUser: 'U0789XYZ' }))
+    repo.replyMarkers.upsert(marker(5, { conversation: DM, thread: null, fromUser: null, sessionId: 's2' }))
+    repo.replyMarkers.upsert(marker(6, { conversation: CHAN, thread: null, fromUser: null }))
+    expect(repo.replyMarkers.list()).toHaveLength(6)
+    // The same place again, for each NULL shape: refreshed, never a second row.
+    repo.replyMarkers.upsert(marker(7, { conversation: DM, thread: null, fromUser: null, note: 'again' }))
+    repo.replyMarkers.upsert(marker(8, { conversation: DM, thread: null, fromUser: 'U0789XYZ', note: 'again' }))
+    expect(repo.replyMarkers.list()).toHaveLength(6)
+    expect(repo.replyMarkers.get(markerId(1))?.note).toBe('again')
+    expect(repo.replyMarkers.get(markerId(2))?.note).toBe('again')
+    expect(repo.replyMarkers.get(markerId(7))).toBeNull()
+  })
+
+  test('matchThread: by thread ref, any of the refs given, live and expired apart, never a hint_only one', () => {
+    const root = m(CHAN, 1)
+    repo.replyMarkers.upsert(marker(1, { thread: root, createdAt: T0 + 2 }))
+    repo.replyMarkers.upsert(marker(2, { thread: root, sessionId: 's2', createdAt: T0 + 1 }))
+    repo.replyMarkers.upsert(marker(3, { thread: root, sessionId: 's3', expiresAt: T0 + DAY }))
+    repo.replyMarkers.upsert(marker(4, { thread: root, sessionId: 's4', hintOnly: true }))
+    repo.replyMarkers.upsert(marker(5, { thread: m(CHAN, 2), sessionId: 's5' }))
+    repo.replyMarkers.upsert(marker(6, { thread: null, sessionId: 's6' }))
+    const at = repo.replyMarkers.matchThread([root], T0 + DAY)
+    // Oldest first; expiresAt === now is expired.
+    expect(ids(at.live)).toEqual([markerId(2), markerId(1)])
+    expect(ids(at.expired)).toEqual([markerId(3)])
+    expect(ids(repo.replyMarkers.matchThread([m(CHAN, 9), m(CHAN, 2)], T0).live)).toEqual([markerId(5)])
+    expect(ids(repo.replyMarkers.matchThread([root, m(CHAN, 2)], T0).live)).toEqual([markerId(3), markerId(5), markerId(2), markerId(1)])
+    expect(repo.replyMarkers.matchThread([], T0)).toEqual({ live: [], expired: [] })
+    expect(repo.replyMarkers.matchThread([m(CHAN, 9)], T0)).toEqual({ live: [], expired: [] })
+  })
+
+  test('matchSender: no thread, that conversation and that author only', () => {
+    repo.replyMarkers.upsert(marker(1, { conversation: DM, thread: null, fromUser: 'U0789XYZ' }))
+    repo.replyMarkers.upsert(marker(2, { conversation: DM, thread: null, fromUser: 'U0789XYZ', sessionId: 's2', expiresAt: T0 + 1 }))
+    repo.replyMarkers.upsert(marker(3, { conversation: DM, thread: null, fromUser: 'U0111OTHER', sessionId: 's3' }))
+    repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: null, fromUser: null, sessionId: 's4' }))
+    repo.replyMarkers.upsert(marker(5, { conversation: DM, thread: m(DM, 1), fromUser: 'U0789XYZ', sessionId: 's5' }))
+    repo.replyMarkers.upsert(marker(6, { conversation: CHAN, thread: null, fromUser: 'U0789XYZ', sessionId: 's6' }))
+    repo.replyMarkers.upsert(marker(7, { conversation: DM, thread: null, fromUser: 'U0789XYZ', sessionId: 's7', hintOnly: true }))
+    const at = repo.replyMarkers.matchSender(DM, 'U0789XYZ', T0 + 1)
+    expect(ids(at.live)).toEqual([markerId(1)])
+    expect(ids(at.expired)).toEqual([markerId(2)])
+    expect(repo.replyMarkers.matchSender(DM, 'U0222NOONE', T0)).toEqual({ live: [], expired: [] })
+  })
+
+  test('matchConversation: no thread and no fromUser, that conversation only', () => {
+    repo.replyMarkers.upsert(marker(1, { conversation: DM, thread: null }))
+    repo.replyMarkers.upsert(marker(2, { conversation: DM, thread: null, sessionId: 's2', expiresAt: T0 + 1 }))
+    repo.replyMarkers.upsert(marker(3, { conversation: DM, thread: null, fromUser: 'U0789XYZ', sessionId: 's3' }))
+    repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: m(DM, 1), sessionId: 's4' }))
+    repo.replyMarkers.upsert(marker(5, { conversation: CHAN, thread: null, sessionId: 's5' }))
+    repo.replyMarkers.upsert(marker(6, { conversation: DM, thread: null, sessionId: 's6', hintOnly: true }))
+    const at = repo.replyMarkers.matchConversation(DM, T0 + 1)
+    expect(ids(at.live)).toEqual([markerId(1)])
+    expect(ids(at.expired)).toEqual([markerId(2)])
+  })
+
+  test('hintsFor: the live hint_only reply markers of a conversation, and nothing else', () => {
+    repo.replyMarkers.upsert(marker(1, { thread: null, hintOnly: true }))
+    repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, sessionId: 's2', expiresAt: T0 + 1 }))
+    repo.replyMarkers.upsert(marker(3, { thread: null, sessionId: 's3' }))
+    repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: null, hintOnly: true, sessionId: 's4' }))
+    expect(ids(repo.replyMarkers.hintsFor(CHAN, T0))).toEqual([markerId(1), markerId(2)])
+    expect(ids(repo.replyMarkers.hintsFor(CHAN, T0 + 1))).toEqual([markerId(1)])
+  })
+
+  test('remove deletes one; removeByDraft deletes and returns the reply markers of that draft only', () => {
+    repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
+    repo.replyMarkers.upsert(marker(2, { source: 'draft', draftId: 'd_bbbbbbbb' }))
+    repo.replyMarkers.upsert(marker(3))
+    expect(ids(repo.replyMarkers.removeByDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
+    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+    expect(repo.replyMarkers.remove(markerId(3))).toBe(true)
+    expect(repo.replyMarkers.remove(markerId(3))).toBe(false)
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(2)])
+  })
+
+  test('reassign moves a session\'s reply markers to its new id and leaves other sessions alone', () => {
+    repo.replyMarkers.upsert(marker(1))
+    repo.replyMarkers.upsert(marker(2))
+    repo.replyMarkers.upsert(marker(3, { sessionId: 's2' }))
+    expect(repo.replyMarkers.reassign('s1', 's1b')).toBe(2)
+    expect(ids(repo.replyMarkers.listBySession('s1b'))).toEqual([markerId(1), markerId(2)])
+    expect(repo.replyMarkers.listBySession('s1')).toEqual([])
+    expect(ids(repo.replyMarkers.listBySession('s2'))).toEqual([markerId(3)])
+    expect(repo.replyMarkers.reassign('s9', 's1b')).toBe(0)
+  })
+
+  test('reassign onto a session already waiting at the same place keeps the one that lasts longer (its own on a tie)', () => {
+    repo.replyMarkers.upsert(marker(1))
+    repo.replyMarkers.upsert(marker(2))
+    repo.replyMarkers.upsert(marker(3, { sessionId: 's1b', thread: m(CHAN, 1), note: 'mine already' }))
+    // The new id's row at this place expired long ago: the live one moving in replaces it.
+    repo.replyMarkers.upsert(marker(4, { sessionId: 's1b', thread: m(CHAN, 2), expiresAt: T0 - DAY }))
+    repo.replyMarkers.upsert(marker(5, { sessionId: 's2', thread: m(CHAN, 2), expiresAt: T0 - DAY }))
+    expect(repo.replyMarkers.reassign('s1', 's1b')).toBe(1)
+    expect(repo.replyMarkers.listBySession('s1')).toEqual([])
+    expect(ids(repo.replyMarkers.listBySession('s1b')).sort()).toEqual([markerId(2), markerId(3)])
+    expect(repo.replyMarkers.get(markerId(3))?.note).toBe('mine already')
+    expect(repo.replyMarkers.get(markerId(5))).not.toBeNull()
+    expect(repo.replyMarkers.reassign('s1b', 's1b')).toBe(0)
+    expect(repo.replyMarkers.listBySession('s1b')).toHaveLength(2)
+  })
+})
+
+describe('replyDeliveries (7.8)', () => {
+  test('insert stores every column and is refused for a second row of the same message and session', () => {
+    const a = delivery(1, { hintOnly: true, state: 'expired' })
+    expect(repo.replyDeliveries.insert(a)).toBe(true)
+    expect(repo.replyDeliveries.get(a.id)).toEqual({ ...a, updatedAt: a.createdAt })
+    expect(repo.replyDeliveries.get(deliveryId(9))).toBeNull()
+    expect(repo.replyDeliveries.insert(delivery(2, { ref: a.ref }))).toBe(false)
+    expect(repo.replyDeliveries.get(deliveryId(2))).toBeNull()
+    // Another session's delivery of the same message is its own row.
+    expect(repo.replyDeliveries.insert(delivery(3, { ref: a.ref, sessionId: 's2' }))).toBe(true)
+  })
+
+  test('cas moves the state only from the state and token it was read at, and sets the fields given', () => {
+    repo.replyDeliveries.insert(delivery(1))
+    const row = repo.replyDeliveries.get(deliveryId(1))!
+    clock.t = T0 + 50
+    expect(repo.replyDeliveries.cas(row.id, 'sent', row.updatedAt, 'started')).toBe(false)
+    expect(repo.replyDeliveries.cas(row.id, 'waiting', row.updatedAt + 1, 'sent')).toBe(false)
+    expect(repo.replyDeliveries.cas(row.id, 'waiting', row.updatedAt, 'sent', { sentAt: T0 + 50 })).toBe(true)
+    const sent = repo.replyDeliveries.get(row.id)!
+    expect(sent).toMatchObject({ state: 'sent', sentAt: T0 + 50, startedAt: null, turnId: null, updatedAt: T0 + 50 })
+    // The old token never matches again.
+    expect(repo.replyDeliveries.cas(row.id, 'sent', row.updatedAt, 'expired')).toBe(false)
+    // Same clock tick: the token still moves.
+    expect(repo.replyDeliveries.cas(row.id, 'sent', sent.updatedAt, 'started', { startedAt: T0 + 50, turnId: 'turn-1' })).toBe(true)
+    expect(repo.replyDeliveries.get(row.id)).toMatchObject({ state: 'started', startedAt: T0 + 50, turnId: 'turn-1', updatedAt: T0 + 51 })
+  })
+
+  test('live is the waiting, sent and started deliveries of a message; forRef is all of them, oldest first', () => {
+    const ref = m(CHAN, 7)
+    const states = ['waiting', 'sent', 'started', 'done', 'dropped', 'expired', 'withdrawn'] as const
+    // Inserted newest first, to show the order is by createdAt.
+    states.forEach((state, i) => repo.replyDeliveries.insert(delivery(i + 1, { ref, sessionId: `s${i}`, state, createdAt: T0 - i })))
+    repo.replyDeliveries.insert(delivery(20, { ref: m(CHAN, 8) }))
+    expect(repo.replyDeliveries.live(ref).map((d) => d.state)).toEqual(['started', 'sent', 'waiting'])
+    expect(repo.replyDeliveries.forRef(ref).map((d) => d.state)).toEqual([...states].reverse())
+    expect(repo.replyDeliveries.live(m(CHAN, 9))).toEqual([])
+    expect(repo.replyDeliveries.forRef(m(CHAN, 9))).toEqual([])
+  })
+
+  test('listByState: oldest first, for every session or one; startedFor: a session\'s started ones', () => {
+    repo.replyDeliveries.insert(delivery(1, { state: 'waiting' }))
+    repo.replyDeliveries.insert(delivery(2, { state: 'sent' }))
+    repo.replyDeliveries.insert(delivery(3, { state: 'started' }))
+    repo.replyDeliveries.insert(delivery(4, { state: 'waiting', sessionId: 's2' }))
+    repo.replyDeliveries.insert(delivery(5, { state: 'started', sessionId: 's2' }))
+    repo.replyDeliveries.insert(delivery(6, { state: 'done' }))
+    expect(ids(repo.replyDeliveries.listByState(['waiting', 'sent']))).toEqual([deliveryId(1), deliveryId(2), deliveryId(4)])
+    expect(ids(repo.replyDeliveries.listByState(['waiting', 'sent'], 's1'))).toEqual([deliveryId(1), deliveryId(2)])
+    expect(repo.replyDeliveries.listByState([])).toEqual([])
+    expect(ids(repo.replyDeliveries.startedFor('s1'))).toEqual([deliveryId(3)])
+    expect(ids(repo.replyDeliveries.startedFor('s2'))).toEqual([deliveryId(5)])
+    expect(repo.replyDeliveries.startedFor('s9')).toEqual([])
+  })
+
+  test('reassign moves only the waiting deliveries of a session; sent and started ones stay with the old id', () => {
+    repo.replyDeliveries.insert(delivery(1, { state: 'waiting' }))
+    repo.replyDeliveries.insert(delivery(2, { state: 'sent' }))
+    repo.replyDeliveries.insert(delivery(3, { state: 'started' }))
+    repo.replyDeliveries.insert(delivery(4, { state: 'expired' }))
+    repo.replyDeliveries.insert(delivery(5, { state: 'waiting', sessionId: 's2' }))
+    expect(repo.replyDeliveries.reassign('s1', 's1b')).toBe(1)
+    expect(repo.replyDeliveries.get(deliveryId(1))?.sessionId).toBe('s1b')
+    for (const n of [2, 3, 4]) expect(repo.replyDeliveries.get(deliveryId(n))?.sessionId).toBe('s1')
+    expect(repo.replyDeliveries.get(deliveryId(5))?.sessionId).toBe('s2')
+  })
+
+  test('reassign leaves a waiting delivery where it is when the new id already has one for that message', () => {
+    repo.replyDeliveries.insert(delivery(1))
+    repo.replyDeliveries.insert(delivery(2, { ref: m(CHAN, 101), sessionId: 's1b' }))
+    expect(repo.replyDeliveries.reassign('s1', 's1b')).toBe(0)
+    expect(repo.replyDeliveries.get(deliveryId(1))?.sessionId).toBe('s1')
+  })
+})
+
+describe('reply markers survive a restart (7.8 Router restart)', () => {
+  test('a reply marker and a delivery written, the file closed and opened again, are read back as written', () => {
+    const file = join(dir, 'state.db')
+    const kept = repo.replyMarkers.upsert(marker(1, { fromUser: 'U0789XYZ', source: 'await_reply' }))
+    repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, source: 'draft', draftId: 'd_aaaaaaaa' }))
+    repo.replyDeliveries.insert(delivery(1))
+    const waiting = repo.replyDeliveries.get(deliveryId(1))!
+    repo.replyDeliveries.cas(waiting.id, 'waiting', waiting.updatedAt, 'sent', { sentAt: T0 + 5 })
+    const sent = repo.replyDeliveries.get(deliveryId(1))!
+    repo.close()
+    repo = openRepo(file, { now: () => clock.t })
+    expect(repo.replyMarkers.get(markerId(1))).toEqual(kept)
+    expect(repo.replyMarkers.get(markerId(2))).toMatchObject({ hintOnly: true, draftId: 'd_aaaaaaaa', thread: null })
+    expect(repo.replyMarkers.countLive('s1', T0)).toBe(2)
+    expect(ids(repo.replyMarkers.matchThread([m(CHAN, 1)], T0).live)).toEqual([markerId(1)])
+    expect(repo.replyDeliveries.get(deliveryId(1))).toEqual(sent)
+    expect(ids(repo.replyDeliveries.live(sent.ref))).toEqual([deliveryId(1)])
+    // The place is still one row after the restart.
+    repo.replyMarkers.upsert(marker(3, { thread: m(CHAN, 1), fromUser: 'U0789XYZ', note: 'after the restart' }))
+    expect(repo.replyMarkers.get(markerId(1))?.note).toBe('after the restart')
+    expect(repo.replyMarkers.list()).toHaveLength(2)
+  })
+})
+
 describe('prune through the repo', () => {
   test('returns counts per table', () => {
     repo.seenEvents.add('old', T0 - 49 * 3_600_000)
     expect(repo.prune(T0).seen_events).toBe(1)
+  })
+
+  test('an expired reply marker is kept 7 days, so it can still label the front desk\'s wake, then goes', () => {
+    repo.replyMarkers.upsert(marker(1, { createdAt: T0 - 10 * DAY, expiresAt: T0 - 7 * DAY }))
+    repo.replyMarkers.upsert(marker(2, { createdAt: T0 - 10 * DAY, expiresAt: T0 - 7 * DAY - 1 }))
+    repo.replyMarkers.upsert(marker(3))
+    expect(repo.prune(T0).reply_markers).toBe(1)
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(1), markerId(3)])
+    expect(ids(repo.replyMarkers.matchThread([m(CHAN, 1)], T0).expired)).toEqual([markerId(1)])
   })
 })
 

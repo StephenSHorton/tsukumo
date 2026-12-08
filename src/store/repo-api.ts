@@ -13,7 +13,7 @@
 //   greater than fromUpdatedAt, so a stale token can never match again.
 //   A same-state cas (from === to) only changes fields.
 
-import type { DraftDelivery, DraftState, InboxState, TurnOrigin, WakeState } from '../ipc/protocol.ts'
+import type { DraftDelivery, DraftState, InboxState, ReplyDeliveryState, ReplyMarkerSource, TurnOrigin, WakeState } from '../ipc/protocol.ts'
 import type {
   Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, MessageVia, Platform, PolicyRule, SettingKey,
   Settings, Tier, WakeReason,
@@ -174,6 +174,63 @@ export interface SessionRow {
   attachedAt: number | null
   lastSeen: number
 }
+
+/** A reply marker (`reply_markers` row, 7.8): one session waits for replies at one place. */
+export interface ReplyMarkerRow {
+  /** 'm_' + 26 Crockford base32. */
+  id: string
+  /** The owner session: from the mod's registration, never from model input. */
+  sessionId: string
+  /** The owner session's label when the row was written; outlives the sessions row. */
+  sessionLabel: string
+  platform: Platform
+  conversation: string
+  /** A message ref (Slack thread root; on Discord the post a reply will answer); null = no thread rule. */
+  thread: string | null
+  /** Author id; null = anyone. */
+  fromUser: string | null
+  /** Written by the session's model: untrusted wherever shown. */
+  note: string
+  source: ReplyMarkerSource
+  /** Its draft: the reply marker goes if that draft ends withdrawn or failed. */
+  draftId: string | null
+  /** Labels only, never delivers (7.8 row e). */
+  hintOnly: boolean
+  createdAt: number
+  /** Live while `expiresAt > now`. */
+  expiresAt: number
+}
+
+/** Reply markers that fit a message at one level: live ones deliver, expired ones (kept 7 days) only label. */
+export interface ReplyMarkerMatch {
+  live: ReplyMarkerRow[]
+  expired: ReplyMarkerRow[]
+}
+
+/** One matched message for one owner session (`reply_deliveries` row, 7.8). */
+export interface ReplyDeliveryRow {
+  /** 'r_' + 26 Crockford base32. */
+  id: string
+  /** The inbox item. */
+  ref: string
+  sessionId: string
+  markerId: string
+  /** Copied from the reply marker, which may be gone when the front desk's wake is built. */
+  sessionLabel: string
+  note: string
+  /** A "may be for" label row: made `expired`, never sent. */
+  hintOnly: boolean
+  state: ReplyDeliveryState
+  /** The turn whose `ack_reply started` was accepted. */
+  turnId: string | null
+  createdAt: number
+  sentAt: number | null
+  startedAt: number | null
+  /** The CAS token. */
+  updatedAt: number
+}
+
+export type ReplyDeliveryFields = Partial<Pick<ReplyDeliveryRow, 'turnId' | 'sentAt' | 'startedAt'>>
 
 /** A policy row: the rule plus a display label for its target. */
 export type PolicyRow = PolicyRule & { label: string | null }
@@ -361,5 +418,73 @@ export interface Repo {
     assistant(): SessionRow | null
     setRole(sessionId: string, role: SessionRow['role'], attachedAt: number | null): boolean
     touch(sessionId: string, lastSeen: number): void
+  }
+
+  /**
+   * Reply markers (7.8). "Live" is `expiresAt > now`. The match methods check
+   * only the place, never `hint_only` rows; the other guards of 7.8 (the
+   * message is newer than `createdAt`, a level 1 `fromUser` is the author, the
+   * owner is not the front desk, the conversation kind) are the caller's.
+   * Lists are oldest first unless said otherwise.
+   */
+  replyMarkers: {
+    /**
+     * One per (session, conversation, thread, fromUser). A second one at that
+     * place keeps the stored id and takes everything else from `row`, with two
+     * exceptions while the stored row is still live at `row.createdAt` (taken
+     * as now): `createdAt` stays (the session has waited since then), and a
+     * row with no draft keeps its source and stays with none, so a later
+     * draft's withdrawal cannot remove it. An expired one starts again.
+     * Returns the stored row: use its id, not `row.id`.
+     */
+    upsert(row: ReplyMarkerRow): ReplyMarkerRow
+    get(id: string): ReplyMarkerRow | null
+    /** Soonest to expire first; with `liveAt`, only those live then. */
+    list(liveAt?: number): ReplyMarkerRow[]
+    /** Soonest to expire first; with `liveAt`, only those live then. */
+    listBySession(sessionId: string, liveAt?: number): ReplyMarkerRow[]
+    /** `hint_only` ones count too. */
+    countLive(sessionId: string, now: number): number
+    /** Level 1: `thread` is one of `refs` (the message's thread and replyTo). */
+    matchThread(refs: readonly string[], now: number): ReplyMarkerMatch
+    /** Level 2: no thread, this conversation, `fromUser` is this author. */
+    matchSender(conversation: string, fromUser: string, now: number): ReplyMarkerMatch
+    /** Level 3: no thread and no fromUser, this conversation. */
+    matchConversation(conversation: string, now: number): ReplyMarkerMatch
+    /** Live `hint_only` reply markers of a conversation (7.8 row e). */
+    hintsFor(conversation: string, now: number): ReplyMarkerRow[]
+    /** False when there was none. */
+    remove(id: string): boolean
+    /** Removes the reply markers of a draft that ended withdrawn or failed; returns them. */
+    removeByDraft(draftId: string): ReplyMarkerRow[]
+    /**
+     * Moves a session's reply markers to its new id (`/clear`, `/resume`).
+     * Where the new id already waits at the same place, the one that expires
+     * later stays (its own on a tie) and the other is deleted. Returns how
+     * many moved.
+     */
+    reassign(fromSessionId: string, toSessionId: string): number
+  }
+
+  /** Deliveries (7.8). Live states: waiting, sent, started. Lists are oldest first by createdAt. */
+  replyDeliveries: {
+    /** False when that session already has a row for that ref (one per message and owner). */
+    insert(row: Omit<ReplyDeliveryRow, 'updatedAt'>): boolean
+    get(id: string): ReplyDeliveryRow | null
+    cas(id: string, fromState: ReplyDeliveryState, fromUpdatedAt: number, toState: ReplyDeliveryState, fields?: ReplyDeliveryFields): boolean
+    /** The live deliveries of a message: while there is one, its inbox row is held back from the front desk. */
+    live(ref: string): ReplyDeliveryRow[]
+    /** Every delivery of a message, any state: the fallback label is built from these. */
+    forRef(ref: string): ReplyDeliveryRow[]
+    /** With `sessionId`, that session's only. */
+    listByState(states: ReplyDeliveryState[], sessionId?: string): ReplyDeliveryRow[]
+    /** A session's `started` deliveries: what its turn may answer. */
+    startedFor(sessionId: string): ReplyDeliveryRow[]
+    /**
+     * Moves a session's `waiting` deliveries to its new id; sent and started
+     * ones stay and end by their timers. A waiting row whose message the new id
+     * already has a delivery for stays too. Returns how many moved.
+     */
+    reassign(fromSessionId: string, toSessionId: string): number
   }
 }

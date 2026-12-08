@@ -377,7 +377,7 @@ function seedDb(): void {
 function addMigration(): void {
   const next = SCHEMA_VERSION + 1
   writeFileSync(join(repo, `src/store/migrations/${String(next).padStart(3, '0')}_next.sql`), "INSERT INTO meta (key, value) VALUES ('mark2', 'migrated');\n")
-  edit('src/store/schema.ts', "'message_reply_to')]", `'message_reply_to'), load(${next}, 'next')]`)
+  edit('src/store/schema.ts', "'reply_markers')]", `'reply_markers'), load(${next}, 'next')]`)
 }
 
 /** The next commit opens (and migrates) the database, then dies. */

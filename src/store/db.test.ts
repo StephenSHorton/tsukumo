@@ -34,7 +34,7 @@ describe('openDb / migrate', () => {
     const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
     expect(tables.map((t) => t.name)).toEqual([
       'accounts', 'agent_posts', 'conversations', 'draft_notices', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
-      'seen_events', 'sessions', 'settings', 'threads', 'wakes',
+      'reply_deliveries', 'reply_markers', 'seen_events', 'sessions', 'settings', 'threads', 'wakes',
     ])
   })
 
@@ -132,6 +132,63 @@ describe('openDb / migrate', () => {
     const items = v3.query<Record<string, unknown>, []>('SELECT ref, state FROM inbox ORDER BY ref').all()
     expect(items).toEqual([{ ref: src(1), state: 'answered' }, { ref: src(2), state: 'drafted' }])
     v3.close()
+  })
+
+  test('007 (U21): a schema 6 file with data keeps every row, is backed up, and gains the reply marker tables', () => {
+    const file = join(dir, 'six', 'state.db')
+    mkdirSync(dirname(file), { recursive: true })
+    const v6 = new Database(file, { create: true, strict: true })
+    for (const m of MIGRATIONS.slice(0, 6)) v6.exec(m.sql)
+    v6.query("INSERT INTO meta (key, value) VALUES ('schema_version', '6')").run()
+    v6.query(
+      `INSERT INTO messages (ref, conversation, author_id, author_name, author_kind, text, at, via, reply_to)
+       VALUES (?, ?, 'U0789XYZ', 'Someone', 'other', 'hi', 1, 'live', NULL)`,
+    ).run(msgRef(1), CONV)
+    v6.query(
+      `INSERT INTO inbox (ref, conversation, reason, tier, state, created_at, updated_at) VALUES (?, ?, 'dm', 'draft', 'queued', 1, 5)`,
+    ).run(msgRef(1), CONV)
+    v6.query(
+      `INSERT INTO sessions (session_id, role, cwd, secret_hash, last_seen) VALUES ('s1', 'tools', '/tmp/work', 'h', 1)`,
+    ).run()
+    v6.query(
+      `INSERT INTO agent_posts (id, ref, state, conversation, text_hash, session_id, started_at) VALUES ('p_1', ?, 'posted', ?, 'h', 's1', 1)`,
+    ).run(msgRef(2), CONV)
+    v6.close()
+
+    const up = openDb(file, { now: () => NOW })
+    expect(schemaVersion(up)).toBe(SCHEMA_VERSION)
+    const n = (table: string): number => up.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n
+    expect(up.query<Record<string, unknown>, []>('SELECT ref, state, updated_at FROM inbox').all()).toEqual([{ ref: msgRef(1), state: 'queued', updated_at: 5 }])
+    expect(up.query<Record<string, unknown>, []>('SELECT session_id, role FROM sessions').all()).toEqual([{ session_id: 's1', role: 'tools' }])
+    expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_deliveries')]).toEqual([1, 1, 0, 0])
+    const indexes = up.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'reply_%' ORDER BY name").all()
+    expect(indexes.map((i) => i.name)).toEqual([
+      'reply_deliveries_one', 'reply_deliveries_state', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
+    ])
+    up.close()
+    const backups = readdirSync(join(dirname(file), 'backups'))
+    expect(backups).toHaveLength(1)
+    expect(backups[0]).toMatch(/-s6-to-s7-/)
+  })
+
+  test('007: one reply marker per session and place, and one delivery per message and session, in the schema itself', () => {
+    const ins = db.query(
+      `INSERT INTO reply_markers (id, session_id, session_label, platform, conversation, thread, from_user, note, source, created_at, expires_at)
+       VALUES (?, ?, 'work', 'slack', ?, ?, ?, 'n', 'post', 1, 2)`,
+    )
+    ins.run('m_1', 's1', CONV, null, null)
+    expect(() => ins.run('m_2', 's1', CONV, null, null)).toThrow(/UNIQUE/)
+    ins.run('m_3', 's1', CONV, msgRef(1), null)
+    ins.run('m_4', 's1', CONV, null, 'U0789XYZ')
+    ins.run('m_5', 's2', CONV, null, null)
+    expect(db.query<{ hint_only: number }, []>("SELECT hint_only FROM reply_markers WHERE id = 'm_1'").get()!.hint_only).toBe(0)
+    const del = db.query(
+      `INSERT INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, state, created_at, updated_at)
+       VALUES (?, ?, ?, 'm_1', 'work', 'n', 'waiting', 1, 1)`,
+    )
+    del.run('r_1', msgRef(1), 's1')
+    expect(() => del.run('r_2', msgRef(1), 's1')).toThrow(/UNIQUE/)
+    del.run('r_3', msgRef(1), 's2')
   })
 
   test('works in memory', () => {
@@ -248,6 +305,35 @@ describe('prune (5.4 retention)', () => {
     ins.run('s_assistant', 'assistant', 0)
     expect(prune(db, NOW).sessions).toBe(1)
     expect(count('sessions')).toBe(2)
+  })
+
+  test('reply_markers: 7 days past expires_at, whatever their age', () => {
+    const ins = db.query(
+      `INSERT INTO reply_markers (id, session_id, session_label, platform, conversation, thread, note, source, created_at, expires_at)
+       VALUES (?, 's1', 'work', 'slack', ?, ?, 'n', 'post', ?, ?)`,
+    )
+    ins.run('m_gone', CONV, msgRef(1), 1, NOW - RETENTION.replyMarkersExpiredMs - 1)
+    ins.run('m_edge', CONV, msgRef(2), 1, NOW - RETENTION.replyMarkersExpiredMs)
+    ins.run('m_expired', CONV, msgRef(3), 1, NOW - 1)
+    ins.run('m_live', CONV, msgRef(4), 1, NOW + 1)
+    expect(prune(db, NOW).reply_markers).toBe(1)
+    const left = db.query<{ id: string }, []>('SELECT id FROM reply_markers ORDER BY id').all().map((r) => r.id)
+    expect(left).toEqual(['m_edge', 'm_expired', 'm_live'])
+  })
+
+  test('reply_deliveries: ended ones 30 days after their last change; live ones always', () => {
+    const ins = db.query(
+      `INSERT INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, state, created_at, updated_at)
+       VALUES (?, ?, 's1', 'm_1', 'work', 'n', ?, 1, ?)`,
+    )
+    const old = NOW - RETENTION.replyDeliveriesEndedMs - 1
+    const live = ['waiting', 'sent', 'started']
+    const ended = ['done', 'dropped', 'expired', 'withdrawn']
+    ;[...live, ...ended].forEach((state, i) => ins.run(`r_${state}`, msgRef(i + 1), state, old))
+    ins.run('r_edge', msgRef(50), 'done', NOW - RETENTION.replyDeliveriesEndedMs)
+    expect(prune(db, NOW).reply_deliveries).toBe(ended.length)
+    const left = db.query<{ id: string }, []>('SELECT id FROM reply_deliveries ORDER BY id').all().map((r) => r.id)
+    expect(left).toEqual(['r_edge', ...live.map((s) => `r_${s}`)].sort())
   })
 
   test('our_reactions are never pruned: the engine removes the reaction first', () => {

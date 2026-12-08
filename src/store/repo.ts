@@ -13,12 +13,14 @@ import {
   SETTING_DEFAULTS, type Attachment, type AuthorKind, type ConversationKind, type MessageVia, type Platform, type PolicyRule,
   type SettingKey, type Settings, type Tier, type WakeReason,
 } from '../core/types.ts'
-import type { DraftDelivery, DraftState, InboxState, PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
-import { openDb, prune, type OpenDbOptions } from './db.ts'
+import type {
+  DraftDelivery, DraftState, InboxState, PolicyScope, ReplyDeliveryState, ReplyMarkerSource, TurnOrigin, WakeState,
+} from '../ipc/protocol.ts'
+import { LIVE_REPLY_DELIVERY_STATES, openDb, prune, type OpenDbOptions } from './db.ts'
 import type {
   AccountRow, AgentPostRow, AgentPostState, ConversationRow, DraftDecider, DraftFields, DraftRow, InboxFields,
-  InboxRow, NewAgentPost, PolicyRow, Repo, ReserveResult, SessionRow, StoredMessage, ThreadRow, WakeFields,
-  WakeRow,
+  InboxRow, NewAgentPost, PolicyRow, ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerMatch, ReplyMarkerRow, Repo, ReserveResult,
+  SessionRow, StoredMessage, ThreadRow, WakeFields, WakeRow,
 } from './repo-api.ts'
 
 type SqlValue = string | number | null
@@ -82,6 +84,24 @@ function toWake(r: Raw): WakeRow {
     state: str(r.state!) as WakeState, downgraded: r.downgraded === 1, turnId: strOrNull(r.turn_id!),
     createdAt: num(r.created_at!), startedAt: numOrNull(r.started_at!), completedAt: numOrNull(r.completed_at!),
     updatedAt: num(r.updated_at!),
+  }
+}
+
+function toReplyMarker(r: Raw): ReplyMarkerRow {
+  return {
+    id: str(r.id!), sessionId: str(r.session_id!), sessionLabel: str(r.session_label!), platform: str(r.platform!) as Platform,
+    conversation: str(r.conversation!), thread: strOrNull(r.thread!), fromUser: strOrNull(r.from_user!), note: str(r.note!),
+    source: str(r.source!) as ReplyMarkerSource, draftId: strOrNull(r.draft_id!), hintOnly: r.hint_only === 1,
+    createdAt: num(r.created_at!), expiresAt: num(r.expires_at!),
+  }
+}
+
+function toReplyDelivery(r: Raw): ReplyDeliveryRow {
+  return {
+    id: str(r.id!), ref: str(r.ref!), sessionId: str(r.session_id!), markerId: str(r.marker_id!),
+    sessionLabel: str(r.session_label!), note: str(r.note!), hintOnly: r.hint_only === 1,
+    state: str(r.state!) as ReplyDeliveryState, turnId: strOrNull(r.turn_id!), createdAt: num(r.created_at!),
+    sentAt: numOrNull(r.sent_at!), startedAt: numOrNull(r.started_at!), updatedAt: num(r.updated_at!),
   }
 }
 
@@ -554,7 +574,134 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       touch: (sessionId, lastSeen) =>
         void exec('UPDATE sessions SET last_seen = MAX(last_seen, ?) WHERE session_id = ?', lastSeen, sessionId),
     },
+
+    replyMarkers: {
+      upsert: (row) => tx(() => {
+        const at = one(`SELECT id FROM reply_markers WHERE ${MARKER_PLACE}`, row.sessionId, row.conversation, row.thread, row.fromUser)
+        const id = at ? str(at.id!) : row.id
+        if (at) {
+          exec(
+            // Every right-hand side reads the stored row. A live one that stands on a post or an await_reply
+            // is not tied to a later draft, whose withdrawal would otherwise remove it (removeByDraft).
+            `UPDATE reply_markers SET session_label = ?, platform = ?, note = ?, hint_only = ?,
+               source = CASE WHEN expires_at > ? AND draft_id IS NULL AND ? IS NOT NULL THEN source ELSE ? END,
+               draft_id = CASE WHEN expires_at > ? AND draft_id IS NULL THEN NULL ELSE ? END,
+               created_at = CASE WHEN expires_at > ? THEN created_at ELSE ? END, expires_at = ? WHERE id = ?`,
+            row.sessionLabel, row.platform, row.note, bool(row.hintOnly),
+            row.createdAt, row.draftId, row.source, row.createdAt, row.draftId,
+            row.createdAt, row.createdAt, row.expiresAt, id,
+          )
+        } else {
+          exec(
+            `INSERT INTO reply_markers (id, session_id, session_label, platform, conversation, thread, from_user, note, source,
+               draft_id, hint_only, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, row.sessionId, row.sessionLabel, row.platform, row.conversation, row.thread, row.fromUser, row.note, row.source,
+            row.draftId, bool(row.hintOnly), row.createdAt, row.expiresAt,
+          )
+        }
+        return toReplyMarker(one('SELECT * FROM reply_markers WHERE id = ?', id)!)
+      }),
+      get: (id) => {
+        const r = one('SELECT * FROM reply_markers WHERE id = ?', id)
+        return r && toReplyMarker(r)
+      },
+      list: (liveAt) => (liveAt === undefined
+        ? all('SELECT * FROM reply_markers ORDER BY expires_at, id')
+        : all('SELECT * FROM reply_markers WHERE expires_at > ? ORDER BY expires_at, id', liveAt)
+      ).map(toReplyMarker),
+      listBySession: (sessionId, liveAt) => (liveAt === undefined
+        ? all('SELECT * FROM reply_markers WHERE session_id = ? ORDER BY expires_at, id', sessionId)
+        : all('SELECT * FROM reply_markers WHERE session_id = ? AND expires_at > ? ORDER BY expires_at, id', sessionId, liveAt)
+      ).map(toReplyMarker),
+      countLive: (sessionId, now) =>
+        num(one('SELECT COUNT(*) AS n FROM reply_markers WHERE session_id = ? AND expires_at > ?', sessionId, now)!.n!),
+      matchThread: (refs, now) => {
+        if (!refs.length) return { live: [], expired: [] }
+        return markerMatch(all(
+          `SELECT * FROM reply_markers WHERE thread IN (${placeholders(refs.length)}) AND hint_only = 0 ORDER BY created_at, id`, ...refs,
+        ), now)
+      },
+      matchSender: (conversation, fromUser, now) => markerMatch(all(
+        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user = ? AND hint_only = 0
+         ORDER BY created_at, id`,
+        conversation, fromUser,
+      ), now),
+      matchConversation: (conversation, now) => markerMatch(all(
+        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user IS NULL AND hint_only = 0
+         ORDER BY created_at, id`,
+        conversation,
+      ), now),
+      hintsFor: (conversation, now) => all(
+        'SELECT * FROM reply_markers WHERE conversation = ? AND hint_only = 1 AND expires_at > ? ORDER BY created_at, id', conversation, now,
+      ).map(toReplyMarker),
+      remove: (id) => exec('DELETE FROM reply_markers WHERE id = ?', id) === 1,
+      removeByDraft: (draftId) => tx(() => {
+        const rows = all('SELECT * FROM reply_markers WHERE draft_id = ? ORDER BY created_at, id', draftId).map(toReplyMarker)
+        exec('DELETE FROM reply_markers WHERE draft_id = ?', draftId)
+        return rows
+      }),
+      reassign: (fromSessionId, toSessionId) => tx(() => {
+        if (fromSessionId === toSessionId) return 0
+        // At a place both wait at, the one that lasts longer stays.
+        exec(
+          `DELETE FROM reply_markers WHERE session_id = ? AND EXISTS (
+             SELECT 1 FROM reply_markers o WHERE o.session_id = ? AND o.conversation = reply_markers.conversation
+               AND o.thread IS reply_markers.thread AND o.from_user IS reply_markers.from_user AND o.expires_at > reply_markers.expires_at)`,
+          toSessionId, fromSessionId,
+        )
+        const moved = exec('UPDATE OR IGNORE reply_markers SET session_id = ? WHERE session_id = ?', toSessionId, fromSessionId)
+        exec('DELETE FROM reply_markers WHERE session_id = ?', fromSessionId)
+        return moved
+      }),
+    },
+
+    replyDeliveries: {
+      insert: (row) => exec(
+        `INSERT OR IGNORE INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, hint_only, state, turn_id,
+           created_at, sent_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        row.id, row.ref, row.sessionId, row.markerId, row.sessionLabel, row.note, bool(row.hintOnly), row.state, row.turnId,
+        row.createdAt, row.sentAt, row.startedAt, row.createdAt,
+      ) === 1,
+      get: (id) => {
+        const r = one('SELECT * FROM reply_deliveries WHERE id = ?', id)
+        return r && toReplyDelivery(r)
+      },
+      cas: (id, fromState, fromUpdatedAt, toState, fields: ReplyDeliveryFields = {}) => {
+        const set = setClause(fields, { turnId: 'turn_id', sentAt: 'sent_at', startedAt: 'started_at' })
+        return exec(
+          `UPDATE reply_deliveries SET state = ?, updated_at = ?${set.sql} WHERE id = ? AND state = ? AND updated_at = ?`,
+          toState, nextToken(fromUpdatedAt), ...set.params, id, fromState, fromUpdatedAt,
+        ) === 1
+      },
+      live: (ref) => all(
+        `SELECT * FROM reply_deliveries WHERE ref = ? AND state IN (${LIVE_DELIVERY_SQL}) ORDER BY created_at, id`, ref,
+      ).map(toReplyDelivery),
+      forRef: (ref) => all('SELECT * FROM reply_deliveries WHERE ref = ? ORDER BY created_at, id', ref).map(toReplyDelivery),
+      listByState: (states, sessionId) => {
+        if (!states.length) return []
+        const inStates = `state IN (${placeholders(states.length)})`
+        return (sessionId === undefined
+          ? all(`SELECT * FROM reply_deliveries WHERE ${inStates} ORDER BY created_at, id`, ...states)
+          : all(`SELECT * FROM reply_deliveries WHERE ${inStates} AND session_id = ? ORDER BY created_at, id`, ...states, sessionId)
+        ).map(toReplyDelivery)
+      },
+      startedFor: (sessionId) => all(
+        "SELECT * FROM reply_deliveries WHERE session_id = ? AND state = 'started' ORDER BY created_at, id", sessionId,
+      ).map(toReplyDelivery),
+      reassign: (fromSessionId, toSessionId) =>
+        exec("UPDATE OR IGNORE reply_deliveries SET session_id = ? WHERE session_id = ? AND state = 'waiting'", toSessionId, fromSessionId),
+    },
   }
+}
+
+/** The place of a reply marker, as the unique index `reply_markers_one` compares it (NULL-safe). */
+const MARKER_PLACE = 'session_id = ? AND conversation = ? AND thread IS ? AND from_user IS ?'
+
+const LIVE_DELIVERY_SQL = LIVE_REPLY_DELIVERY_STATES.map((s) => `'${s}'`).join(',')
+
+function markerMatch(rows: Raw[], now: number): ReplyMarkerMatch {
+  const markers = rows.map(toReplyMarker)
+  return { live: markers.filter((m) => m.expiresAt > now), expired: markers.filter((m) => m.expiresAt <= now) }
 }
 
 function toReaction(r: Raw): { target: string; emoji: string; addedAt: number } {

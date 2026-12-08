@@ -20,11 +20,17 @@ export const RETENTION = {
   draftNoticesMs: 7 * DAY,
   threadsMs: 30 * DAY,
   toolsSessionsMs: 7 * DAY,
+  /** Past `expires_at`: an expired reply marker still labels the front desk's wake (7.8). */
+  replyMarkersExpiredMs: 7 * DAY,
+  replyDeliveriesEndedMs: 30 * DAY,
 } as const
 
 /** Inbox states that end an item (5.4 retention); the rest stay until they move. */
 const FINAL_INBOX_STATES = ['answered', 'skipped', 'notified', 'drafted', 'withdrawn', 'ignored'] as const
 const NON_FINAL_INBOX_STATES = ['queued', 'delivered', 'appended', 'started', 'deferred', 'unanswered'] as const
+
+/** Delivery states that hold an inbox item back from the front desk (7.8); never pruned. */
+export const LIVE_REPLY_DELIVERY_STATES = ['waiting', 'sent', 'started'] as const
 
 export interface OpenDbOptions {
   now?: () => number
@@ -158,6 +164,12 @@ export function prune(db: Database, now: number): Record<string, number> {
     run('draft_notices', 'DELETE FROM draft_notices WHERE at < ? OR draft_id NOT IN (SELECT id FROM drafts)', now - RETENTION.draftNoticesMs)
     run('threads', 'DELETE FROM threads WHERE last_reply_at < ?', now - RETENTION.threadsMs)
     run('sessions', "DELETE FROM sessions WHERE role = 'tools' AND last_seen < ?", now - RETENTION.toolsSessionsMs)
+    run('reply_markers', 'DELETE FROM reply_markers WHERE expires_at < ?', now - RETENTION.replyMarkersExpiredMs)
+    run(
+      'reply_deliveries',
+      `DELETE FROM reply_deliveries WHERE state NOT IN (${LIVE_REPLY_DELIVERY_STATES.map((s) => `'${s}'`).join(',')}) AND updated_at < ?`,
+      now - RETENTION.replyDeliveriesEndedMs,
+    )
   })()
   return removed
 }

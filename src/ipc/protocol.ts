@@ -26,6 +26,11 @@ export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answ
 /** Wake (batch) states (7.3). */
 export type WakeState = 'sent' | 'started' | 'completed' | 'dropped' | 'appended' | 'expired' | 'revoked'
 
+/** How a reply marker was made (7.8): by a post, by a draft, or by `await_reply`. */
+export type ReplyMarkerSource = 'post' | 'draft' | 'await_reply'
+/** Delivery states (7.8). waiting, sent and started are live; the rest are ended. */
+export type ReplyDeliveryState = 'waiting' | 'sent' | 'started' | 'done' | 'dropped' | 'expired' | 'withdrawn'
+
 /**
  * Draft states (15.4). pending: not in the person's message box yet (queued or
  * blocked). placed: Slack took it; final, the person's from then on (U12).

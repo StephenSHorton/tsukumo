@@ -16,6 +16,6 @@ function load(version: number, name: string): Migration {
 }
 
 /** Ascending by version; append only. */
-export const MIGRATIONS: readonly Migration[] = [load(1, 'init'), load(2, 'slack_drafts'), load(3, 'draft_maybe_placed'), load(4, 'drafts_forget'), load(5, 'draft_notices'), load(6, 'message_reply_to')]
+export const MIGRATIONS: readonly Migration[] = [load(1, 'init'), load(2, 'slack_drafts'), load(3, 'draft_maybe_placed'), load(4, 'drafts_forget'), load(5, 'draft_notices'), load(6, 'message_reply_to'), load(7, 'reply_markers')]
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version
