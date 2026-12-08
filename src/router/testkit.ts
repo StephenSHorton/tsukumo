@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import type { DetachReason, Engine } from '../core/engine-api.ts'
 import { MAX_SOCKET_PATH_BYTES, routerPaths, type RouterPaths } from '../ipc/client.ts'
-import type { InboxState, OpRequest, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
+import type { InboxState, OpRequest, RouterStatus, RouterToAssistant, RouterToListener } from '../ipc/protocol.ts'
 import { createLogger, type Logger } from './log.ts'
 import type { SessionSecrets } from './person-op.ts'
 
@@ -42,12 +42,23 @@ export interface FakeEngine extends Engine {
   respond: (req: OpRequest) => unknown
   /** Makes attach() throw, as an engine refusing a second assistant would. */
   refuseAttach: boolean
+  /** Listener streams (U21): the session of each listen() call, and of each call of the function it returned. */
+  listens: string[]
+  listenEnded: string[]
+  /** Makes listen() throw with this message, as the engine does (`front_desk`) for the session holding the role. */
+  refuseListen: string | null
+  /** What listen() writes before it returns, as the engine sends what waits or `detached`. */
+  onListen: RouterToListener[]
   emit(sessionId: string, e: RouterToAssistant): void
+  /** Writes to a session's listener sink, typed loosely so a test can try an event the stream must never carry. */
+  emitListener(sessionId: string, e: RouterToListener | RouterToAssistant): void
 }
 
 export function fakeEngine(): FakeEngine {
+  const listenSinks = new Map<string, (e: RouterToListener) => void>()
   const engine: FakeEngine = {
     ops: [], sinks: new Map(), attaches: [], streamClosed: [], detaches: [], refuseAttach: false,
+    listens: [], listenEnded: [], refuseListen: null, onListen: [],
     respond: () => ({ ok: true, data: {} }),
     async start() {},
     async stop() {},
@@ -66,9 +77,15 @@ export function fakeEngine(): FakeEngine {
     detach(sessionId, why) {
       engine.detaches.push({ sessionId, why })
     },
-    // The listener registry is the next stage's: this fake only satisfies the seam.
-    listen() {
-      return () => {}
+    listen(sessionId, sink) {
+      if (engine.refuseListen !== null) throw new Error(engine.refuseListen)
+      engine.listens.push(sessionId)
+      listenSinks.set(sessionId, sink)
+      for (const e of engine.onListen) sink(e)
+      return () => void engine.listenEnded.push(sessionId)
+    },
+    emitListener(sessionId, e) {
+      listenSinks.get(sessionId)?.(e as RouterToListener)
     },
     emit(sessionId, e) {
       engine.sinks.get(sessionId)?.(e)

@@ -1,16 +1,19 @@
-// The assistant's link to the router (design v2, 4.1, 4.3 and the 4.4 CLI
-// contract): `attach.ts --session <id> --cwd <dir>` relays the router's
-// RouterToAssistant events as ndjson on stdout and nothing else.
-// Exit 0: parent gone or stdout closed. 3: another session is the assistant.
-// 4: detached by take-over or release. 5: no router is up and this copy may not
-// start one (10.4; why on stderr). It never gives up otherwise.
+// A session's link to the router (design v2, 4.1, 4.3 and the 4.4 CLI
+// contract): `attach.ts --session <id> --cwd <dir> [--role assistant|listener]`
+// relays the router's RouterToAssistant events (RouterToListener for a
+// listener, U21) as ndjson on stdout and nothing else.
+// Exit 0: parent gone or stdout closed. 3: another session is the assistant, or
+// a listener was asked for by the front desk session. 4: detached by take-over
+// or release, or a listener with nothing left to wait for. 5: no router is up
+// and this copy may not start one (10.4; why on stderr). 6: the router does not
+// know the listener role. It never gives up otherwise.
 
 import { parseArgs } from 'node:util'
 import {
   ensureRouter, nextDelay, request, routerPaths, tsukumoHome, type Backoff, type RouterPaths, type RouterSpawner,
 } from '../ipc/client.ts'
 import { DevCopyRefused } from '../service/app.ts'
-import { ATTACH_EXIT, IPC_LIMITS, type AttachRequest, type RouterToAssistant } from '../ipc/protocol.ts'
+import { ATTACH_EXIT, IPC_LIMITS, type AttachRequest, type RouterToAssistant, type RouterToListener } from '../ipc/protocol.ts'
 
 /** 4.3: reconnect backoff, 100 ms doubling to 16 s, forever. */
 export const RECONNECT_BACKOFF: Backoff = { initialMs: 100, maxMs: 16_000 }
@@ -18,6 +21,8 @@ export const RECONNECT_BACKOFF: Backoff = { initialMs: 100, maxMs: 16_000 }
 export interface AttachOptions {
   paths: RouterPaths
   sessionId: string
+  /** Default `assistant`. */
+  role?: 'assistant' | 'listener'
   cwd: string
   modVersion: string
   /** The Claude Code process this link serves. */
@@ -57,9 +62,9 @@ async function readStream(res: Response, opts: AttachOptions, abort: AbortContro
         const line = buffer.slice(0, nl).trim()
         buffer = buffer.slice(nl + 1)
         if (!line) continue
-        let event: RouterToAssistant
+        let event: RouterToAssistant | RouterToListener
         try {
-          event = JSON.parse(line) as RouterToAssistant
+          event = JSON.parse(line) as RouterToAssistant | RouterToListener
         } catch {
           continue
         }
@@ -79,7 +84,7 @@ export async function runAttach(opts: AttachOptions): Promise<number> {
   const backoff = opts.backoff ?? RECONNECT_BACKOFF
   let delay = backoff.initialMs
   const body: AttachRequest = {
-    sessionId: opts.sessionId, role: 'assistant', cwd: opts.cwd, pid: opts.pid, modVersion: opts.modVersion,
+    sessionId: opts.sessionId, role: opts.role ?? 'assistant', cwd: opts.cwd, pid: opts.pid, modVersion: opts.modVersion,
   }
   for (;;) {
     if (!opts.parentAlive()) return ATTACH_EXIT.parentGone
@@ -89,6 +94,8 @@ export async function runAttach(opts: AttachOptions): Promise<number> {
       await ensureRouter(opts.paths, { spawner: opts.spawner })
       const res = await request(opts.paths.sock, 'POST', '/attach', body, abort.signal)
       if (res.status === 409) return ATTACH_EXIT.assistantAttached
+      // An older router takes only `assistant` and answers 400 to a listener each time: asking again cannot help.
+      if (res.status === 400 && body.role === 'listener') return ATTACH_EXIT.unknownRole
       if (res.ok && res.body) {
         delay = backoff.initialMs
         pinger = setInterval(() => {
@@ -114,11 +121,12 @@ export async function runAttach(opts: AttachOptions): Promise<number> {
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
-    options: { session: { type: 'string' }, cwd: { type: 'string' }, 'mod-version': { type: 'string' } },
+    options: { session: { type: 'string' }, cwd: { type: 'string' }, 'mod-version': { type: 'string' }, role: { type: 'string' } },
     strict: true,
   })
-  if (!values.session || !values.cwd) {
-    process.stderr.write('usage: attach.ts --session <id> --cwd <dir>\n')
+  const role = values.role ?? 'assistant'
+  if (!values.session || !values.cwd || (role !== 'assistant' && role !== 'listener')) {
+    process.stderr.write('usage: attach.ts --session <id> --cwd <dir> [--role assistant|listener]\n')
     process.exit(2)
   }
   let stdoutOpen = true
@@ -127,6 +135,7 @@ async function main(): Promise<void> {
   const code = await runAttach({
     paths: routerPaths(tsukumoHome()),
     sessionId: values.session,
+    role,
     cwd: values.cwd,
     modVersion: values['mod-version'] ?? 'unknown',
     pid: process.ppid,

@@ -1,5 +1,6 @@
 // HTTP over the router's unix socket (design v2, 4.3 and 4.4): status, the
-// assistant's attach stream with heartbeats, one-shot ops, stop.
+// assistant's attach stream and the listener streams (U21) with heartbeats,
+// one-shot ops, stop.
 
 import { randomUUID } from 'node:crypto'
 import { renameSync, rmSync, statSync } from 'node:fs'
@@ -8,7 +9,7 @@ import { z } from 'zod'
 import type { Engine } from '../core/engine-api.ts'
 import type { Account } from '../core/types.ts'
 import {
-  IPC_LIMITS, type AttachRefused, type OpRequestOf, type OpResult, type RouterToAssistant,
+  IPC_LIMITS, type AttachRefused, type OpRequestOf, type OpResult, type RouterToAssistant, type RouterToListener,
 } from '../ipc/protocol.ts'
 import type { Logger } from './log.ts'
 import { dispatchOp, parseOpRequest, TEXT_CAPS, type OpHandlers } from './ops/index.ts'
@@ -63,7 +64,7 @@ const ROUTER_SESSION = 'router'
 
 const attachSchema = z.object({
   sessionId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
-  role: z.literal('assistant'),
+  role: z.enum(['assistant', 'listener']).optional(),
   cwd: z.string().min(1).max(TEXT_CAPS.path),
   pid: z.number().int().nonnegative(),
   modVersion: z.string().max(TEXT_CAPS.short),
@@ -77,6 +78,11 @@ interface AttachStream {
   close(mode: CloseMode): void
 }
 
+/** Everything a listener stream may carry (4.3 Listener attach). Checked at the write, whatever the engine hands over. */
+const LISTENER_EVENTS: ReadonlySet<string> = new Set(['reply', 'withdrawn', 'detached'])
+
+const NDJSON = { headers: { 'content-type': 'application/x-ndjson' } }
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
@@ -85,7 +91,10 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   const { engine, secrets, log, now } = opts
   const heartbeatMs = opts.heartbeatMs ?? IPC_LIMITS.heartbeatMs
   const silenceMs = opts.silenceMs ?? IPC_LIMITS.silenceMs
+  /** The assistant's stream: at most one session's (4.3). */
   const streams = new Map<string, AttachStream>()
+  /** Listener streams by session id (U21): kept apart, so the one-assistant rule never counts them. */
+  const listeners = new Map<string, AttachStream>()
   // The socket listens before the engine has started, so liveness checks see the pid at once (4.3).
   let ready = false
   let stopping = false
@@ -109,9 +118,9 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
   const handlers: OpHandlers = {
     status: () => status(),
     ping: async (req) => {
-      const s = streams.get(req.sessionId)
-      if (s) s.lastHeard = now()
-      return { ok: true, data: {} }
+      for (const s of [streams.get(req.sessionId), listeners.get(req.sessionId)]) if (s) s.lastHeard = now()
+      // On to the engine, so `last_seen` moves and a listening session's row is not pruned (4.3 Heartbeat).
+      return engine.op(req)
     },
     register_session: async (req) => {
       let forward: OpRequestOf<'register_session'> = req
@@ -166,6 +175,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
     if (stopping) return json({ error: 'stopping' }, 503)
     if (!ready) return json({ error: 'starting' }, 503)
     const { sessionId } = parsed.data
+    if (parsed.data.role === 'listener') return attachListener(sessionId, req.signal, parsed.data.pid)
     const st = await status()
 
     // From here to streams.set nothing awaits, so two racing attaches can't both pass the guard.
@@ -235,7 +245,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
       const holder = st.ok ? st.data.assistant?.sessionId : undefined
       return json({ error: 'assistant_attached', sessionId: holder ?? '' } satisfies AttachRefused, 409)
     }
-    if (closed) return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } })
+    if (closed) return new Response(stream, NDJSON)
 
     streams.set(sessionId, entry)
     pingTimer = setInterval(() => write({ type: 'ping', at: now() }), heartbeatMs)
@@ -244,7 +254,84 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
     }, Math.max(10, Math.min(heartbeatMs, silenceMs) / 3))
     req.signal.addEventListener('abort', () => entry.close('stream_closed'))
     log('info', 'assistant attached', { pid: parsed.data.pid, modVersion: parsed.data.modVersion })
-    return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } })
+    return new Response(stream, NDJSON)
+  }
+
+  /**
+   * A listener stream (4.3 Listener attach): the replies one session waits
+   * for. It gives no role and is no part of the one-assistant rule.
+   */
+  function attachListener(sessionId: string, signal: AbortSignal, pid: number): Response {
+    // The assistant's own stream already carries everything; the engine refuses the role holder as well.
+    if (streams.has(sessionId)) return json({ error: 'front_desk' } satisfies AttachRefused, 409)
+
+    const encoder = new TextEncoder()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    let closed = false
+    let endListening: (() => void) | null = null
+    let pingTimer: ReturnType<typeof setInterval> | undefined
+    let silenceTimer: ReturnType<typeof setInterval> | undefined
+
+    const write = (e: RouterToListener): void => {
+      if (!closed) controller.enqueue(encoder.encode(JSON.stringify(e) + '\n'))
+    }
+
+    const entry: AttachStream = {
+      sessionId,
+      lastHeard: now(),
+      close(mode) {
+        if (closed) return
+        closed = true
+        clearInterval(pingTimer)
+        clearInterval(silenceTimer)
+        if (listeners.get(sessionId) === entry) listeners.delete(sessionId)
+        log('info', 'listener stream closed', { mode })
+        // A listener holds no role, so there is nothing to detach: the engine only hears the stream is gone.
+        if (mode !== 'engine_detached') endListening?.()
+        try {
+          controller.close()
+        } catch {
+          // already closed by the client
+        }
+      },
+    }
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+      cancel() {
+        entry.close('stream_closed')
+      },
+    })
+    write({ type: 'hello', role: 'listener', routerVersion: opts.version, accounts: [], warnings: [] })
+
+    try {
+      // The engine may write at once: what waits for this session, or `detached` when nothing does.
+      endListening = engine.listen(sessionId, (e) => {
+        if (!LISTENER_EVENTS.has(e.type)) return
+        write(e)
+        if (e.type === 'detached') entry.close('engine_detached')
+      })
+    } catch (err) {
+      closed = true
+      if (err instanceof Error && err.message === 'front_desk') return json({ error: 'front_desk' } satisfies AttachRefused, 409)
+      // Anything else is not an answer about this session: attach.ts tries again.
+      log('warn', 'engine refused a listener', { err })
+      return json({ error: 'starting' }, 503)
+    }
+    // The engine has taken the new stream as this session's, even one it ended at once; the older one only closes.
+    listeners.get(sessionId)?.close('replaced')
+    if (closed) return new Response(stream, NDJSON)
+
+    listeners.set(sessionId, entry)
+    pingTimer = setInterval(() => write({ type: 'ping', at: now() }), heartbeatMs)
+    silenceTimer = setInterval(() => {
+      if (now() - entry.lastHeard >= silenceMs) entry.close('heartbeat')
+    }, Math.max(10, Math.min(heartbeatMs, silenceMs) / 3))
+    signal.addEventListener('abort', () => entry.close('stream_closed'))
+    log('info', 'listener attached', { pid })
+    return new Response(stream, NDJSON)
   }
 
   const previousUmask = process.umask(0o177)
@@ -291,7 +378,7 @@ export function startRouterServer(opts: RouterServerOptions): RouterServer {
     setStopping: () => void (stopping = true),
     assistantAttached: () => streams.size > 0,
     async stop({ unlink } = { unlink: true }) {
-      for (const s of [...streams.values()]) s.close('router_stop')
+      for (const s of [...streams.values(), ...listeners.values()]) s.close('router_stop')
       // Asked while we still listen: on Windows only a listening router can answer for its file.
       const ours = unlink && (await reachable())
       // Graceful first, so in-flight answers (including /stop's own) are flushed.

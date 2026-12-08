@@ -319,21 +319,24 @@ export interface SendResult {
 }
 
 /** Body of POST /attach (4.4). */
-export interface AttachRequest { sessionId: string; role: 'assistant'; cwd: string; pid: number; modVersion: string }
+/** `role` absent means `assistant` (4.4). */
+export interface AttachRequest { sessionId: string; role?: 'assistant' | 'listener'; cwd: string; pid: number; modVersion: string }
 
-/** POST /attach answer when another session is the assistant (4.3). */
-export interface AttachRefused { error: 'assistant_attached'; sessionId: string }
+/** POST /attach answered 409: another session is the assistant, or a listener was asked for by the session that holds the role (4.3). */
+export type AttachRefused = { error: 'assistant_attached'; sessionId: string } | { error: 'front_desk' }
 
 /** attach.ts exit codes (4.4). Any other code means: respawn. */
 export const ATTACH_EXIT = {
   /** Parent gone or stdout closed. */
   parentGone: 0,
-  /** Another session is the assistant: do not respawn. */
+  /** Another session is the assistant, or a listener was asked for by the front desk session: do not respawn. */
   assistantAttached: 3,
-  /** Detached by take-over or release: do not respawn. */
+  /** Detached by take-over or release, or a listener with nothing left to wait for: do not respawn. */
   detached: 4,
   /** No router is up and this copy may not start one on the live home (10.4); why is on stderr. */
   devCopy: 5,
+  /** A listener was asked of a router that does not know the role (400): do not respawn. */
+  unknownRole: 6,
 } as const
 
 export const IPC_LIMITS = {

@@ -3,13 +3,15 @@ import { existsSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { request } from '../ipc/client.ts'
 import { makePrivateDir, privateProblem } from '../platform/windows.ts'
-import type { OpResult, RouterStatus, RouterToAssistant } from '../ipc/protocol.ts'
+import type { OpResult, RouterStatus, RouterToAssistant, RouterToListener } from '../ipc/protocol.ts'
 import { hashSecret, verifySecret } from './person-op.ts'
 import { startRouterServer, type RouterServer, type RouterServerOptions } from './server.ts'
 import { fakeEngine, memoryLog, memorySessionSecrets, tempHome, waitFor, type FakeEngine, type TempHome } from './testkit.ts'
 
 const SID = 'sess-0001'
 const OTHER = 'sess-0002'
+const THIRD = 'sess-0003'
+const MARKER = 'm_01HZX5J8Q2W3E4R5T6Y7A8P9AS'
 const WIN = process.platform === 'win32'
 /** An absolute folder as ops take it on this platform (4.4). */
 const CWD = WIN ? 'C:\\home\\x' : '/home/x'
@@ -55,13 +57,13 @@ async function register(sessionId = SID, previous?: { sessionId: string; secret:
   return r.data.secret as string
 }
 
-/** Opens an attach stream and collects its events. */
-function attach(sessionId = SID) {
+/** Opens an attach stream and collects its events. `role: null` sends none, as an older mod does. */
+function attach(sessionId = SID, role: 'assistant' | 'listener' | null = 'assistant') {
   const abort = new AbortController()
-  const events: RouterToAssistant[] = []
+  const events: Array<RouterToAssistant | RouterToListener> = []
   let ended = false
   const ready = request(t.paths.sock, 'POST', '/attach',
-    { sessionId, role: 'assistant', cwd: CWD, pid: 1, modVersion: 't' }, abort.signal)
+    { sessionId, ...(role !== null && { role }), cwd: CWD, pid: 1, modVersion: 't' }, abort.signal)
   const done = ready.then(async (res) => {
     if (res.status !== 200) return res
     const decoder = new TextDecoder()
@@ -253,6 +255,7 @@ describe('person-op secret (9.3, A7, G4)', () => {
       { op: 'inbox_action', ref, action: 'dismiss' },
       { op: 'dismiss_draft', id: 'd_FAILED01' },
       { op: 'clear_draft_notice', id: 'd_PLACED01' },
+      { op: 'dismiss_marker', id: MARKER },
       { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
       { op: 'set_setting', key: 'draftStaleHours', value: 5 },
     ]
@@ -402,5 +405,207 @@ describe('attach stream (4.3)', () => {
     start()
     const res = await request(t.paths.sock, 'POST', '/attach', { sessionId: SID, role: 'tools' })
     expect(res.status).toBe(400)
+  })
+})
+
+describe('listener streams (U21, 4.3 Listener attach, RM24)', () => {
+  const reply = (sessionId: string): RouterToListener => ({
+    type: 'reply', deliveryId: 'r_01HZX5J8Q2W3E4R5T6Y7A8P9AS', markerId: MARKER,
+    conversation: { ref: 'slack:T0123ABCD/C0456EFGH', platform: 'slack', workspace: 'slack:T0123ABCD', kind: 'channel', name: sessionId },
+    items: [], prompt: `for ${sessionId}`,
+  })
+
+  test('two listeners and the assistant are attached at once; a second assistant is still refused', async () => {
+    const h = start()
+    const front = attach(SID)
+    await waitFor(() => h.engine.attaches.length === 1)
+    const a = attach(OTHER, 'listener')
+    const b = attach(THIRD, 'listener')
+    expect([(await a.ready).status, (await b.ready).status]).toEqual([200, 200])
+    await waitFor(() => a.events.length === 1 && b.events.length === 1)
+    expect(a.events[0]).toEqual({ type: 'hello', role: 'listener', routerVersion: '2.0.0-test', accounts: [], warnings: [] })
+
+    // Each stream gets its own session's reply and nothing of the other's.
+    h.engine.emitListener(OTHER, reply(OTHER))
+    h.engine.emitListener(THIRD, reply(THIRD))
+    await waitFor(() => a.events.length === 2 && b.events.length === 2)
+    expect([a.events[1], b.events[1]]).toMatchObject([{ type: 'reply', prompt: `for ${OTHER}` }, { type: 'reply', prompt: `for ${THIRD}` }])
+
+    // A listener is no assistant: the role's stream is untouched and the one-assistant rule still names its holder.
+    expect(h.engine.attaches).toEqual([SID])
+    expect(h.engine.listens).toEqual([OTHER, THIRD])
+    expect(front.isEnded()).toBe(false)
+    const second = await attach(OTHER).ready
+    expect(second.status).toBe(409)
+    expect(await second.json()).toEqual({ error: 'assistant_attached', sessionId: SID })
+    for (const x of [front, a, b]) x.abort.abort()
+  })
+
+  test('listeners alone leave no assistant attached, and do not stop one attaching', async () => {
+    const h = start()
+    const a = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    expect(server!.assistantAttached()).toBe(false)
+    const front = attach(SID)
+    expect((await front.ready).status).toBe(200)
+    expect(server!.assistantAttached()).toBe(true)
+    a.abort.abort()
+    front.abort.abort()
+  })
+
+  test('no role means assistant, as before reply markers', async () => {
+    const h = start()
+    const a = attach(SID, null)
+    expect((await a.ready).status).toBe(200)
+    expect(h.engine.attaches).toEqual([SID])
+    expect(h.engine.listens).toEqual([])
+    expect(server!.assistantAttached()).toBe(true)
+    a.abort.abort()
+  })
+
+  test('a listener stream carries only hello, reply, withdrawn, ping and detached: never feed, draft, status, warning, wake or remind', async () => {
+    const h = start({ heartbeatMs: 30, silenceMs: 10_000 })
+    const a = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    const ref = 'slack:T0123ABCD/C0456EFGH/1700000000.000100'
+    const never = [
+      { type: 'hello', routerVersion: 'x', accounts: [], warnings: ['w'] },
+      { type: 'warning', text: 'second machine' },
+      { type: 'status', status: {} },
+      { type: 'feed', items: [] },
+      { type: 'draft', draft: {} },
+      { type: 'remind', ref, why: 'defer_due' },
+      { type: 'wake', wakeId: 'w_x', prompt: 'p' },
+    ] as unknown as RouterToAssistant[]
+    for (const e of never) h.engine.emitListener(OTHER, e)
+    h.engine.emitListener(OTHER, reply(OTHER))
+    h.engine.emitListener(OTHER, { type: 'withdrawn', refs: [ref], why: 'answered' })
+    await waitFor(() => a.events.some((e) => e.type === 'ping'))
+    h.engine.emitListener(OTHER, { type: 'detached', why: 'no_markers' })
+    await a.done
+    expect(a.events.filter((e) => e.type !== 'ping').map((e) => e.type)).toEqual(['hello', 'reply', 'withdrawn', 'detached'])
+    // Ended by the engine: the router does not tell it the stream closed, and holds none for the session.
+    expect(h.engine.listenEnded).toEqual([])
+    expect(h.engine.detaches).toEqual([])
+  })
+
+  test('what the engine writes as the listener attaches arrives after hello; detached there ends the stream at once', async () => {
+    const h = start()
+    h.engine.onListen = [{ type: 'detached', why: 'no_markers' }]
+    const a = attach(OTHER, 'listener')
+    await a.done
+    expect(a.events).toMatchObject([{ type: 'hello', role: 'listener' }, { type: 'detached', why: 'no_markers' }])
+    h.engine.onListen = [reply(OTHER)]
+    const b = attach(OTHER, 'listener')
+    await waitFor(() => b.events.length === 2)
+    expect(b.events.map((e) => e.type)).toEqual(['hello', 'reply'])
+
+    // A newer stream the engine ends at once has still replaced this one there: the router lets it go too.
+    h.engine.onListen = [{ type: 'detached', why: 'no_markers' }]
+    await attach(OTHER, 'listener').done
+    await b.done
+    expect(b.isEnded()).toBe(true)
+  })
+
+  test('the front desk session is refused a listener: by its attached stream, and by the engine for the role holder', async () => {
+    const h = start()
+    const front = attach(SID)
+    await waitFor(() => h.engine.attaches.length === 1)
+    const res = await attach(SID, 'listener').ready
+    expect([res.status, await res.json()]).toEqual([409, { error: 'front_desk' }])
+    expect(h.engine.listens).toEqual([])
+    front.abort.abort()
+    await waitFor(() => !server!.assistantAttached())
+
+    h.engine.refuseListen = 'front_desk'
+    const held = await attach(SID, 'listener').ready
+    expect([held.status, await held.json()]).toEqual([409, { error: 'front_desk' }])
+  })
+
+  test('an engine that cannot take a listener yet answers 503, which attach.ts tries again, never 409', async () => {
+    const h = start()
+    h.engine.refuseListen = 'engine not started'
+    expect((await attach(OTHER, 'listener').ready).status).toBe(503)
+  })
+
+  test('a session\'s newer listener stream replaces its older one; the engine is not told the session went', async () => {
+    const h = start()
+    const first = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    const second = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 2)
+    await first.done
+    expect(second.isEnded()).toBe(false)
+    h.engine.emitListener(OTHER, reply(OTHER))
+    await waitFor(() => second.events.length === 2)
+    expect(first.events.map((e) => e.type)).toEqual(['hello'])
+    second.abort.abort()
+  })
+
+  test('the client going away ends the listening, once, and detaches no assistant', async () => {
+    const h = start()
+    const a = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    a.abort.abort()
+    await waitFor(() => h.engine.listenEnded.length === 1)
+    await Bun.sleep(50)
+    expect(h.engine.listenEnded).toEqual([OTHER])
+    expect(h.engine.detaches).toEqual([])
+    expect(h.engine.streamClosed).toEqual([])
+  })
+
+  test('ping finds a listener stream and is forwarded to the engine; silence ends the listening without a role detach', async () => {
+    const h = start({ heartbeatMs: 1_000, silenceMs: 150 })
+    const a = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(50)
+      expect(await op({ op: 'ping', sessionId: OTHER })).toEqual({ ok: true, data: {} })
+    }
+    expect(h.engine.listenEnded).toEqual([])
+    expect(h.engine.ops.filter((o) => o.op === 'ping').map((o) => o.sessionId)).toEqual([OTHER, OTHER, OTHER, OTHER, OTHER])
+    await waitFor(() => h.engine.listenEnded.length === 1)
+    await a.done
+    expect(h.engine.detaches).toEqual([])
+  })
+
+  test('stopping the router closes listener streams too', async () => {
+    const h = start()
+    const a = attach(OTHER, 'listener')
+    await waitFor(() => h.engine.listens.length === 1)
+    await server!.stop()
+    server = undefined
+    await a.done
+    expect(a.isEnded()).toBe(true)
+  })
+})
+
+describe('reply marker ops at the door (U21, 9.3)', () => {
+  test('dismiss_marker is the person\'s: refused without the secret, with a wrong one, and without via', async () => {
+    const h = start()
+    h.engine.respond = (req) => (req.op === 'register_session' ? { ok: true, data: { secret: '', isAssistant: false, status: {} } } : { ok: true, data: {} })
+    const secret = await register()
+    const req = { op: 'dismiss_marker', sessionId: SID, id: MARKER }
+    expect(await op(req)).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await op({ ...req, person: { secret: 'guess', via: 'pane' } })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(await op({ ...req, person: { secret } })).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(await op({ ...req, sessionId: OTHER, person: { secret, via: 'command' } })).toMatchObject({ ok: false, error: 'person_only' })
+    expect(h.engine.ops.filter((o) => o.op === 'dismiss_marker')).toHaveLength(0)
+    expect(await op({ ...req, person: { secret, via: 'pane' } })).toEqual({ ok: true, data: {} })
+    expect(h.engine.ops.filter((o) => o.op === 'dismiss_marker')).toHaveLength(1)
+  })
+
+  test('clear_marker, the tool, needs no secret; no field of a reply marker op can name another session', async () => {
+    const h = start()
+    expect(await op({ op: 'clear_marker', sessionId: SID, id: MARKER })).toEqual({ ok: true, data: {} })
+    const conversation = 'slack:T0123ABCD/C0456EFGH'
+    const wait = { op: 'await_reply', sessionId: SID, platform: 'slack', conversation, fromUser: 'U0789XYZ', note: 'the numbers' }
+    expect(await op(wait)).toMatchObject({ ok: true })
+    for (const extra of [{ owner: OTHER }, { session: OTHER }, { sessionLabel: 'x' }]) {
+      expect(await op({ ...wait, ...extra })).toMatchObject({ ok: false, error: 'invalid_request' })
+      expect(await op({ op: 'clear_marker', sessionId: SID, id: MARKER, ...extra })).toMatchObject({ ok: false, error: 'invalid_request' })
+    }
+    expect(await op({ op: 'clear_marker', sessionId: SID, id: 'w_01HZX5J8Q2W3E4R5T6Y7A8P9AS' })).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(h.engine.ops.map((o) => o.op)).toEqual(['clear_marker', 'await_reply'])
   })
 })

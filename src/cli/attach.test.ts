@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { probeStatus, request } from '../ipc/client.ts'
-import { ATTACH_EXIT, type RouterToAssistant } from '../ipc/protocol.ts'
+import { ATTACH_EXIT, type RouterToAssistant, type RouterToListener } from '../ipc/protocol.ts'
 import { makePrivateDir } from '../platform/windows.ts'
 import { runRouter, type RunningRouter } from '../router/main.ts'
 import { pidExists } from '../router/singleton.ts'
@@ -54,7 +54,7 @@ function attachOpts(over: Partial<AttachOptions> = {}): AttachOptions & { lines:
   }
 }
 
-const events = (lines: string[]): RouterToAssistant[] => lines.map((l) => JSON.parse(l))
+const events = (lines: string[]): Array<RouterToAssistant | RouterToListener> => lines.map((l) => JSON.parse(l))
 
 describe('runAttach', () => {
   test('relays the stream as ndjson lines; detached exits 4 (no respawn)', async () => {
@@ -126,6 +126,63 @@ describe('runAttach', () => {
     await router!.stop()
     await startRouter()
     await waitFor(() => engine.attaches.length === 1, 3_000)
+    alive = false
+    expect(await code).toBe(ATTACH_EXIT.parentGone)
+  })
+})
+
+describe('runAttach as a listener (U21, 4.4)', () => {
+  test('--role listener relays the listener stream; detached no_markers exits 4 (no respawn)', async () => {
+    t = tempHome()
+    await startRouter()
+    const o = attachOpts({ role: 'listener' })
+    const code = runAttach(o)
+    await waitFor(() => engine.listens.length === 1)
+    expect(engine.attaches).toEqual([])
+    engine.emitListener(SID, { type: 'withdrawn', refs: [], why: 'answered' })
+    engine.emitListener(SID, { type: 'detached', why: 'no_markers' })
+    expect(await code).toBe(ATTACH_EXIT.detached)
+    expect(events(o.lines)).toMatchObject([{ type: 'hello', role: 'listener' }, { type: 'withdrawn' }, { type: 'detached', why: 'no_markers' }])
+  })
+
+  test('the front desk session asking for a listener: exits 3', async () => {
+    t = tempHome()
+    await startRouter()
+    engine.refuseListen = 'front_desk'
+    expect(await runAttach(attachOpts({ role: 'listener' }))).toBe(ATTACH_EXIT.assistantAttached)
+  })
+
+  test('a listener pings as the assistant link does, so the router keeps its stream', async () => {
+    t = tempHome()
+    await startRouter({ heartbeatMs: 10_000, silenceMs: 200 })
+    const code = runAttach(attachOpts({ role: 'listener', heartbeatMs: 40, silenceMs: 10_000 }))
+    await waitFor(() => engine.listens.length === 1)
+    await Bun.sleep(500)
+    expect(engine.listenEnded).toEqual([])
+    expect(engine.ops.some((o) => o.op === 'ping' && o.sessionId === SID)).toBe(true)
+    engine.emitListener(SID, { type: 'detached', why: 'no_markers' })
+    expect(await code).toBe(ATTACH_EXIT.detached)
+  })
+
+  test('a router that does not know the role answers 400: exits 6 instead of asking for ever; the assistant role still retries', async () => {
+    t = tempHome()
+    let asked = 0
+    // An older router: its /attach takes role assistant only.
+    const old = Bun.serve({
+      unix: t.paths.sock,
+      async fetch(req) {
+        if (new URL(req.url).pathname === '/status') return Response.json({ pid: process.pid, version: 'old' })
+        asked++
+        return Response.json({ error: 'invalid_request' }, { status: 400 })
+      },
+    })
+    running.push({ stop: () => void old.stop(true) })
+    expect(await runAttach(attachOpts({ role: 'listener' }))).toBe(ATTACH_EXIT.unknownRole)
+    expect(asked).toBe(1)
+
+    let alive = true
+    const code = runAttach(attachOpts({ parentAlive: () => alive }))
+    await waitFor(() => asked >= 3)
     alive = false
     expect(await code).toBe(ATTACH_EXIT.parentGone)
   })

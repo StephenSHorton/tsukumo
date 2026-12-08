@@ -8,7 +8,7 @@ import { AuthRevoked, Invalid, RateLimited, TransientBeforeSend, Unknown, type A
 import type { DiscordLoader } from '../adapters/discord/index.ts'
 import { SlackAdapter } from '../adapters/slack/adapter.ts'
 import type { Engine } from '../core/engine-api.ts'
-import { createEngine } from '../core/engine.ts'
+import { createEngine, type CoreEngine } from '../core/engine.ts'
 import type { TokenStore } from '../secrets.ts'
 import { deployedSha } from '../service/app.ts'
 import { openRepo } from '../store/repo.ts'
@@ -331,14 +331,20 @@ export interface WiringOptions {
 export function createRouterDeps(opts: WiringOptions): RouterDeps {
   const now = opts.now ?? Date.now
   const repo = openRepo(join(opts.home, 'state.db'), { now, buildLabel: deployedSha(opts.home)?.slice(0, 7) ?? 'dev' })
+  let core: CoreEngine | null = null
   return {
     engine: engineAfterLoad(async () => {
       const loaded = await opts.loadAdapters()
       const { adapters, retried } = Array.isArray(loaded) ? { adapters: loaded, retried: undefined } : loaded
-      return createEngine({ repo, home: opts.home, adapters, retried, version: opts.version, now, log: opts.log })
+      core = createEngine({ repo, home: opts.home, adapters, retried, version: opts.version, now, log: opts.log })
+      return core
     }),
     secrets: repoSessionSecrets(repo, now),
-    prune: () => void repo.prune(now()),
+    prune() {
+      repo.prune(now())
+      // A reply marker has no expiry timer: this hourly look is where a listener with none left is told `no_markers` (4.3 Listener attach).
+      core?.runTimers()
+    },
     close: () => repo.close(),
   }
 }
