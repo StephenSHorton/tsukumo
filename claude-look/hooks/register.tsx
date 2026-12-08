@@ -11,7 +11,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderElement, RenderInput } from 'claude-code'
 
-import { MARK_PLAIN, type WakeCard, collapsed, footer, keyOf, lookOf, readWake, timeOf, toggleLabel } from './card'
+import { MARK_PLAIN, type WakeCard, collapsed, footer, keyOf, lookOf, readReply, readWake, timeOf, toggleLabel } from './card'
 import { toolLine } from './tool'
 
 const RED = '#E01E5A'
@@ -57,7 +57,7 @@ function body({ Box, Text }: Parts, card: WakeCard, accent: string | undefined) 
 async function drawWake($: EngineInterface, e: RenderInput<'UserMessage'>, next: (e: RenderInput<'UserMessage'>) => Promise<RenderElement>): Promise<RenderElement> {
   // ctrl+o (and exports) show the prompt exactly as the model got it.
   if (e.props.isExpanded) return next(e)
-  const card = readWake(e.props.text)
+  const card = readWake(e.props.text) ?? readReply(e.props.text)
   if (!card) return next(e)
   const ui = $.ui.resolve(e)
   const { Box, Button, Text } = ui

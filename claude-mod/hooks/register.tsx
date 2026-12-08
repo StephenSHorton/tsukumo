@@ -1,32 +1,35 @@
 // Plugin "tsukumo" (design v2, section 8). In every session: the tools, the
 // /tsukumo command, the band and the pane. In the assistant session also: the
-// attach child, the submit queue and turn-origin tracking. Every function that
+// attach child, the submit queue and turn-origin tracking. In a session that
+// waits for replies (U21): a listener child of its own, and its delivery turns. Every function that
 // takes `$` is a top-level declaration here (`claude plugin validate`).
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, PromptContextInput, PromptContextResult, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
 
 import type {
-  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedWake, RouterStatus, RouterToAssistant, TurnOrigin, TurnRecord,
+  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedReply, QueuedWake, RouterStatus, RouterToAssistant, RouterToListener,
+  TurnOrigin, TurnRecord,
 } from '../types'
 import {
-  ARGUMENT_HINT, type Command, draftsText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
+  ARGUMENT_HINT, type Command, draftsText, markersText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { pointedCopy } from './copy'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
-import { assistantFiles, expandHome, holdsFile, roleFile, samePlace } from './instructions'
+import { assistantFiles, expandHome, holdsFile, roleFile, samePlace, withOneDoor } from './instructions'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
 import { isSlackLink, noticesOf, openArgv } from './notices'
-import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, toolCallOrigin, wakeIdIn } from './origin'
+import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, replyIdIn, toolCallOrigin, wakeIdIn } from './origin'
 import { band, troubleBand } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
 import type { Ui } from './pane/row'
+import { assistantEvent, enqueueReply, listenerEvent, madeMarker, markersOf, queuedReply, rememberSubmitted, withdrawReplies } from './replies'
 import { appendedToast, enqueueWake, notifyText, queuedFrom, rowsFrom, rowsNotified, withdrawFrom } from './submit'
-import { buildOp, type OpBody, resultText, TOOL_PREFIX_RE, TOOLS } from './tools'
+import { buildOp, ONE_DOOR, type OpBody, resultText, TOOL_PREFIX_RE, TOOLS } from './tools'
 
 /** Mirrors ATTACH_EXIT in src/ipc/protocol.ts (4.4): anything else means respawn. */
-const ATTACH_EXIT = { parentGone: 0, assistantAttached: 3, detached: 4 } as const
+const ATTACH_EXIT = { parentGone: 0, assistantAttached: 3, detached: 4, unknownRole: 6 } as const
 /** call.ts answers within 25 s (4.4); this only bounds a call.ts that hangs past that. */
 const CALL_TIMEOUT_MS = 30_000
 /** No line at all (not even a ping) for this long: the link is dead (4.3). */
@@ -44,6 +47,10 @@ const MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The 
 const APPENDED_MOVED_TEXT = 'Tsukumo: the chat assistant role has left this session. The chat messages added to this conversation earlier are handled elsewhere now: do not answer them from here.'
 /** The router did not accept the wake this turn was started for: it moved on, or its messages were handled meanwhile. */
 const REFUSED_TEXT = 'Tsukumo: the router did not accept the wake this turn was started for: it is handled elsewhere, or its messages were answered meanwhile. Do not answer its messages from here.'
+/** The router did not accept the delivery this turn was started for (U21): it expired, and the front desk has the message. */
+const REPLY_GONE_TEXT = 'Tsukumo: the reply this turn was started for is no longer waiting for this session: it went to the front desk, or was answered meanwhile. Do not answer it from here.'
+/** A delivery turn's origin (8.4): other, whatever the router answers. */
+const DELIVERY_DETAIL = 'started by a reply this session waited for'
 /** confirmWake's detail when the router answered and said no (not a lost answer). */
 const NOT_ACCEPTED = 'wake not accepted by the router'
 
@@ -59,6 +66,10 @@ const turnAtom = atom({ plugin: 'tsukumo', key: 'turn' } as const, null)
 const appendedAtom = atom({ plugin: 'tsukumo', key: 'appendedWake' } as const, null)
 const promptsAtom = atom({ plugin: 'tsukumo', key: 'personPrompts' } as const, [])
 const dropPendingAtom = atom({ plugin: 'tsukumo', key: 'dropPending' } as const, false)
+const replyQueueAtom = atom({ plugin: 'tsukumo', key: 'replyQueue' } as const, [])
+// In $.state, so a reload between a submit and its turn, or inside a delivery turn, still acks it (8.4).
+const submittedAtom = atom({ plugin: 'tsukumo', key: 'submittedReplies' } as const, [])
+const deliveryAtom = atom({ plugin: 'tsukumo', key: 'openDelivery' } as const, null)
 
 // Module state: a reload starts it over, and session.start registers again
 // (a new secret, 9.3) and respawns attach (4.3).
@@ -79,6 +90,21 @@ let stopChild: (() => void) | null = null
 let lastLineAt = 0
 let respawnDelay = RESPAWN_FIRST_MS
 let respawnTimer: Timer | null = null
+/**
+ * The listener child (U21, 8.4), apart from the assistant's link in every
+ * variable: it is no role, draws nothing and never touches `linkAtom`.
+ * `wantListen`: this session has live reply markers, as far as the router said.
+ */
+let wantListen = false
+/** The router answered that it does not know the listener role (exit 6): not asked again by this load. */
+let listenerUnknown = false
+let listenRun = 0
+/** A listener loop is starting or running: a second start is a no-op. */
+let listenActive = false
+let stopListener: (() => void) | null = null
+let listenerLineAt = 0
+let listenDelay = RESPAWN_FIRST_MS
+let listenTimer: Timer | null = null
 let submitting = false
 /** The main-loop turn running here; wakes are submitted only between turns (7.3). */
 let runningTurn: string | null = null
@@ -91,6 +117,8 @@ let checking = false
 let paneOpened = false
 /** The session a /clear or /resume left behind held the role (8.4). */
 let previousHeldRole = false
+/** It had reply markers: it re-registers idle too, so replies keep coming to it (8.4 listener). */
+let previousHeldMarkers = false
 let reRegistering: Promise<void> | null = null
 /** The current turn's origin is being confirmed with the router; tool calls wait for it. */
 let originReady: Promise<void> = Promise.resolve()
@@ -188,10 +216,13 @@ async function registerSession($: EngineInterface): Promise<boolean> {
     return false
   }
   secret = r.data.secret
+  // A router older than reply markers gives no count and knows no listener role: none is ever started against it (8.4).
+  wantListen = typeof r.data.markers === 'number' && r.data.markers > 0
   // The router revoked the old secret on the carry-over; nothing is left to send.
   if (previous === carried) {
     previous = null
     previousHeldRole = false
+    previousHeldMarkers = false
   }
   await update($, statusAtom, () => r.data.status)
   await setRole($, r.data.isAssistant)
@@ -213,6 +244,7 @@ async function reRegister($: EngineInterface) {
     wantAttach = true
     startAttach($)
   }
+  await ensureListener($)
 }
 
 /** The person-op proof for a pane button or a typed command; null when this session has no secret yet. */
@@ -257,6 +289,11 @@ async function setRole($: EngineInterface, isAssistant: boolean) {
   await update($, troubleAtom, () => null)
   // The next turn's context is rebuilt; the engine sends the file once, or says it no longer applies.
   $.ui.invalidate('prompt.context')
+  // The front desk never listens (7.8): it has every message already. Its reply markers wait until the role leaves.
+  if (isAssistant) {
+    stopListen()
+    void dropQueuedReplies($).catch(err => debug($, `drop replies: ${errText(err)}`))
+  } else await ensureListener($)
 }
 
 function startAttach($: EngineInterface) {
@@ -310,7 +347,8 @@ async function attachLoop($: EngineInterface, run: number) {
       const { lines, rest } = takeLines(buffer + text)
       buffer = rest
       for (const line of lines) {
-        const ev = parseEvent(line)
+        const parsed = parseEvent(line)
+        const ev = parsed && assistantEvent(parsed)
         if (ev) await onEvent($, ev)
       }
     }
@@ -331,6 +369,8 @@ async function attachLoop($: EngineInterface, run: number) {
       return
     }
     await update($, linkAtom, () => ({ state: 'refused' as const, why: 'another session is the assistant (/tsukumo assistant here --take-over)' }))
+    // Not the front desk after all: it may wait for replies like any other session.
+    await ensureListener($)
     return
   }
   if (code === ATTACH_EXIT.detached || code === ATTACH_EXIT.parentGone) {
@@ -342,12 +382,13 @@ async function attachLoop($: EngineInterface, run: number) {
 }
 
 /**
- * After /clear or /resume of the assistant, once the new id shows: register it
- * now, not at the person's next turn, so an idle session keeps its role and its
- * wakes (4.3 Role hold lasts 2 min).
+ * After /clear or /resume of the assistant, or of a session with reply markers
+ * (U21), once the new id shows: register it now, not at the person's next
+ * turn, so an idle session keeps its role and its wakes (4.3 Role hold lasts
+ * 2 min), or its reply markers and the replies to them.
  */
 async function reRegisterIdle($: EngineInterface) {
-  if (!previous || !previousHeldRole || previous.sessionId === (await $.session.id())) return
+  if (!previous || !(previousHeldRole || previousHeldMarkers) || previous.sessionId === (await $.session.id())) return
   await reRegisterIfNeeded($)
 }
 
@@ -359,6 +400,11 @@ async function checkSilence($: EngineInterface) {
     stopAttach()
     await update($, linkAtom, () => ({ state: 'down' as const, why: 'attach went silent for 90 s' }))
     scheduleRespawn($)
+  }
+  if (stopListener && (await $.clock.now()) - listenerLineAt > SILENCE_MS) {
+    debug($, 'listener silent for 90 s; restarting it')
+    stopListen()
+    scheduleListen($)
   }
 }
 
@@ -449,27 +495,187 @@ async function tellPerson($: EngineInterface, text: string) {
   $.ui.toast(text)
 }
 
+// ---- The listener child (U21, 8.4) ----
+
+function stopListen() {
+  listenRun += 1
+  listenActive = false
+  stopListener?.()
+  stopListener = null
+  listenTimer?.cancel()
+  listenTimer = null
+}
+
+/**
+ * Starts the listener child where this session waits for replies and has none
+ * running. Never in the front desk session, nor in one that is about to be it
+ * (`wantAttach`), nor against a router that does not know the role.
+ */
+async function ensureListener($: EngineInterface) {
+  const isAssistant = await read($, isAssistantAtom)
+  if (isAssistant || wantAttach || !wantListen || listenerUnknown || listenActive || listenTimer) return
+  listenActive = true
+  listenRun += 1
+  void listenLoop($, listenRun).catch(err => debug($, `listen loop: ${errText(err)}`))
+}
+
+function scheduleListen($: EngineInterface) {
+  const delay = listenDelay
+  listenDelay = Math.min(RESPAWN_MAX_MS, listenDelay * 2)
+  listenTimer = $.clock.after(delay, () => {
+    listenTimer = null
+    void ensureListener($).catch(err => debug($, `listen: ${errText(err)}`))
+  })
+}
+
+async function listenLoop($: EngineInterface, run: number) {
+  const { dir, bun } = await paths($)
+  const sessionId = await $.session.id()
+  const env = await $.process.hookEnv()
+  if (run !== listenRun) return
+  let code: number | null = null
+  try {
+    const child = $.process.spawn({ argv: [bun, 'src/cli/attach.ts', '--session', sessionId, '--cwd', sessionCwd, '--role', 'listener'], cwd: dir, env })
+    const kill = () => void child.return(undefined as never)
+    stopListener = kill
+    listenerLineAt = await $.clock.now()
+    let buffer = ''
+    for (;;) {
+      const step = await child.next()
+      if (run !== listenRun) {
+        kill()
+        return
+      }
+      if (step.done) {
+        code = step.value?.code ?? null
+        break
+      }
+      const { stream, text } = step.value
+      if (stream === 'stderr') {
+        debug($, `listener: ${text.trim()}`)
+        continue
+      }
+      listenerLineAt = await $.clock.now()
+      const { lines, rest } = takeLines(buffer + text)
+      buffer = rest
+      for (const line of lines) {
+        const parsed = parseEvent(line)
+        const ev = parsed && listenerEvent(parsed)
+        if (ev) await onListenerEvent($, ev)
+        else if (parsed?.type === 'hello') {
+          // Not a listener stream: whatever it is, this child must not hold it.
+          wantListen = false
+          stopListen()
+          return
+        }
+      }
+    }
+  } catch (err) {
+    debug($, `listener: ${errText(err)}`)
+  }
+  if (run !== listenRun) return
+  stopListener = null
+  listenActive = false
+  if (code === ATTACH_EXIT.unknownRole) listenerUnknown = true
+  // Over for good (8.4): no timer, no turn end and no later check starts it again; the next register_session
+  // answer, or the next result that carries a reply marker, does.
+  const isOver = code === ATTACH_EXIT.parentGone || code === ATTACH_EXIT.assistantAttached || code === ATTACH_EXIT.detached || code === ATTACH_EXIT.unknownRole
+  if (isOver) wantListen = false
+  else if (wantListen) scheduleListen($)
+}
+
+async function onListenerEvent($: EngineInterface, ev: RouterToListener) {
+  switch (ev.type) {
+    case 'hello':
+      listenDelay = RESPAWN_FIRST_MS
+      void pumpSubmit($)
+      return
+    case 'reply': {
+      const reply = queuedReply(ev)
+      if (!reply) {
+        debug($, 'a reply event that is no owner prompt was dropped')
+        return
+      }
+      const submitted = await read($, submittedAtom)
+      await update($, replyQueueAtom, q => enqueueReply(q, submitted, reply))
+      void pumpSubmit($)
+      return
+    }
+    case 'withdrawn':
+      await update($, replyQueueAtom, q => withdrawReplies(q, ev.refs))
+      return
+    case 'detached':
+      // Nothing left to wait for; attach.ts exits 4 next.
+      wantListen = false
+      await update($, replyQueueAtom, () => [])
+      return
+    case 'ping':
+      return
+  }
+}
+
+/** Replies not yet submitted when this session became the front desk: handed back at once, so they reach it as its own wakes. */
+async function dropQueuedReplies($: EngineInterface) {
+  const queued = await read($, replyQueueAtom)
+  await update($, replyQueueAtom, () => [])
+  for (const reply of queued) await op($, { op: 'ack_reply', deliveryId: reply.deliveryId, state: 'dropped' })
+}
+
 // ---- The submit queue (7.3) ----
 
-/** Submits queued wakes one at a time. Started unawaited: the reader never waits on a submit. */
+/** Submits queued wakes, then queued replies (U21), one at a time. Started unawaited: the reader never waits on a submit. */
 async function pumpSubmit($: EngineInterface) {
   if (submitting) return
   submitting = true
   try {
     for (;;) {
       // During a turn the wake stays here, where a detach takes it back; turn.complete pumps again.
-      if (runningTurn !== null || (await read($, dropPendingAtom))) return
-      // With no live link the role may have moved meanwhile, unseen (a take-over cannot reach it): hello pumps again.
-      if ((await read($, linkAtom)).state !== 'up') return
-      const wake = (await read($, queueAtom))[0]
-      if (!wake) return
-      // Out of the queue before the submit, so a reload mid-submit cannot submit it twice.
-      await update($, queueAtom, q => q.filter(w => w.wakeId !== wake.wakeId))
-      await submitWake($, wake)
+      if (runningTurn !== null) return
+      const wake = await nextWake($)
+      if (wake) {
+        // Out of the queue before the submit, so a reload mid-submit cannot submit it twice.
+        await update($, queueAtom, q => q.filter(w => w.wakeId !== wake.wakeId))
+        await submitWake($, wake)
+        continue
+      }
+      const reply = (await read($, replyQueueAtom))[0]
+      if (!reply) return
+      await update($, replyQueueAtom, q => q.filter(r => r.deliveryId !== reply.deliveryId))
+      await submitReply($, reply)
     }
   } finally {
     submitting = false
   }
+}
+
+/** The wake to submit now, if any: none after a drop, until the person types again. */
+async function nextWake($: EngineInterface): Promise<QueuedWake | undefined> {
+  if (await read($, dropPendingAtom)) return undefined
+  // With no live link the role may have moved meanwhile, unseen (a take-over cannot reach it): hello pumps again.
+  if ((await read($, linkAtom)).state !== 'up') return undefined
+  return (await read($, queueAtom))[0]
+}
+
+/**
+ * Submits an owner prompt unchanged (8.1). A drop or a refusal hands the
+ * delivery back at once, with no append fallback: the front desk gets the
+ * message (7.8). The front desk session itself submits none.
+ */
+async function submitReply($: EngineInterface, reply: QueuedReply) {
+  let dropped: string | undefined = (await read($, isAssistantAtom)) ? 'this session is the front desk' : undefined
+  if (dropped === undefined) {
+    // Known before the submit: its turn may start before the submit resolves.
+    await update($, submittedAtom, list => rememberSubmitted(list, reply.deliveryId))
+    try {
+      dropped = (await $.prompt.submit({ text: reply.prompt })).drop
+    } catch (err) {
+      dropped = errText(err)
+    }
+  }
+  if (dropped === undefined) return
+  debug($, `reply not submitted: ${dropped}`)
+  await update($, submittedAtom, list => list.filter(id => id !== reply.deliveryId))
+  await op($, { op: 'ack_reply', deliveryId: reply.deliveryId, state: 'dropped' })
 }
 
 async function submitWake($: EngineInterface, wake: QueuedWake) {
@@ -582,11 +788,62 @@ async function confirmWake($: EngineInterface, wakeId: string, turnId: string): 
   }
 }
 
+/**
+ * The delivery a turn was started by (U21, 8.4): its text starts with a reply
+ * line and no wake marker, this mod submitted that id, and this session is not
+ * the front desk. A reply line anywhere else (typed, pasted, in chat text) is nothing.
+ */
+async function deliveryIn($: EngineInterface, text: string): Promise<string | null> {
+  const id = replyIdIn(text)
+  if (!id || (await read($, isAssistantAtom))) return null
+  return (await read($, submittedAtom)).includes(id) ? id : null
+}
+
+/** ack_reply started, retried while the answer is lost. True or false as the router said; null when it never answered. */
+async function confirmReply($: EngineInterface, deliveryId: string, turnId: string): Promise<boolean | null> {
+  for (let tries = 1; ; tries += 1) {
+    const r = await op($, { op: 'ack_reply', deliveryId, state: 'started', turnId })
+    if (r.ok) return r.data.accepted === true
+    if (tries >= ACK_TRIES) return null
+    await $.clock.sleep(ACK_RETRY_MS)
+  }
+}
+
+/**
+ * A delivery turn: told to the router, and kept open until its turn ends. The
+ * ack gives the turn nothing: its origin is `other` already. Refused (the
+ * delivery expired, and the front desk has the message): the turn ends, as a
+ * wake turn does after the role left, unless the person typed into it.
+ */
+async function startDelivery($: EngineInterface, deliveryId: string, turnId: string) {
+  await update($, submittedAtom, list => list.filter(id => id !== deliveryId))
+  await update($, deliveryAtom, () => ({ deliveryId, turnId }))
+  if ((await confirmReply($, deliveryId, turnId)) !== false) return
+  await update($, deliveryAtom, d => (d?.deliveryId === deliveryId ? null : d))
+  if (runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await endWakeTurn($, turnId, REPLY_GONE_TEXT)
+}
+
+/** ack_reply completed for the delivery whose turn ended, or one a later turn finds still open (a lost turn end). */
+async function closeDelivery($: EngineInterface, isOver: (turnId: string) => boolean) {
+  const open = await read($, deliveryAtom)
+  if (!open || !isOver(open.turnId)) return
+  await update($, deliveryAtom, d => (d?.deliveryId === open.deliveryId ? null : d))
+  await op($, { op: 'ack_reply', deliveryId: open.deliveryId, state: 'completed', turnId: open.turnId })
+}
+
 async function onTurnStart($: EngineInterface, text: string, turnId: string) {
   await reRegisterIfNeeded($)
   const prompts = await read($, promptsAtom)
   await update($, promptsAtom, () => [])
   const found = originAtStart(text, prompts)
+  // Completed before this turn's own acks, so a lost turn end cannot leave the session capped at `other` (7.8).
+  await closeDelivery($, open => open !== turnId)
+  const deliveryId = found.kind === 'wake' ? null : await deliveryIn($, text)
+  if (deliveryId) {
+    await update($, turnAtom, () => ({ turnId, origin: { kind: 'other' as const, detail: DELIVERY_DETAIL } }))
+    await startDelivery($, deliveryId, turnId)
+    return
+  }
   await update($, turnAtom, () => ({ turnId, origin: found.kind === 'wake' ? { kind: 'other' as const, detail: 'confirming the wake' } : found }))
   if (found.kind !== 'wake') return
   const origin = await confirmWake($, found.wakeId, turnId)
@@ -610,6 +867,7 @@ async function onTurnComplete($: EngineInterface, turnId: string) {
     await op($, { op: 'ack_wake', wakeId, state: 'completed', turnId })
     await update($, inboxAtom, list => list.filter(r => r.wakeId !== wakeId))
   }
+  await closeDelivery($, open => open === turnId)
   const appended = await read($, appendedAtom)
   if (appended && appended.duringTurn !== turnId) {
     await update($, appendedAtom, () => null)
@@ -619,6 +877,7 @@ async function onTurnComplete($: EngineInterface, turnId: string) {
   await update($, turnAtom, t => (t?.turnId === turnId ? null : t))
   void pumpSubmit($)
   if (wantAttach && !stopChild && !respawnTimer) startAttach($)
+  await ensureListener($)
 }
 
 async function currentOrigin($: EngineInterface, agentId: string | undefined, caller: string): Promise<TurnOrigin> {
@@ -637,6 +896,11 @@ async function runTool($: EngineInterface, name: string, input: Readonly<Record<
   const row = body.op === 'notify_person' ? (await read($, inboxAtom)).find(r => r.ref === body.ref) : undefined
   const result = await op($, body as Extract<OpBody, { op: OpName }>, { turnOrigin })
   if (body.op === 'notify_person' && result.ok) await onNotified($, row, body.summary)
+  // This session now waits for replies: its listener starts, if it has none (8.4).
+  if (result.ok && madeMarker(body.op, result.data)) {
+    wantListen = true
+    await ensureListener($)
+  }
   return resultText(body.op, result)
 }
 
@@ -687,6 +951,12 @@ async function runCommand($: EngineInterface, args: string, originKind: string):
       const r = await op($, { op: 'list_drafts' })
       return r.ok ? draftsText(r.data) : `Could not list drafts: ${r.error}`
     }
+    case 'markers': {
+      const r = await op($, { op: 'status' })
+      if (!r.ok) return `Tsukumo is not reachable: ${r.error}`
+      await update($, statusAtom, () => r.data)
+      return markersText(markersOf(r.data), await $.session.id(), r.data.heldForOwners ?? 0)
+    }
     default:
       return runPersonCommand($, cmd)
   }
@@ -730,6 +1000,11 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
     case 'drafts-dismiss': {
       const why = await dismissDraft($, cmd.id, person)
       return why === null ? `Dismissed ${cmd.id}.` : `Not dismissed: ${why}`
+    }
+    case 'markers-clear': {
+      const why = await dismissMarker($, cmd.id, person)
+      if (why === null) return `Cleared ${cmd.id}: later replies there go to the front desk only.`
+      return `Not cleared: ${why === 'not_found' ? 'no reply marker has that id (/tsukumo markers lists them)' : why}`
     }
     case 'set': {
       const r = await op($, { op: 'set_setting', key: cmd.key, value: cmd.value }, { person })
@@ -928,6 +1203,26 @@ async function paneDismissDraft($: EngineInterface, id: string) {
   if (why !== null) $.ui.toast(`Not dismissed: ${why}`)
 }
 
+/** Clears a reply marker as the person (8.5); null, or why not. One that is gone leaves the list either way. */
+async function dismissMarker($: EngineInterface, id: string, person: PersonOp): Promise<string | null> {
+  const r = await op($, { op: 'dismiss_marker', id }, { person })
+  if (!r.ok && r.error !== 'not_found') return r.error
+  await update($, statusAtom, s => (s?.replyMarkers ? { ...s, replyMarkers: s.replyMarkers.filter(m => m.id !== id) } : s))
+  return r.ok ? null : r.error
+}
+
+async function paneClearMarker($: EngineInterface, id: string) {
+  const person = await personOp($, 'pane')
+  if (!person) return
+  const why = await dismissMarker($, id, person)
+  if (why !== null && why !== 'not_found') {
+    $.ui.toast(`Not cleared: ${why}`)
+    return
+  }
+  // The count of held messages changes with it.
+  await refreshPane($)
+}
+
 async function toggleKey($: EngineInterface, key: string) {
   await update($, expandedAtom, list => (list.includes(key) ? list.filter(k => k !== key) : [...list, key].slice(-50)))
 }
@@ -951,6 +1246,7 @@ async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<Ren
     dismissDraft: id => void paneDismissDraft($, id),
     openNotice: id => void openNotice($, id),
     clearNotice: id => void clearNotice($, id),
+    clearMarker: id => void paneClearMarker($, id),
     refresh: () => void refreshPane($),
   })
 }
@@ -983,6 +1279,7 @@ async function begin($: EngineInterface, cwd: string) {
     wantAttach = true
     startAttach($)
   }
+  await ensureListener($)
 }
 
 async function isInAssistantDir($: EngineInterface): Promise<boolean> {
@@ -991,15 +1288,20 @@ async function isInAssistantDir($: EngineInterface): Promise<boolean> {
 
 async function onSessionEnd($: EngineInterface, sessionId: string, reason: string) {
   stopAttach()
+  stopListen()
+  // Deliveries not yet submitted are the old id's: the router sends the front desk what no stream takes (7.8).
+  await update($, replyQueueAtom, () => [])
   runningTurn = null
   // /clear or /resume: the process goes on under a new id with no session.start (8.4).
   if ((reason === 'clear' || reason === 'resume') && secret) {
     previousHeldRole = await read($, isAssistantAtom)
+    previousHeldMarkers = wantListen
     previous = { sessionId, secret }
     secret = null
     return
   }
   wantAttach = false
+  wantListen = false
 }
 
 export const register: Register = (on, pluginOptions) => {
@@ -1046,6 +1348,12 @@ export const register: Register = (on, pluginOptions) => {
       debug($, `instructions: ${errText(err)}`)
       return context
     }
+  })
+
+  // The one-door rule in every system prompt (8.3, 8.4): fixed text, so the cache holds.
+  on('prompt.compose', async (_$, e, next) => {
+    const composed = await next(e)
+    return { ...composed, sections: withOneDoor(composed.sections, ONE_DOOR) }
   })
 
   on('turn.start', async ($, e, next) => {

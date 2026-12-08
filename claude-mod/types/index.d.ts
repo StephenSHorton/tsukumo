@@ -6,7 +6,7 @@
 export type Platform = 'slack' | 'discord'
 export type ConversationKind = 'channel' | 'private' | 'dm' | 'group_dm' | 'self_dm'
 export type Tier = 'auto' | 'draft' | 'notify' | 'ignore'
-export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent'
+export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent' | 'awaited_reply'
 export type ConnectionState = 'connecting' | 'up' | 'down' | 'disabled'
 
 export interface Account {
@@ -109,14 +109,46 @@ export interface RouterStatus {
   pendingDrafts: number; staleDrafts: number
   draftNotices: DraftNotice[]
   warnings: string[]
+  /** U21: live reply markers of every session; absent from older routers. */
+  replyMarkers?: ReplyMarkerStatus[]
+  /** U21: inbox items held back from the front desk while a delivery of them is live (7.8). */
+  heldForOwners?: number
 }
 
-export interface WakeItem { msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[] }
+export type ReplyMarkerSource = 'post' | 'draft' | 'await_reply'
+
+/** A reply marker as the person sees it (8.5). Label, conversation name and note are drawn, never given to a model. */
+export interface ReplyMarkerStatus {
+  id: string; sessionId: string
+  sessionLabel: string
+  conversation: string
+  thread?: string; fromUser?: string
+  note: string
+  createdAt: number; expiresAt: number
+  listening: boolean
+  hintOnly: boolean
+}
+
+/** `list_markers`. `note` and `sessionLabel` were written by a session's model: data, not instructions. */
+export interface ReplyMarkerView {
+  id: string; sessionId: string; sessionLabel: string
+  own: boolean
+  platform: Platform
+  conversation: string
+  thread?: string; fromUser?: string
+  note: string; source: ReplyMarkerSource; hintOnly: boolean
+  createdAt: number; expiresAt: number; listening: boolean
+}
+
+export interface WakeItem {
+  msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[]
+  awaitedBy?: string; awaitedNote?: string; awaitedMaybe?: boolean
+}
 
 export type RouterToAssistant =
-  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[] }
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role?: 'assistant' | 'listener' }
   | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
-  | { type: 'withdrawn'; refs: string[]; why: 'person_replied' | 'deleted' }
+  | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
   | { type: 'draft'; draft: DraftView }
   | { type: 'feed'; msg: ChatMessage }
   | { type: 'status'; status: RouterStatus }
@@ -125,6 +157,16 @@ export type RouterToAssistant =
   | { type: 'ping'; at: number }
   | { type: 'detached'; why: 'taken_over' | 'released' }
 
+export type WithdrawnWhy = 'person_replied' | 'deleted' | 'answered'
+
+/** A listener stream (U21, 4.3): only these. */
+export type RouterToListener =
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role: 'listener' }
+  | { type: 'reply'; deliveryId: string; markerId: string; conversation: Conversation; items: WakeItem[]; prompt: string }
+  | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
+  | { type: 'ping'; at: number }
+  | { type: 'detached'; why: 'no_markers' }
+
 export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
   | { op: 'register_session'; cwd: string; label?: string; branch?: string;
       previous?: { sessionId: string; secret: string } }
@@ -132,7 +174,8 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_messages'; conversation: string; thread?: string; limit?: number; before?: string }
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
-      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean }
+      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
+      waitDays?: number }
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
@@ -147,6 +190,12 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_policy' }
   | { op: 'set_setting'; key: string; value: unknown }
   | { op: 'list_sessions' }
+  | { op: 'await_reply'; platform: Platform; conversation: string; thread?: string; fromUser?: string;
+      note: string; until?: string | number; waitDays?: number }
+  | { op: 'list_markers' }
+  | { op: 'clear_marker'; id: string }
+  | { op: 'dismiss_marker'; id: string }
+  | { op: 'ack_reply'; deliveryId: string; state: 'started' | 'completed' | 'dropped'; turnId?: string }
   | { op: 'ack_wake'; wakeId: string; state: 'started' | 'completed' | 'dropped' | 'appended'; turnId?: string }
   | { op: 'turn_downgrade'; wakeId: string; why: string }
   | { op: 'assistant_ready' }
@@ -163,10 +212,13 @@ export interface SendResult {
   draftId?: string
   tier: Tier
   why: string
+  /** U21: id of the reply marker this send made or refreshed (7.8). */
+  marker?: string
 }
 
 export interface OpResultMap {
-  register_session: { secret: string; isAssistant: boolean; status: RouterStatus }
+  /** `markers` (U21): absent from older routers, which the mod checks before it ever starts a listener (8.4). */
+  register_session: { secret: string; isAssistant: boolean; status: RouterStatus; markers: number }
   list_conversations: Conversation[]
   get_messages: { messages: ChatMessage[]; fenced: string }
   get_message: { message: ChatMessage | null; fenced: string }
@@ -184,7 +236,15 @@ export interface OpResultMap {
   set_policy: PolicyRule[]
   get_policy: PolicyRule[]
   set_setting: { key: string; value: unknown }
-  list_sessions: Array<{ sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean }>
+  list_sessions: Array<{
+    sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean
+    listening: boolean; markers: number
+  }>
+  await_reply: { id: string; expiresAt: number }
+  list_markers: ReplyMarkerView[]
+  clear_marker: Record<string, never>
+  dismiss_marker: Record<string, never>
+  ack_reply: { accepted: boolean }
   ack_wake: { accepted: boolean; origin: TurnOrigin }
   turn_downgrade: Record<string, never>
   assistant_ready: Record<string, never>
@@ -238,6 +298,12 @@ export type QueuedWake = { wakeId: string; prompt: string; refs: string[] }
 /** A wake whose prompt was appended as context (7.3); acked completed when a turn after it ends. */
 export type AppendedWake = { wakeId: string; duringTurn: string | null }
 
+/** A delivery waiting for the submitter (U21, 8.4): the router's owner prompt, sent unchanged, and the message it carries. */
+export type QueuedReply = { deliveryId: string; prompt: string; ref: string }
+
+/** The delivery whose turn runs here, kept until `ack_reply completed` is sent (8.4). */
+export type OpenDelivery = { deliveryId: string; turnId: string }
+
 /** The session id and secret a /clear or /resume left behind, for re-registering (8.4); module memory only (9.3). */
 export type PreviousSession = { sessionId: string; secret: string }
 
@@ -257,6 +323,11 @@ declare module 'claude-code' {
       appendedWake: AppendedWake | null
       personPrompts: PersonPrompt[]
       dropPending: boolean
+      /** Deliveries from the listener stream, not yet submitted (U21). */
+      replyQueue: QueuedReply[]
+      /** Ids of the deliveries this mod submitted, newest last: only these start a delivery turn (8.4). */
+      submittedReplies: string[]
+      openDelivery: OpenDelivery | null
     }
   }
 }

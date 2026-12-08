@@ -42,6 +42,14 @@ Start it with `cd ~/.tsukumo/assistant && claude`, or a desktop Code tab in that
 
 Wakes queue behind a running turn and never interrupt a turn you typed. Up to 5 messages from one conversation come in one wake. Each wake says its tier, and chat text arrives fenced as untrusted.
 
+## Replies to a working session
+
+The assistant session is the front desk: every message is its to handle. A session that is not the front desk can also be woken, by a reply it waits for. When it sends with `send_as_me`, or calls `await_reply`, the router keeps a **reply marker** for it (3 days by default, 14 at most). A later message in that thread, or from that person in that DM, then starts a turn in that session, with the session's own note of what it was waiting for. The front desk gets the message only if that session does not take it within minutes (it is closed, busy for more than 10 minutes, or a Stop stands), labelled with the session and its note, so it can pass it on or handle it.
+
+Such a session runs one extra `attach.ts --role listener` child while it has reply markers, and none otherwise. It is not an assistant: it gets no wakes, no role instructions and no card. A turn started by a reply is never a wake turn: on Slack what it sends becomes a draft, on Discord it is posted as the bot. Which session a message goes to is decided from stored ids only, never from what the message says.
+
+Every session is told to post as you only through `send_as_me`, never through another Slack or Discord connector: Tsukumo cannot see such a post, so no reply to it comes back. This is an instruction (the tool descriptions and one line in the system prompt); nothing enforces it.
+
 ## Commands
 
 Only from a prompt you typed (another plugin or agent can't run them).
@@ -56,6 +64,8 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | `/tsukumo policy <sender\|conversation\|kind\|default> <target> <auto\|draft\|notify\|ignore\|clear>` | Set or clear a rule. A sender is a Slack user id (`U0789XYZ`, or `T0123ABCD/U0789XYZ`) or a Discord user id (digits; it holds in every server and in DMs). A conversation is a ref (`slack:T…/C…`, `discord:<server>/<channel>`) or a name. A kind is `dm`, `group_dm`, `private` or `channel`, after `slack` or `discord` when you have both. A default is `slack` or `discord` |
 | `/tsukumo drafts` | Slack: drafts not in your message box yet, and why |
 | `/tsukumo drafts dismiss <id>` | Slack: take a draft Slack refused off the list |
+| `/tsukumo markers` | The replies sessions are waiting for (reply markers), as ids; names and notes are in the pane |
+| `/tsukumo markers clear <id>` | Stop one: later replies there go to the front desk only |
 | `/tsukumo set <key> <value>` | `catchupHours`, `draftStaleHours`, `slack.workingReaction`, `notifyToSelfDm`, `sdkPostsAsPerson` (headless `claude -p` turns may post as you; off by default, their posts become drafts) |
 | `/tsukumo setup` | Print the setup steps for Slack (`bun run setup`) and Discord (`bun run setup discord`); tokens are never pasted into a chat |
 
@@ -65,12 +75,14 @@ Only from a prompt you typed (another plugin or agent can't run them).
 | --- | --- | --- |
 | `list_conversations` | any session | Conversations you're in, with refs and kinds |
 | `get_messages`, `get_message` | any | History or one message, text fenced |
-| `send_as_me` | any | Post through the gate: `posted`, `queued_draft` (Slack only) or `refused`, with a plain `why` |
-| `skip_message`, `defer_message` | assistant, or a turn you typed | No reply needed / answer later (up to 12 h) |
+| `send_as_me` | any | Post through the gate: `posted`, `queued_draft` (Slack only) or `refused`, with a plain `why`. From a session that is not the front desk it also makes a reply marker (`wait_days`, 1 to 14, default 3) |
+| `await_reply` | any but the front desk | Wait for a reply to something not sent with `send_as_me`: a thread, a person, or a whole DM, with a note |
+| `list_markers`, `clear_marker` | any | A session's own reply markers (the front desk: every session's), and stopping one of its own |
+| `skip_message`, `defer_message` | assistant, or a turn you typed; `skip_message` also in a turn a reply started, for that reply | No reply needed / answer later (up to 12 h) |
 | `notify_person` | same | A one-line summary for you, no reply: a notification, and its inbox row stays until you dismiss it (on Discord nothing is sent to Discord) |
 | `list_drafts` | any | Slack: see drafts, history included (read only: no tool sends, changes, withdraws or dismisses one) |
-| `list_sessions` | any | The sessions on this machine (the assistant messages them with Claude Code's own session messaging) |
-| `tsukumo_status` | any | Router, accounts, counts, warnings |
+| `list_sessions` | any | The sessions on this machine, whether each is listening for replies and how many reply markers it has (the assistant messages them with Claude Code's own session messaging) |
+| `tsukumo_status` | any | Router, accounts, counts, warnings; reply markers as ids, times and flags only |
 
 Every tool takes `platform` `slack` or `discord`, and refs of either (`slack:T0123ABCD/C0456EFGH/1700000000.000100`, `discord:300000000000000001/300000000000000002/300000000000000003`; Discord DMs are under `discord:@me`). `thread` is Slack only: a Discord thread is a conversation of its own.
 
@@ -86,7 +98,7 @@ The card above the prompt is quiet. The **assistant** session shows each platfor
 
 The session with the assistant role, whichever it is, gets the instructions in `<assistantDir>/CLAUDE.md` as a `CLAUDE.md` of its own for as long as it has the role. If the role moves while it works on a wake, that turn ends there and the new session gets the messages.
 
-The pane (`/tsukumo` or ☰) has a header with each account and its state, then (with a Slack account) **In your Slack message box** (each draft just placed: press it to open Slack there, ✕ to take the notice off; it also goes when you post there; nothing happens to the draft), **Drafts** (drafts not in Slack yet, one collapsed row each: "Draft in #channel · blocked: you have a draft open there", "not in Slack yet: retrying" or "not placed: <Slack's reason>"; stale ones marked; opening a row shows the text and why it was held; a failed one has Dismiss; placed drafts are yours and leave the list), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, at the platform's built-in default; Tier ▸), **Policy**, and a **Feed** of recent messages. Every row carries its platform's badge (`❖` Slack, `◈` Discord), and its text is read by that platform's markup rules (mentions, channels, emoji, links). Buttons count as you; the assistant's pane updates live.
+The pane (`/tsukumo` or ☰) has a header with each account and its state, then (with a Slack account) **In your Slack message box** (each draft just placed: press it to open Slack there, ✕ to take the notice off; it also goes when you post there; nothing happens to the draft), **Drafts** (drafts not in Slack yet, one collapsed row each: "Draft in #channel · blocked: you have a draft open there", "not in Slack yet: retrying" or "not placed: <Slack's reason>"; stale ones marked; opening a row shows the text and why it was held; a failed one has Dismiss; placed drafts are yours and leave the list), **Waiting for replies** (in every session: one row per reply marker with the session, where, its note and when it runs out, and Clear; reply markers never show in the card), **Inbox** (Wake again, Dismiss), **Ignored** (Deliver, at the platform's built-in default; Tier ▸), **Policy**, and a **Feed** of recent messages. Every row carries its platform's badge (`❖` Slack, `◈` Discord), and its text is read by that platform's markup rules (mentions, channels, emoji, links). Buttons count as you; the assistant's pane updates live.
 
 On your phone, drafts are in Slack itself, in each conversation's message box. Slack does not notify you about them.
 

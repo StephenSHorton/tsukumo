@@ -2,7 +2,7 @@
 // register.tsx checks the origin first and then runs the command.
 
 import { notPlaced } from './look'
-import type { ConversationKind, DraftView, Platform, PolicyRule, PolicyScope, RouterStatus, Tier } from '../types'
+import type { ConversationKind, DraftView, Platform, PolicyRule, PolicyScope, ReplyMarkerStatus, RouterStatus, Tier } from '../types'
 
 export type ScopeKind = 'sender' | 'conversation' | 'kind' | 'default'
 
@@ -17,6 +17,8 @@ export type Command =
   | { verb: 'policy-set'; scope: ScopeKind; target: string; tier: Tier | null }
   | { verb: 'drafts' }
   | { verb: 'drafts-dismiss'; id: string }
+  | { verb: 'markers' }
+  | { verb: 'markers-clear'; id: string }
   | { verb: 'set'; key: string; value: string | number | boolean }
   | { verb: 'setup' }
   | { verb: 'usage'; why?: string }
@@ -30,12 +32,14 @@ export const USAGE = [
   '/tsukumo policy <sender|conversation|kind|default> <target> <auto|draft|notify|ignore|clear>',
   '/tsukumo drafts                            Slack: drafts not in your message box yet (once there, a draft is yours)',
   '/tsukumo drafts dismiss <id>               Slack: take a failed draft (Slack refused it) off the list',
+  '/tsukumo markers                           replies sessions are waiting for (reply markers), as ids; names and notes are in the pane',
+  '/tsukumo markers clear <id>                stop one: later replies there go to the front desk only',
   '/tsukumo set <key> <value>                 catchupHours, draftStaleHours, slack.workingReaction, notifyToSelfDm, sdkPostsAsPerson',
   '/tsukumo setup                             how to connect Slack or Discord',
 ].join('\n')
 
 /** Drawn dim after `/tsukumo` in the typeahead: the API completes no subcommands, so this is how they are found. */
-export const ARGUMENT_HINT = '[status | assistant here|off | pause | resume | policy | drafts | set | setup]'
+export const ARGUMENT_HINT = '[status | assistant here|off | pause | resume | policy | drafts | markers | set | setup]'
 
 export const SETTING_KEYS: readonly string[] = ['catchupHours', 'draftStaleHours', 'slack.workingReaction', 'notifyToSelfDm', 'sdkPostsAsPerson']
 const TIERS: readonly Tier[] = ['auto', 'draft', 'notify', 'ignore']
@@ -130,6 +134,12 @@ export function parseCommand(args: string): Command {
       if (what.toLowerCase() === 'dismiss' && id && more.length === 0) return { verb: 'drafts-dismiss', id }
       return { verb: 'usage', why: 'Use /tsukumo drafts, or /tsukumo drafts dismiss <id> for a draft Slack refused.' }
     }
+    case 'markers': {
+      const [what, id, ...more] = rest
+      if (what === undefined) return { verb: 'markers' }
+      if (what.toLowerCase() === 'clear' && id && more.length === 0) return { verb: 'markers-clear', id }
+      return { verb: 'usage', why: 'Use /tsukumo markers, or /tsukumo markers clear <id>.' }
+    }
     case 'send':
     case 'discard':
       return { verb: 'usage', why: "Drafts are in your Slack message box: send, edit or delete them there. Tsukumo can't change one. A draft Slack refused: /tsukumo drafts dismiss <id>." }
@@ -222,4 +232,20 @@ export function draftsText(all: readonly DraftView[]): string {
       return `${d.id} · ${d.conversation.ref}${d.replyTo ? ` · answers ${d.replyTo.ref}` : ''}${where} · held: ${d.why}${d.stale ? ' · stale' : ''}\n  ${d.text.replace(/\n/g, '\n  ')}`
     })
     .join('\n')
+}
+
+/**
+ * `/tsukumo markers`: every session's reply markers as ids, since the model
+ * reads command output too (9.2). The owner's label, the conversation's name
+ * and another session's note stay in the pane; this session's own note is its own words.
+ */
+export function markersText(markers: readonly ReplyMarkerStatus[], sessionId: string, held: number): string {
+  if (markers.length === 0) return 'No session is waiting for a reply.'
+  const rows = markers.map(m => {
+    const isOwn = m.sessionId === sessionId
+    const where = [m.thread ? `thread ${m.thread}` : '', m.fromUser ? `from ${m.fromUser}` : ''].filter(Boolean).join(' · ') || 'a whole DM'
+    const flags = `${m.listening ? '' : ' · not listening'}${m.hintOnly ? ' · hint only' : ''}`
+    return `${m.id} · ${isOwn ? 'this session' : `session ${m.sessionId}`} · ${where} · until ${new Date(m.expiresAt).toISOString()}${flags}${isOwn ? `\n  ${m.note.replace(/\s+/g, ' ')}` : ''}`
+  })
+  return [...rows, ...(held > 0 ? [`${held} ${held === 1 ? 'message is' : 'messages are'} held for these sessions.`] : []), 'Names and notes: the pane (/tsukumo). Clear one: /tsukumo markers clear <id>.'].join('\n')
 }

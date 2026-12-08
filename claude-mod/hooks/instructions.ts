@@ -34,3 +34,14 @@ export function roleFile(path: string, text: string, tsukumoHome: string): Instr
 export function holdsFile(files: readonly InstructionFile[], file: InstructionFile): boolean {
   return files.some(f => samePlace(f.path, file.path) || f.content.trim() === file.content.trim())
 }
+
+/** The id of the plugin's own section of the system prompt (8.4 `prompt.compose`). */
+export const ONE_DOOR_ID = 'tsukumo:one-door'
+
+type Section = { id: string; text: string; scope: 'shared' | 'session' }
+
+/** The system prompt's sections with the one-door rule last, once. Fixed text, so the prompt cache holds. */
+export function withOneDoor<S extends Section>(sections: readonly S[], rule: string): Array<S | Section> {
+  if (sections.some(s => s.id === ONE_DOOR_ID)) return [...sections]
+  return [...sections, { id: ONE_DOOR_ID, text: `Tsukumo (the person's Slack and Discord): ${rule}`, scope: 'session' }]
+}

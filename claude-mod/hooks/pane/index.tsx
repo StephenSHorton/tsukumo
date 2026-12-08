@@ -1,5 +1,6 @@
 // The Tsukumo pane (design v2, 8.5): a header (each platform's mark, the
-// accounts, the assistant, warnings), then drafts (Slack only) and the inbox as
+// accounts, the assistant, warnings), then drafts (Slack only), the replies
+// sessions wait for, and the inbox as
 // compact rows. Drawn from plain data; register.tsx reads the state and hands
 // in the actions.
 
@@ -8,7 +9,9 @@ import { allUp } from '../health'
 import { SLACK } from '../look'
 import { type DraftsActions, type DraftsModel, draftsSection } from './drafts'
 import { type InboxActions, type InboxModel, inboxSection } from './inbox'
+import { type MarkersActions, markersSection } from './markers'
 import { noticesOf } from '../notices'
+import { markersOf } from '../replies'
 import { noticesSection, type NoticesActions } from './notices'
 import { downPlatforms, hasSlack, LOOK, platformMark, platformsOf } from './platform'
 import type { Ui } from './row'
@@ -23,7 +26,7 @@ export type PaneModel = DraftsModel &
     canOpen: boolean
   }
 
-export type PaneActions = InboxActions & DraftsActions & NoticesActions & { refresh: () => void }
+export type PaneActions = InboxActions & DraftsActions & NoticesActions & MarkersActions & { refresh: () => void }
 
 /** The accounts' state in one phrase, and whether all is fine. A down account is named with its platform. */
 export function accountsState(status: RouterStatus | null): { text: string; isUp: boolean } {
@@ -92,6 +95,7 @@ export function pane(ui: Ui, model: PaneModel, act: PaneActions) {
           {draftsSection(ui, model, act)}
         </Box>
       ) : null}
+      {markersSection(ui, { markers: markersOf(model.status), held: model.status?.heldForOwners ?? 0, now: model.now, sessionId: model.sessionId }, act)}
       {inboxSection(ui, model, act)}
     </Box>
   )

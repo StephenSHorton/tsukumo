@@ -6,6 +6,8 @@ import type { PersonPrompt, TurnOrigin } from '../types'
 
 /** Mirrors WAKE_MARKER_RE in src/ipc/protocol.ts (8.1): group 1 is the wake id. */
 export const WAKE_MARKER_RE = /\[tsukumo wake (w_[0-9A-HJKMNP-TV-Z]{26})\]/
+/** Mirrors REPLY_LINE_RE in src/ipc/protocol.ts (8.1): group 1 is the delivery id. It never matches WAKE_MARKER_RE. */
+export const REPLY_LINE_RE = /\[tsukumo reply (r_[0-9A-HJKMNP-TV-Z]{26})\]/
 /** The marker is on the prompt's first line; only this much is searched. */
 const MARKER_WINDOW = 300
 /** Person prompts kept while waiting for the turn they start. */
@@ -33,6 +35,16 @@ export function isTypedInput(kind: string): boolean {
 /** The wake id a turn's text carries on its first line, if any. */
 export function wakeIdIn(text: string): string | null {
   return WAKE_MARKER_RE.exec(text.slice(0, MARKER_WINDOW))?.[1] ?? null
+}
+
+/**
+ * The delivery id of an owner prompt (U21), if the text starts as one. Never
+ * when a wake marker is there too: that text takes the wake's path, which ends
+ * it anywhere but in the assistant (7.3).
+ */
+export function replyIdIn(text: string): string | null {
+  const head = text.slice(0, MARKER_WINDOW)
+  return WAKE_MARKER_RE.test(head) ? null : (REPLY_LINE_RE.exec(head)?.[1] ?? null)
 }
 
 /** The prompt list with one more typed prompt, newest last; it lives until the next turn starts (originAtStart). */

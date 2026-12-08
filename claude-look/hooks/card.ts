@@ -1,4 +1,5 @@
-// What a Tsukumo wake's box says, as plain data register.tsx paints.
+// What a Tsukumo wake's box says, as plain data register.tsx paints; an owner
+// prompt (a reply a session waited for) is read the same way.
 // No imports, so tests read it as it is.
 //
 // The tsukumo plugin submits a wake as one prompt (src/core/wake-prompt.ts).
@@ -48,6 +49,8 @@ export type WakeCard = {
   messages: WakeMessage[]
   /** Earlier messages sent along for context only. */
   context: number
+  /** An owner prompt (a reply a session was waiting for, design 8.1): one message, no tier; `wakeId` is its delivery id. */
+  isReply?: true
 }
 
 const HEADER = /^\[tsukumo wake (w_[0-9A-Z]{26})\] (.*)$/
@@ -119,6 +122,48 @@ export function readWake(text: string): WakeCard | null {
   }
 }
 
+const REPLY_HEADER = /^\[tsukumo reply (r_[0-9A-Z]{26})\] (.*)$/
+/** The builder's own closing words of an owner prompt's header, where a wake has its tier and count. */
+const REPLY_WORDS = 'a reply this session was waiting for'
+
+/** Where those words sit: the last such part followed only by the builder's own notes, so a name that reads the same cannot stand in. */
+function replyIndex(parts: string[]): number {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] === REPLY_WORDS && parts.slice(i + 1).every(p => NOTE.test(p))) return i
+  }
+  return -1
+}
+
+/** Reads an owner prompt back (a delivery to the session that waited for it); null for anything else. */
+export function readReply(text: string): WakeCard | null {
+  const nl = text.indexOf('\n')
+  const head = REPLY_HEADER.exec(nl < 0 ? text : text.slice(0, nl))
+  if (!head || !head[1] || head[2] === undefined) return null
+  const parts = head[2].split(' · ')
+  const at = replyIndex(parts)
+  if (at < 3) return null
+  const messages: WakeMessage[] = []
+  let context = 0
+  for (const m of text.matchAll(FENCE)) {
+    const attrs = attrsOf(m[1] ?? '')
+    if (attrs.role === 'context') context++
+    else messages.push({ from: oneLine(attrs.from ?? 'someone', 80), at: attrs.at ?? '', reason: attrs.reason ?? '', text: m[2] ?? '' })
+  }
+  // A delivery carries exactly one message: anything else means the fences were misread, so show the raw prompt.
+  if (messages.length !== 1) return null
+  return {
+    wakeId: head[1],
+    platform: parts[0] ?? '',
+    workspace: parts.slice(1, at - 1).join(' · '),
+    conversation: parts[at - 1] ?? '',
+    tier: '',
+    notes: parts.slice(at + 1),
+    messages,
+    context,
+    isReply: true,
+  }
+}
+
 export function oneLine(s: string, max: number): string {
   const flat = s.replace(/\s+/g, ' ').trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
@@ -139,7 +184,7 @@ export function collapsed(card: WakeCard): Collapsed {
   const first = card.messages[0]
   const said = first ? `${first.from}: ${oneLine(first.text.split('\n').find(l => l.trim()) ?? '', 90)}` : ''
   const count = n === 1 ? '' : `${n} messages · `
-  return { where: card.conversation, said, tail: `${count}${card.tier}` }
+  return { where: card.conversation, said, tail: card.isReply ? 'awaited reply' : `${count}${card.tier}` }
 }
 
 /** The box's key in the open list: the wake id, unique per wake. */
@@ -159,7 +204,7 @@ export function timeOf(at: string): string {
 
 /** The dim line under the messages when the box is open. */
 export function footer(card: WakeCard): string {
-  const bits = [`${card.workspace} · tier ${card.tier}`]
+  const bits = [card.isReply ? `${card.workspace} · ${REPLY_WORDS}` : `${card.workspace} · tier ${card.tier}`]
   if (card.context > 0) bits.push(`${card.context} earlier message${card.context === 1 ? '' : 's'} sent for context`)
   bits.push(...card.notes)
   return bits.join(' · ')

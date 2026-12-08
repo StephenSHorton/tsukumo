@@ -170,10 +170,10 @@ describe('header and framing (8.1)', () => {
   test('A19: every tool the prompt or the template names is one the mod registers', () => {
     const read = (path: string): string => readFileSync(join(import.meta.dir, '../..', path), 'utf8')
     const tools = new Set([...read('claude-mod/hooks/tools.ts').matchAll(/^    name: '(\w+)'/gm)].map((m) => m[1]!))
-    expect(tools.size).toBe(10)
+    expect(tools.size).toBe(13)
     const notTools = new Set([
       'reply_to', 'needs_approval', 'allow_duplicate', 'draft_not_placed', 'posted_by', 'from_id', 'queued_draft',
-      'awaited_by', 'awaited_note', 'awaited_maybe', 'awaited_reply',
+      'awaited_by', 'awaited_note', 'awaited_maybe', 'awaited_reply', 'from_user', 'wait_days',
     ])
     const named = (text: string): string[] =>
       [...text.matchAll(/(?:mcp__tsukumo__)?([a-z]+(?:_[a-z]+)+)/g)].map((m) => m[1]!).filter((n) => !notTools.has(n))
