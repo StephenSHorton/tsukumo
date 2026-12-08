@@ -8,7 +8,8 @@ export type Platform = 'slack' | 'discord'
 export type ConversationKind = 'channel' | 'private' | 'dm' | 'group_dm' | 'self_dm'
 /** The speak-for-me gate's answer for a message (15.1). */
 export type Tier = 'auto' | 'draft' | 'notify' | 'ignore'
-export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent'
+/** awaited_reply (U21): feed by classify's rules, but a live reply marker matches it (5.2 rule 11). */
+export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent' | 'awaited_reply'
 /** person = self typed it; agent = Tsukumo posted it; bot = another app; other = anyone else. */
 export type AuthorKind = 'person' | 'agent' | 'other' | 'bot'
 /** An adapter connection's state, as shown in status and the card. */

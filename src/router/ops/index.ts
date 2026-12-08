@@ -6,7 +6,9 @@ import { z } from 'zod'
 import { isValidId, parseRef, type RefKind } from '../../core/refs.ts'
 import { SETTING_DEFAULTS, type SettingKey } from '../../core/types.ts'
 import type { Engine } from '../../core/engine-api.ts'
-import { WAKE_ID_RE, type OpName, type OpRequest, type OpRequestOf, type OpResult } from '../../ipc/protocol.ts'
+import {
+  REPLY_ID_RE, REPLY_MARKER_ID_RE, WAKE_ID_RE, type OpName, type OpRequest, type OpRequestOf, type OpResult,
+} from '../../ipc/protocol.ts'
 
 /** Per-field caps (4.4: "text fields capped per op"). */
 export const TEXT_CAPS = {
@@ -32,6 +34,10 @@ const note = z.string().max(TEXT_CAPS.note)
 export function isAbsPath(p: string, platform: NodeJS.Platform = process.platform): boolean {
   return platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/')
 }
+
+/** A reply marker's life in days (7.8). The engine checks the range again. */
+const waitDays = z.number().min(1).max(14)
+const markerId = z.string().regex(REPLY_MARKER_ID_RE, 'invalid reply marker id')
 
 const absPath = z.string().min(1).max(TEXT_CAPS.path).refine((p) => isAbsPath(p), 'must be an absolute path')
 
@@ -99,6 +105,7 @@ export const OP_SCHEMAS: OpSchemas = {
     platform, conversation: ref('conversation'), thread: ref('message').optional(), replyTo: ref('message').optional(),
     text: z.string().min(1).max(TEXT_CAPS.postText), files: z.array(absPath).max(TEXT_CAPS.files).optional(),
     needsApproval: z.boolean().optional(), reason: note.optional(), allowDuplicate: z.boolean().optional(),
+    waitDays: waitDays.optional(),
   }).refine((r) => parseRef(r.conversation)?.platform === r.platform, 'conversation is on another platform'),
   skip: op('skip', { ref: ref('message'), note: note.optional() }),
   defer: op('defer', { ref: ref('message'), minutes: z.number().int().min(1).max(720), note: note.optional() }),
@@ -120,6 +127,21 @@ export const OP_SCHEMAS: OpSchemas = {
   // zod infers `value: unknown` as optional; the refinement above rejects a missing value.
   }) as z.ZodType<OpRequestOf<'set_setting'>, z.ZodTypeDef, unknown>,
   list_sessions: op('list_sessions', {}),
+  // U21 (7.8). Strict like every op: no field names a session, so the owner session is always the caller (`sessionId`, which the mod fills in).
+  await_reply: op('await_reply', {
+    platform, conversation: ref('conversation'), thread: ref('message').optional(), fromUser: short.optional(),
+    note: note.min(1), until: z.union([z.string().min(1).max(TEXT_CAPS.short), z.number().int().positive()]).optional(),
+    waitDays: waitDays.optional(),
+  }).refine((r) => parseRef(r.conversation)?.platform === r.platform, 'conversation is on another platform')
+    .refine((r) => r.fromUser === undefined || isValidId(r.platform, 'user', r.fromUser), 'invalid from_user')
+    .refine((r) => r.until === undefined || r.waitDays === undefined, 'give until or wait_days, not both'),
+  list_markers: op('list_markers', {}),
+  clear_marker: op('clear_marker', { id: markerId }),
+  dismiss_marker: op('dismiss_marker', { id: markerId }),
+  ack_reply: op('ack_reply', {
+    deliveryId: z.string().regex(REPLY_ID_RE, 'invalid delivery id'),
+    state: z.enum(['started', 'completed', 'dropped']), turnId: short.optional(),
+  }),
   ack_wake: op('ack_wake', {
     wakeId: z.string().regex(WAKE_ID_RE, 'invalid wake id'),
     state: z.enum(['started', 'completed', 'dropped', 'appended']), turnId: short.optional(),

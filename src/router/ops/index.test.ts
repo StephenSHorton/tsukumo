@@ -7,6 +7,8 @@ const SID = 'sess-0001'
 const CONV = 'slack:T0123ABCD/D0456EFGH'
 const MSG = 'slack:T0123ABCD/D0456EFGH/1700000000.000100'
 const WAKE = 'w_0123456789ABCDEFGHJKMNPQRS'
+const MARKER = 'm_0123456789ABCDEFGHJKMNPQRS'
+const DELIVERY = 'r_0123456789ABCDEFGHJKMNPQRS'
 /** An absolute path on the running platform (W3, abs-path.test.ts). */
 const CWD = process.platform === 'win32' ? 'C:\\home\\x\\assistant' : '/home/x/assistant'
 
@@ -32,6 +34,11 @@ const SAMPLES: OpRequest[] = [
   { op: 'get_policy', sessionId: SID },
   { op: 'set_setting', sessionId: SID, person: { secret: 's', via: 'command' }, key: 'catchupHours', value: 12 },
   { op: 'list_sessions', sessionId: SID },
+  { op: 'await_reply', sessionId: SID, platform: 'slack', conversation: CONV, thread: MSG, fromUser: 'U0789XYZ', note: 'waiting for the OK', waitDays: 2 },
+  { op: 'list_markers', sessionId: SID },
+  { op: 'clear_marker', sessionId: SID, id: MARKER },
+  { op: 'dismiss_marker', sessionId: SID, person: { secret: 's', via: 'pane' }, id: MARKER },
+  { op: 'ack_reply', sessionId: SID, deliveryId: DELIVERY, state: 'started', turnId: 'turn-1' },
   { op: 'ack_wake', sessionId: SID, wakeId: WAKE, state: 'started', turnId: 'turn-1' },
   { op: 'turn_downgrade', sessionId: SID, wakeId: WAKE, why: 'peer text' },
   { op: 'assistant_ready', sessionId: SID },
@@ -70,6 +77,41 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ ...base, text: 'x'.repeat(TEXT_CAPS.postText + 1) }).ok).toBe(false)
     expect(parseOpRequest({ ...base, text: '' }).ok).toBe(false)
     expect(parseOpRequest({ ...base, files: ['relative/path'] }).ok).toBe(false)
+  })
+
+  test('RM30: no reply marker op takes a session from its arguments; the owner session is the caller', () => {
+    const wait = { op: 'await_reply', sessionId: SID, platform: 'slack', conversation: CONV, note: 'n' }
+    for (const extra of [{ session: 'sess-other' }, { owner: 'sess-other' }, { session_id: 'sess-other' }, { forSession: 'sess-other' }]) {
+      expect(parseOpRequest({ ...wait, ...extra }).ok).toBe(false)
+      expect(parseOpRequest({ op: 'clear_marker', sessionId: SID, id: MARKER, ...extra }).ok).toBe(false)
+      expect(parseOpRequest({ op: 'send_as_me', sessionId: SID, platform: 'slack', conversation: CONV, text: 'hi', ...extra }).ok).toBe(false)
+    }
+    expect(parseOpRequest(wait).ok).toBe(true)
+  })
+
+  test('await_reply and wait_days: ids only, a note, one way to say how long, 1 to 14 days (7.8)', () => {
+    const wait = { op: 'await_reply', sessionId: SID, platform: 'slack', conversation: CONV, note: 'n' }
+    expect(parseOpRequest({ ...wait, until: '2026-12-10T09:00:00Z' }).ok).toBe(true)
+    expect(parseOpRequest({ ...wait, until: 1_800_000_000_000 }).ok).toBe(true)
+    expect(parseOpRequest({ ...wait, until: '2026-12-10T09:00:00Z', waitDays: 2 }).ok).toBe(false)
+    expect(parseOpRequest({ ...wait, note: '' }).ok).toBe(false)
+    expect(parseOpRequest({ ...wait, platform: 'discord' }).ok).toBe(false)
+    expect(parseOpRequest({ ...wait, fromUser: 'alice smith' }).ok).toBe(false)
+    expect(parseOpRequest({ ...wait, thread: CONV }).ok).toBe(false)
+    const send = { op: 'send_as_me', sessionId: SID, platform: 'slack', conversation: CONV, text: 'hi' }
+    for (const waitDays of [0, 15, '3']) {
+      expect(parseOpRequest({ ...wait, waitDays }).ok).toBe(false)
+      expect(parseOpRequest({ ...send, waitDays }).ok).toBe(false)
+    }
+    expect(parseOpRequest({ ...send, waitDays: 14 }).ok).toBe(true)
+  })
+
+  test('reply marker and delivery ids are checked', () => {
+    expect(parseOpRequest({ op: 'clear_marker', sessionId: SID, id: 'm_short' }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'clear_marker', sessionId: SID, id: DELIVERY }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'dismiss_marker', sessionId: SID, person: { secret: 's', via: 'pane' }, id: WAKE }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'ack_reply', sessionId: SID, deliveryId: WAKE, state: 'started' }).ok).toBe(false)
+    expect(parseOpRequest({ op: 'ack_reply', sessionId: SID, deliveryId: DELIVERY, state: 'appended' }).ok).toBe(false)
   })
 
   test('wake ids and turn origins are checked', () => {

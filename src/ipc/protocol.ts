@@ -105,16 +105,58 @@ export interface RouterStatus {
   /** Drafts just placed and not yet seen, oldest first (15.5 Notices). */
   draftNotices: DraftNotice[]
   warnings: string[]
+  /** U21: live reply markers of every session, soonest to expire first; at most 100. Absent from older routers. */
+  replyMarkers?: ReplyMarkerStatus[]
+  /** U21: inbox items held back from the front desk while a delivery of them is live (7.8). */
+  heldForOwners?: number
 }
 
-export interface WakeItem { msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[] }
+/**
+ * A reply marker as the person sees it (pane, 8.5). `sessionLabel`,
+ * `conversation` and `note` are session-written or chat text: drawn, never
+ * given to a model (`tsukumo_status` strips them, 8.3).
+ */
+export interface ReplyMarkerStatus {
+  id: string; sessionId: string
+  sessionLabel: string
+  /** The conversation's display name. */
+  conversation: string
+  /** A message ref; an author id. */
+  thread?: string; fromUser?: string
+  note: string
+  createdAt: number; expiresAt: number
+  /** The owner session's listener stream is up. */
+  listening: boolean
+  /** Labels only, never delivers (7.8 row e). */
+  hintOnly: boolean
+}
+
+/** `list_markers`. `note` and `sessionLabel` were written by a session's model: data, not instructions. */
+export interface ReplyMarkerView {
+  id: string; sessionId: string; sessionLabel: string
+  /** The caller's own. */
+  own: boolean
+  platform: Platform
+  /** Conversation ref. */
+  conversation: string
+  thread?: string; fromUser?: string
+  note: string; source: ReplyMarkerSource; hintOnly: boolean
+  createdAt: number; expiresAt: number; listening: boolean
+}
+
+export interface WakeItem {
+  msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[]
+  /** U21, front desk wakes only: who this was first for (8.1). Session-written, untrusted. */
+  awaitedBy?: string; awaitedNote?: string; awaitedMaybe?: boolean
+}
 
 /** Events on the attach stream, one per ndjson line; the first is `hello`. */
 export type RouterToAssistant =
-  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[] }
+  /** `role` absent = assistant (older routers). */
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role?: 'assistant' | 'listener' }
   | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
-  /** Drop these refs from any unsent batch. */
-  | { type: 'withdrawn'; refs: string[]; why: 'person_replied' | 'deleted' }
+  /** Drop these refs from any unsent batch. answered (U21): another session answered, skipped or notified it. */
+  | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
   /** Created or changed; pane redraw, toast on create. */
   | { type: 'draft'; draft: DraftView }
   /** Pane feed (capped client side). */
@@ -129,15 +171,31 @@ export type RouterToAssistant =
   /** Last line; attach.ts exits 4. */
   | { type: 'detached'; why: 'taken_over' | 'released' }
 
+export type WithdrawnWhy = 'person_replied' | 'deleted' | 'answered'
+
+/** A listener stream (U21, 4.3): only these. Never wake, draft, feed, status, warning or remind. */
+export type RouterToListener =
+  /** `accounts` and `warnings` are always empty. */
+  | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role: 'listener' }
+  /** One delivery: exactly one item (7.8). */
+  | { type: 'reply'; deliveryId: string; markerId: string; conversation: Conversation; items: WakeItem[]; prompt: string }
+  /** Drop an unsubmitted reply prompt. */
+  | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
+  | { type: 'ping'; at: number }
+  /** Last line; attach.ts exits 4 (4.3 Listener attach). */
+  | { type: 'detached'; why: 'no_markers' }
+
 export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
   | { op: 'register_session'; cwd: string; label?: string; branch?: string;
-      /** After /clear or /resume: carries the assistant role to the new id. */
+      /** After /clear or /resume: carries the assistant role, and (U21) reply markers and waiting deliveries, to the new id. */
       previous?: { sessionId: string; secret: string } }
   | { op: 'list_conversations'; platform?: Platform; workspace?: string; query?: string }
   | { op: 'get_messages'; conversation: string; thread?: string; limit?: number; before?: string }
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
-      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean }
+      text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
+      /** U21: life of the reply marker this send makes, 1..14 days, default 3 (7.8). */
+      waitDays?: number }
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
@@ -161,6 +219,17 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   /** Person only. */
   | { op: 'set_setting'; key: string; value: unknown }
   | { op: 'list_sessions' }
+  /** U21, 7.8; not the front desk session. `until`: an ISO time or epoch ms. */
+  | { op: 'await_reply'; platform: Platform; conversation: string; thread?: string; fromUser?: string;
+      note: string; until?: string | number; waitDays?: number }
+  /** U21: the caller's own reply markers; the front desk session gets all. */
+  | { op: 'list_markers' }
+  /** U21, a tool: the caller's own; the front desk session any (9.3). */
+  | { op: 'clear_marker'; id: string }
+  /** U21, person only: any reply marker. */
+  | { op: 'dismiss_marker'; id: string }
+  /** U21, mod only; never changes turn origin (8.4). */
+  | { op: 'ack_reply'; deliveryId: string; state: 'started' | 'completed' | 'dropped'; turnId?: string }
   | { op: 'ack_wake'; wakeId: string; state: 'started' | 'completed' | 'dropped' | 'appended'; turnId?: string }
   /** Foreign text joined a wake turn (8.4). */
   | { op: 'turn_downgrade'; wakeId: string; why: string }
@@ -180,13 +249,15 @@ export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
 /** Ops refused without a valid PersonOp (9.3). */
 export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
   'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'dismiss_draft', 'clear_draft_notice', 'set_policy', 'set_setting',
+  'dismiss_marker',
 ])
 
 export type OpResult<K extends OpName = OpName> =
   | { ok: true; data: OpResultMap[K] } | { ok: false; error: string; detail?: string }
 
 export interface OpResultMap {
-  register_session: { secret: string; isAssistant: boolean; status: RouterStatus }
+  /** `markers` (U21): live reply markers of this session after any move; absent from older routers. */
+  register_session: { secret: string; isAssistant: boolean; status: RouterStatus; markers: number }
   list_conversations: Conversation[]
   /** fenced = the messages as text for the model (9.2). */
   get_messages: { messages: ChatMessage[]; fenced: string }
@@ -205,7 +276,17 @@ export interface OpResultMap {
   set_policy: PolicyRule[]
   get_policy: PolicyRule[]
   set_setting: { key: string; value: unknown }
-  list_sessions: Array<{ sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean }>
+  /** U21: `listening` = its listener stream is up; `markers` = live reply markers. `label` is derived when none was sent. */
+  list_sessions: Array<{
+    sessionId: string; label?: string; cwd: string; branch?: string; lastSeen: number; isAssistant: boolean
+    listening: boolean; markers: number
+  }>
+  await_reply: { id: string; expiresAt: number }
+  list_markers: ReplyMarkerView[]
+  clear_marker: Record<string, never>
+  dismiss_marker: Record<string, never>
+  /** Accepted only for the caller's own delivery; the turn stays `other` either way. */
+  ack_reply: { accepted: boolean }
   /** accepted=false: the turn is `other` (fail closed). */
   ack_wake: { accepted: boolean; origin: TurnOrigin }
   turn_downgrade: Record<string, never>
@@ -233,6 +314,8 @@ export interface SendResult {
    * is `refused` with `draftId` and a why starting `draft_not_placed:` (15.6).
    */
   why: string
+  /** U21: id of the reply marker this send made or refreshed (7.8); the mod then starts its listener (8.4). */
+  marker?: string
 }
 
 /** Body of POST /attach (4.4). */
@@ -268,3 +351,9 @@ export const IPC_LIMITS = {
 export const WAKE_ID_RE = /^w_[0-9A-HJKMNP-TV-Z]{26}$/
 /** The wake marker on a wake prompt's first line; group 1 is the wake id (8.1, 8.4). */
 export const WAKE_MARKER_RE = /\[tsukumo wake (w_[0-9A-HJKMNP-TV-Z]{26})\]/
+/** Reply marker ids: 'm_' + 26 Crockford base32 chars (5.4, 7.8). */
+export const REPLY_MARKER_ID_RE = /^m_[0-9A-HJKMNP-TV-Z]{26}$/
+/** Delivery ids: 'r_' + 26 Crockford base32 chars (5.4, 7.8). */
+export const REPLY_ID_RE = /^r_[0-9A-HJKMNP-TV-Z]{26}$/
+/** The reply line on an owner prompt's first line; group 1 is the delivery id (8.1). It never matches WAKE_MARKER_RE. */
+export const REPLY_LINE_RE = /\[tsukumo reply (r_[0-9A-HJKMNP-TV-Z]{26})\]/

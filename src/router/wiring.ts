@@ -312,6 +312,10 @@ function engineAfterLoad(build: () => Promise<Engine>): Engine {
     detach(sessionId, why) {
       core?.detach(sessionId, why)
     },
+    listen(sessionId, sink) {
+      if (!core) throw new Error('engine not started')
+      return core.listen(sessionId, sink)
+    },
   }
 }
 

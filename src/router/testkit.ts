@@ -66,6 +66,10 @@ export function fakeEngine(): FakeEngine {
     detach(sessionId, why) {
       engine.detaches.push({ sessionId, why })
     },
+    // The listener registry is the next stage's: this fake only satisfies the seam.
+    listen() {
+      return () => {}
+    },
     emit(sessionId, e) {
       engine.sinks.get(sessionId)?.(e)
     },

@@ -1,7 +1,7 @@
 // The one seam between the core (WP3b implements it) and the router (WP5 calls
 // it), design v2 section 5.3.
 
-import type { OpName, OpRequestOf, OpResult, RouterToAssistant } from '../ipc/protocol.ts'
+import type { OpName, OpRequestOf, OpResult, RouterToAssistant, RouterToListener } from '../ipc/protocol.ts'
 import type { NormalizedEvent } from './types.ts'
 
 export type DetachReason = 'stream_closed' | 'heartbeat' | 'taken_over' | 'released'
@@ -17,4 +17,11 @@ export interface Engine {
   /** Connects the assistant's attach stream. Returns the function that detaches it as `stream_closed`. */
   attach(sessionId: string, sink: (e: RouterToAssistant) => void): () => void
   detach(sessionId: string, why: DetachReason): void
+  /**
+   * Connects a session's listener stream (U21, 4.3): the replies it waits for
+   * arrive on it. Gives no role. A newer stream of the same session replaces
+   * the older. Throws `front_desk` for the session that holds the assistant
+   * role. Returns the function that ends this stream.
+   */
+  listen(sessionId: string, sink: (e: RouterToListener) => void): () => void
 }

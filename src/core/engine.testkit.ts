@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FakeAdapter } from '../adapters/fake.ts'
-import type { OpName, OpRequestOf, OpResult, OpResultMap, RouterToAssistant, TurnOrigin } from '../ipc/protocol.ts'
+import type { OpName, OpRequestOf, OpResult, OpResultMap, RouterToAssistant, RouterToListener, TurnOrigin } from '../ipc/protocol.ts'
 import { openRepo } from '../store/repo.ts'
 import type { Repo } from '../store/repo-api.ts'
 import { createEngine, type CoreEngine } from './engine.ts'
@@ -23,6 +23,9 @@ export const SELF_DM = `${WS}/D0111AAAA`
 /** Message n's epoch second; the clock starts after all of them. */
 const BASE_SEC = 1_700_000_000
 export const T0 = (BASE_SEC + 10_000) * 1000
+
+/** The number of the message sent at clock time `t` (whole seconds): one newer than anything made at or before `t` has a higher number. */
+export const numberAt = (t: number): number => Math.ceil(t / 1000) - BASE_SEC
 
 export const ts = (n: number): string => `${BASE_SEC + n}.000100`
 export const ref = (conv: string, n: number): string => `${conv}/${ts(n)}`
@@ -49,6 +52,14 @@ export function msg(c: string, n: number, over: Partial<ChatMessage> & { threadN
 
 export const fromSelf = { authorId: SELF, authorName: 'Me', fromSelf: true } as const
 
+/** One session's listener stream (U21): its own events, apart from the assistant's. */
+export interface Listening {
+  events: RouterToListener[]
+  replies(): Extract<RouterToListener, { type: 'reply' }>[]
+  /** Ends the stream, as its attach child going away does. */
+  end(): void
+}
+
 export interface Harness {
   dir: string
   repo: Repo
@@ -63,6 +74,8 @@ export interface Harness {
   timer: { fn: () => void; at: number } | null
   start(): Promise<void>
   attach(sessionId?: string): () => void
+  /** Connects `sessionId`'s listener stream and waits for what was waiting for it. */
+  listen(sessionId: string): Promise<Listening>
   register(sessionId: string): Promise<void>
   live(m: ChatMessage): Promise<void>
   op<K extends OpName>(req: OpRequestOf<K>): Promise<OpResult<K>>
@@ -116,6 +129,15 @@ export function harness(opts: {
     },
     attach(sessionId = ASSISTANT) {
       return h.engine.attach(sessionId, (e) => void events.push(e))
+    },
+    async listen(sessionId) {
+      const heard: RouterToListener[] = []
+      const end = h.engine.listen(sessionId, (e) => void heard.push(e))
+      await h.engine.idle()
+      return {
+        events: heard, end,
+        replies: () => heard.filter((e): e is Extract<RouterToListener, { type: 'reply' }> => e.type === 'reply'),
+      }
     },
     async register(sessionId) {
       await h.data({ op: 'register_session', sessionId, cwd: '/tmp/x' })

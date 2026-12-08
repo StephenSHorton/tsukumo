@@ -90,6 +90,8 @@ export interface DraftIO {
   warn(text: string): void
   /** Takes a status warning back. */
   unwarn(text: string): void
+  /** A draft ended withdrawn or failed: the reply marker made with it goes (7.8 row d). */
+  gone(draftId: string): void
 }
 
 const inThread = (m: { ref: string; thread?: string }): boolean => m.thread !== undefined && m.thread !== m.ref
@@ -406,7 +408,10 @@ export class DraftDesk {
 
   /** A draft ends (pending, or failed and dismissed); null when it moved meanwhile. */
   private end(d: DraftRow, state: Exclude<DraftState, 'pending'>, fields: DraftFields): DraftRow | null {
-    return this.io.repo.drafts.cas(d.id, d.state, d.updatedAt, state, { nextAttemptAt: null, ...fields }) ? this.get(d.id) : null
+    if (!this.io.repo.drafts.cas(d.id, d.state, d.updatedAt, state, { nextAttemptAt: null, ...fields })) return null
+    // A placed draft is the person's and keeps its reply marker: they may still send it (U12).
+    if (state !== 'placed') this.io.gone(d.id)
+    return this.get(d.id)
   }
 
   /** Changes delivery fields of a pending draft; null when it moved meanwhile. */
