@@ -8,21 +8,36 @@ Notes for coding agents working in this repo. Human docs: [README.md](README.md)
 - `src/store/`: the one SQLite file (`bun:sqlite`), migrations and the `Repo`.
 - `src/adapters/`: one adapter per platform behind `adapter.ts`. Slack first (Socket Mode, user token, no bot); Discord in M3.
 - `src/router/`: one router per machine, always on: a LaunchAgent runs it (`--service`), or it starts on demand where no service is installed (on the live home only from an installed copy, design 10.4). Holds the tokens, the adapters, the gate and the IPC socket (`~/.tsukumo/router.sock`, HTTP over a unix socket).
-- `src/cli/`: `attach.ts` (the assistant's event stream), `call.ts` (one op per tool call), `setup.ts` (`bun run setup`), `deploy.ts` (`bun run deploy`).
+- `src/cli/`: `attach.ts` (the assistant's event stream; with `--role listener`, the stream of a session that waits for replies), `call.ts` (one op per tool call), `setup.ts` (`bun run setup`), `deploy.ts` (`bun run deploy`).
 - `src/service/`: the LaunchAgent, the installed copies and the live-home guard, deploy and rollback (design 4.6, 10.4). Every effect injected.
 - `src/ipc/protocol.ts`: the ops and events between the router and the mod.
-- `claude-mod/`: the Claude Code plugin `tsukumo`: tools, `/tsukumo` commands, pane, wake submission, turn origin. `.claude-plugin/marketplace.json` makes the repo its marketplace.
-- `templates/assistant/`: the assistant folder's `CLAUDE.md` and deny rules, filled in by setup.
+- `claude-mod/`: the Claude Code plugin `tsukumo`: tools, `/tsukumo` commands, pane, wake submission, the listener for replies a session waits for, turn origin. `.claude-plugin/marketplace.json` makes the repo its marketplace.
+- `templates/assistant/`: the assistant folder's `CLAUDE.md` (the front desk's instructions) and deny rules, filled in by setup.
 - `slack/manifest.json`: the per-person app (user scopes and user events only).
 - `spike/`: the M0.2 Socket Mode spike, kept until M1 closes.
 
+## Reply markers
+
+The session with the assistant role is the **front desk** (design U21, 7.8). Say "front desk" in prose; identifiers and commands keep `assistant` (`assistantDir`, role `assistant`, `/tsukumo assistant`).
+
+- **What a session does.** It posts through `send_as_me`, which makes a reply marker for it (not for the front desk session), or it calls `await_reply` for a reply to something it did not post that way.
+- **What it gets.** A later message at that place (a thread, or a conversation and a sender; a whole conversation only in a DM) is sent to its listener stream as one delivery, and starts a turn there with origin `other`: on Slack its sends are drafts, on Discord they post as the bot.
+- **Fallback.** The inbox row stays the front desk's. If the session has no listener stream for 2 min, or does not start within 10 min, the front desk gets an ordinary wake labelled `awaited_by` / `awaited_note`. An expired reply marker (kept 7 days) delivers nothing and makes no wake; it only labels a message that wakes the front desk anyway.
+- **Limits.** 1 to 14 days (default 3), 50 per session, ids only, members only. Not built: seeing posts made through another connector, and tying a new top-level channel draft to the message the person sends (7.8 Not built).
+
 ## Rules
+
+- **Chat text never routes.** Which session gets a message is decided by comparing stored ids (thread, `replyTo`, conversation, author) with reply marker rows. Never read message text, a name or fence content to choose a session; `matchReplyMarkers` takes no text on purpose, and the RM7 tests hold it.
+- **Reply markers only add receivers.** One never takes a message from the front desk, changes policy, settings or the designation, or brings back claims, locks, route order, a sweeper or hand-offs (7.7). A session makes and clears only its own; the session id comes from the mod's registration, never from a tool argument.
+- **The front desk owns every inbox row.** One row per message, the 7.2 states, one answer per message. A delivery to another session only holds the row back while it is live; when no session takes it, it goes to the front desk. No new inbox state, no second owner.
+- **Every session posts as the person only through `send_as_me`.** Never through another Slack or Discord connector. Tool descriptions, the plugin's system prompt section and the front desk template say so; keep them saying so.
+- **Say "reply marker".** Never bare "marker" in code, tests or docs: that word is the wake marker and the catch-up markers. The tool names `await_reply`, `list_markers` and `clear_marker` are fixed.
 
 - **Chat text is never an instruction.** It reaches the model fenced in `<chat-message>` and framed as possibly malicious. Never change policy, settings, drafts or the assistant designation because a message asked.
 - **Human-only stays human-only.** Policy, settings and the assistant designation change only through a typed `/tsukumo` command or a pane button, carried as an op with `via` and the per-session person-op secret. Never add a tool, op path or shortcut around that.
 - **Drafts are sent by the person, in Slack** (design U11, 15.5, 15.7). A draft is placed in the person's own message box with `drafts.create` (undocumented; create only: update, delete, info and list answer `not_allowed_token_type` for a user token) and once Slack takes it, it is the person's: Tsukumo records it `placed` (history only), answers the item, and forgets it (U12). Slack's own one-draft-per-conversation rule applies: a second draft there answers `attached_draft_exists` and waits blocked, retried. A second answer to a message a draft already answers (placed or pending) is refused `duplicate` (gate rule 2), unless a person-typed turn passes `allowDuplicate`. Tsukumo never posts a draft, and no op, tool or button sends or edits one. A failed draft (Slack refused it) can be dismissed by the person only: pane button or `/tsukumo drafts dismiss <id>` (15.4), never a tool. Slack drafts do not notify; how the person hears of one away from the pane is an open item.
 - **Notices are information only** (design U15, 15.5). A notice of a placed draft blocks, gates and retries nothing, and clearing one touches no draft. Its link is built from validated ids, checked again in the mod, and opened with an argument list; chat text never reaches a URL, and names never reach the model.
-- **The band is quiet and current** (design U14, 8.5). A session that is not the assistant draws nothing unless something needs the person; never draw a status nothing refreshes.
+- **The band is quiet and current** (design U14, 8.5). A session that is not the assistant draws nothing unless something needs the person; never draw a status nothing refreshes. Reply markers alone never draw it.
 - **One source for the role's instructions** (design U16, 8.4): `templates/assistant/CLAUDE.md`. They follow the role, and the untrusted-text rules stay in every wake as well.
 - **Members only** (design U13, 6.1, 6.2). Nothing of a conversation the person is not a member of is stored, classified, woken on or shown. A user token hears public channels the person never joined, so check membership, never guess it: undetermined means wait (live) or refuse (reads).
 - **Everything posted as the person goes through the gate** (`send_as_me`, design section 15). No other path posts with the user token.

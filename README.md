@@ -14,10 +14,10 @@ Nothing to host. It runs on your machine (macOS or Windows), keeps its state in 
 
 ## How it works, in plain words
 
-- **One assistant.** You start one Claude Code session in `~/.tsukumo/assistant`. Every message that needs you goes there.
+- **One front desk.** You start one Claude Code session in `~/.tsukumo/assistant`: your chat assistant, the front desk. Every message that needs you goes there, unless another session is waiting for it (see [Reply markers](#reply-markers)).
 - **It wakes on you, not on a bot.** DMs to you, @mentions of you, and replies in threads you're in. Plain channel chatter is not a wake.
 - **It answers as you on Slack, as your bot on Discord.** Slack replies are posted from your own account, shown as sent through your app, "<Your name>'s AI". Discord replies are posted by your bot, visibly a bot, never from your own Discord account.
-- **Your other sessions can help.** The assistant can ask any other Claude Code session on your machine ("you own that PR, what's its status?") and use the answer.
+- **Your other sessions can help.** The front desk can ask any other Claude Code session on your machine ("you own that PR, what's its status?") and use the answer. A session that sent a message itself is woken with the reply to it.
 - **You stay in charge.** On Slack a draft goes straight into your own message box for that conversation, as if you had typed it. You edit it if you like and press Send, from any device; or write something else. Tsukumo never sends a draft for you. Discord has no drafts: there the assistant flags anything that needs your say instead of answering it.
 
 ## The speak-for-me gate
@@ -52,6 +52,18 @@ On Slack, even in `auto`, anything that commits you becomes a draft: dates and d
 - Slack does not notify you about a new draft. The assistant session shows a notification when one is placed, and its band keeps a link to the conversation until you open it, dismiss it or post there; the Claude Code pane lists the ones not in Slack yet; one Slack refused stays there until you press Dismiss (or type `/tsukumo drafts dismiss <id>`); a phone signal is an open item.
 - Drafts use `drafts.create`, a Slack method that is not in Slack's public API docs. Slack could change or remove it; if it stops working, drafts fail with Slack's error, shown in `/tsukumo status` and to the assistant, and nothing is posted.
 
+## Reply markers
+
+The front desk is not the only session that can be woken. A session doing its own work can wait for a reply, and gets that reply itself.
+
+- **What a session does.** It posts through `send_as_me`, which leaves a **reply marker** for it at that thread (in a DM: at that conversation and person). To wait for a reply to something it did not post that way, it calls `await_reply` with a thread, a person or a whole DM, and a one-line note of what it is waiting for.
+- **What it gets.** The next message there from someone else starts a turn in that session, with its own note on top and the message fenced as untrusted, one message per turn. On Slack what it answers becomes a draft in your message box; on Discord it is posted as your bot. The front desk gets no wake for that message.
+- **Fallback.** The front desk still owns every message. If the session is closed (2 minutes) or does not start on the reply within 10 minutes, the front desk is woken with the message, labelled with the session it was for and that session's note, and passes it on or handles it. A message nobody waits for goes to the front desk as before, if it is one that wakes it; for 7 days after a reply marker has run out, such a message carries the same label.
+- **Limits.** A reply marker lasts 3 days unless the session asks for 1 to 14; a session holds at most 50. Which session gets a message is decided from stored ids (thread, conversation, sender), never from what the message says. Your rules still apply: `ignore` means no wake for anyone. Tsukumo only knows of posts made through it, and a draft of a new top-level channel post cannot be tied to the message you later send, so replies under that one reach the front desk (marked as possibly for that session).
+- **You can see and stop them.** The pane lists them under **Waiting for replies**, each with Clear; `/tsukumo markers` and `/tsukumo markers clear <id>` do the same from the prompt.
+
+**Every session posts as you only through `send_as_me`**, never through another Slack or Discord connector: Tsukumo cannot see or gate such a post, and no reply to it comes back to the session. Sessions are told this; nothing enforces it.
+
 ## Setup
 
 You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.1.332 or later, and a Slack workspace where you can create an app, or a Discord server where you can add a bot (or both). On Windows, see [Windows](#windows) for what differs.
@@ -77,7 +89,7 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    claude plugin install tsukumo@tsukumo
    ```
    It loads in place, so new sessions get each later deploy with nothing more to run.
-5. **Start the assistant.**
+5. **Start the assistant** (the front desk).
    ```sh
    cd ~/.tsukumo/assistant && claude
    ```
@@ -126,7 +138,7 @@ Tsukumo runs on Windows the same way, with these differences:
 - **One file.** State is one SQLite file, `~/.tsukumo/state.db`, with a few backups in `~/.tsukumo/backups`, made before an update changes its format. Tokens are in the Keychain or a private `.env` (mode 600; on Windows, a home only your account and SYSTEM can open), never in the checkout.
 - **Only the router holds tokens.** The assistant, your other sessions and the model never see them. The assistant folder ships with deny rules for the token file, the database and the router socket.
 - **Small scopes.** The Slack app asks for user scopes to read your conversations and post as you. No admin scopes, no bot user. The Discord bot asks only for the permissions listed above. Tsukumo only ever edits or deletes its own posts.
-- **Chat text is untrusted.** Every message reaches the model fenced and labelled as possibly malicious.
+- **Chat text is untrusted.** Every message reaches the model fenced and labelled as possibly malicious. That holds for a reply delivered to a working session too; such a session has your full tools and not the assistant folder's deny rules, which is why its Slack answers are always drafts.
 
 ## Why one app per person
 

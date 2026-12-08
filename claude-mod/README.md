@@ -1,6 +1,6 @@
 # tsukumo (Claude Code plugin)
 
-The Claude Code side of Tsukumo. It loads in every session. In your **assistant** session it receives wakes from the router (Slack and Discord), submits them as turns, and lists the inbox and Slack drafts in a pane. In every other session it adds the read and post tools, which go through the same speak-for-me gate.
+The Claude Code side of Tsukumo. It loads in every session. In your **assistant** session, the front desk, it receives wakes from the router (Slack and Discord), submits them as turns, and lists the inbox and Slack drafts in a pane. In every other session it adds the read and post tools, which go through the same speak-for-me gate.
 
 ```
 Slack ───Socket Mode──►
@@ -38,17 +38,19 @@ Claude Code loads the plugin in place through the `current` link, so the plugin,
 
 ## The assistant
 
-Start it with `cd ~/.tsukumo/assistant && claude`, or a desktop Code tab in that folder. Any other session can become the assistant with `/tsukumo assistant here` (add `--take-over` if one is already attached). There is one assistant per machine; every wake goes to it.
+The assistant session is the front desk. Start it with `cd ~/.tsukumo/assistant && claude`, or a desktop Code tab in that folder. Any other session can become the assistant with `/tsukumo assistant here` (add `--take-over` if one is already attached). There is one assistant per machine; every wake goes to it.
 
 Wakes queue behind a running turn and never interrupt a turn you typed. Up to 5 messages from one conversation come in one wake. Each wake says its tier, and chat text arrives fenced as untrusted.
 
 ## Replies to a working session
 
-The assistant session is the front desk: every message is its to handle. A session that is not the front desk can also be woken, by a reply it waits for. When it sends with `send_as_me`, or calls `await_reply`, the router keeps a **reply marker** for it (3 days by default, 14 at most). A later message in that thread, or from that person in that DM, then starts a turn in that session, with the session's own note of what it was waiting for. The front desk gets the message only if that session does not take it within minutes (it is closed, busy for more than 10 minutes, or a Stop stands), labelled with the session and its note, so it can pass it on or handle it.
+The assistant session is the front desk: every message is its to handle. A session that is not the front desk can also be woken, by a reply it waits for. When it sends with `send_as_me`, or calls `await_reply`, the router keeps a **reply marker** for it (3 days by default, 14 at most). A later message in that thread, or from that person in that DM, then starts a turn in that session, with the session's own note of what it was waiting for. The front desk gets the message only if that session does not take it: it is closed (after 2 minutes), it does not start on the reply within 10 minutes, or the prompt could not be submitted there. The wake is then labelled with the session and its note, so the front desk can pass it on or handle it. For 7 days after a reply marker has run out, a message there that wakes the front desk anyway (a DM, a mention, a thread you are in) carries the same label; one that only the reply marker would have made a wake stays in the feed.
 
-Such a session runs one extra `attach.ts --role listener` child while it has reply markers, and none otherwise. It is not an assistant: it gets no wakes, no role instructions and no card. A turn started by a reply is never a wake turn: on Slack what it sends becomes a draft, on Discord it is posted as the bot. Which session a message goes to is decided from stored ids only, never from what the message says.
+Such a session runs one extra `attach.ts --role listener` child while it has reply markers, and none otherwise. It is not an assistant: it gets no wakes, no role instructions and no card. A turn started by a reply is never a wake turn: on Slack what it sends becomes a draft, on Discord it is posted as the bot. Which session a message goes to is decided from stored ids only, never from what the message says. In that turn the session may answer, skip or flag that one message, nothing else of the inbox.
 
-Every session is told to post as you only through `send_as_me`, never through another Slack or Discord connector: Tsukumo cannot see such a post, so no reply to it comes back. This is an instruction (the tool descriptions and one line in the system prompt); nothing enforces it.
+Limits: 1 to 14 days per reply marker, 50 per session, a whole conversation only in a DM, and none for the front desk session (it receives everything already). A draft of a new top-level channel post gets a hint only: replies under the post you then send reach the front desk, marked as possibly for that session.
+
+**Every session posts as you only through `send_as_me`**, never through another Slack or Discord connector: Tsukumo cannot see such a post, so no reply to it comes back. This is an instruction (the tool descriptions and one line in the system prompt); nothing enforces it.
 
 ## Commands
 
