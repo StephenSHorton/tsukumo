@@ -92,20 +92,29 @@ export class ReplyDesk {
     this.io.changed()
   }
 
-  /** Ends a session's stream with `detached` (4.3 Listener attach): it has nothing left to wait for, or it took the assistant role. */
-  release(sessionId: string): void {
+  /**
+   * Ends a session's stream with `detached` (4.3 Listener attach). `no_markers`:
+   * it has nothing left to wait for. `front_desk`: it took the assistant role;
+   * its reply markers stay, so its mod listens again when the role leaves.
+   */
+  release(sessionId: string, why: 'no_markers' | 'front_desk' = 'no_markers'): void {
     const l = this.listeners.get(sessionId)
     if (!l) return
-    this.write(l, { type: 'detached', why: 'no_markers' })
+    this.write(l, { type: 'detached', why })
     this.unlisten(sessionId)
   }
 
-  /** Releases every stream (or the one named) whose session has no live reply marker and no live delivery. */
+  /**
+   * Releases every stream (or the one named) whose session has no live reply
+   * marker, no live delivery and no delivery turn open: a stream ended in the
+   * middle of a turn would end that turn's bounds 2 min later.
+   */
   releaseIdle(only?: string): void {
     const now = this.io.now()
     for (const sessionId of only !== undefined ? [only] : [...this.listeners.keys()]) {
       if (this.io.repo.replyMarkers.countLive(sessionId, now) > 0) continue
       if (this.io.repo.replyDeliveries.listByState(LIVE, sessionId).length > 0) continue
+      if (this.io.repo.replyDeliveries.turnsOpen(sessionId).length > 0) continue
       this.release(sessionId)
     }
   }
@@ -137,7 +146,7 @@ export class ReplyDesk {
     const now = this.io.now()
     const row = (m: ReplyMarkerRow, state: 'waiting' | 'expired', hintOnly: boolean): Omit<ReplyDeliveryRow, 'updatedAt'> => ({
       id: newReplyId(), ref, sessionId: m.sessionId, markerId: m.id, sessionLabel: m.sessionLabel, note: m.note, hintOnly,
-      state, turnId: null, createdAt: now, sentAt: null, startedAt: null,
+      state, turnId: null, turnOpen: false, createdAt: now, sentAt: null, startedAt: null,
     })
     for (const m of matches.owners) this.io.repo.replyDeliveries.insert(row(m, 'waiting', false))
     for (const m of matches.labels) this.io.repo.replyDeliveries.insert(row(m, 'expired', m.hintOnly))
@@ -148,9 +157,14 @@ export class ReplyDesk {
     return new Set(this.io.repo.replyDeliveries.listByState(LIVE).map((d) => d.ref))
   }
 
-  /** A session's `started` delivery in `conversation`, newest first: what its turn may answer. */
-  startedIn(sessionId: string, inConversation: (ref: string) => boolean): ReplyDeliveryRow | null {
-    return this.io.repo.replyDeliveries.startedFor(sessionId).filter((d) => inConversation(d.ref)).at(-1) ?? null
+  /**
+   * The delivery of the turn `sessionId` is in, in `conversation`, newest
+   * first: the message a send with no `reply_to` answers. It is read from the
+   * open turn, not from `started`, so a second send in that turn names the
+   * same message and meets the one-answer rule (7.4).
+   */
+  turnIn(sessionId: string, inConversation: (ref: string) => boolean): ReplyDeliveryRow | null {
+    return this.io.repo.replyDeliveries.turnsOpen(sessionId).filter((d) => inConversation(d.ref)).at(-1) ?? null
   }
 
   /** Who `ref` was first for, from its ended deliveries; null when nobody waited for it. */
@@ -198,7 +212,13 @@ export class ReplyDesk {
     const d = this.io.repo.replyDeliveries.get(id)
     // Withdrawn or expired while the prompt was built.
     if (!d || d.state !== 'sent') return
-    if (built === 'not_member') return this.end(d, 'expired')
+    if (built === 'not_member') {
+      this.end(d, 'expired')
+      // The session's one `sent` slot is free again: what waits behind this one goes out.
+      this.pump()
+      this.io.changed()
+      return
+    }
     // A stream that ended or was replaced meanwhile never saw it.
     const current = this.listeners.get(d.sessionId) === l
     if (built !== 'unknown' && current && this.write(l, built)) return
@@ -210,16 +230,17 @@ export class ReplyDesk {
 
   /**
    * `ack_reply` from `sessionId` (8.4). Accepted only for its own delivery.
-   * `started` is accepted from `sent`, and again for the same turn; a new turn
-   * starting means the session's older started delivery is over.
+   * `started` is accepted from `sent`, and again for the same turn; it opens
+   * the delivery turn, and a new one starting means the session's older one is
+   * over. `completed` ends the turn whatever became of the message meanwhile.
    */
   ack(sessionId: string, id: string, state: 'started' | 'completed' | 'dropped', turnId: string | null): boolean {
     const d = this.io.repo.replyDeliveries.get(id)
     if (!d || d.sessionId !== sessionId) return false
     if (state === 'started') {
       if (d.state !== 'sent') return d.state === 'started' && d.turnId === turnId
-      if (!this.move(d, 'started', { turnId, startedAt: this.io.now() })) return false
-      for (const older of this.io.repo.replyDeliveries.startedFor(sessionId)) if (older.id !== id) this.end(older, 'done')
+      if (!this.move(d, 'started', { turnId, startedAt: this.io.now(), turnOpen: true })) return false
+      for (const older of this.io.repo.replyDeliveries.turnsOpen(sessionId)) if (older.id !== id) this.turnOver(older)
       this.pump()
       return true
     }
@@ -229,16 +250,26 @@ export class ReplyDesk {
       this.pump()
       return true
     }
-    if (d.state !== 'started') return d.state === 'done'
-    this.end(d, 'done')
+    if (!d.turnOpen) return d.state === 'done'
+    this.turnOver(d)
     return true
+  }
+
+  /**
+   * A delivery turn is over (7.8 The delivery turn): its bounds lift, and a
+   * delivery still `started` is `done`, its owner session having done nothing with it.
+   */
+  private turnOver(d: ReplyDeliveryRow): void {
+    if (d.state !== 'started') return void this.move(d, d.state, { turnOpen: false })
+    if (this.move(d, 'done', { turnOpen: false })) this.settle(d.ref)
   }
 
   /**
    * The inbox row of `ref` was answered, drafted, skipped, notified, deferred,
    * dismissed or withdrawn. Its live deliveries end: `by`'s own started one is
    * `done`, every other `withdrawn`, and a stream that was sent one is told,
-   * so a prompt not yet submitted is dropped.
+   * so a prompt not yet submitted is dropped. The turn of a started one stays
+   * open: its session is still in it.
    */
   closed(ref: string, by: string | null, why: WithdrawnWhy): void {
     const live = this.io.repo.replyDeliveries.live(ref)
@@ -266,28 +297,50 @@ export class ReplyDesk {
 
   // ---------------------------------------------------------------------- timers
 
-  /**
-   * When a live delivery falls back (7.8 Fallback). With no listener stream:
-   * 2 min after the stream went, the match or the engine's start, whichever is
-   * last. A `sent` one also 10 min after it was sent, started or not.
-   */
-  private dueAt(d: ReplyDeliveryRow): number {
-    const gone = this.listeners.has(d.sessionId)
+  /** When a session with no listener stream is taken to be gone: 2 min after the stream went, the match or the engine's start, whichever is last. */
+  private goneDue(d: ReplyDeliveryRow): number {
+    return this.listeners.has(d.sessionId)
       ? Infinity
       : Math.max(this.goneAt.get(d.sessionId) ?? 0, this.bootAt, d.createdAt) + TIMER_MS.detachGrace
+  }
+
+  /**
+   * When a live delivery falls back (7.8 Fallback): when its session is gone.
+   * A `sent` one also 10 min after it was sent, started or not.
+   */
+  private dueAt(d: ReplyDeliveryRow): number {
+    const gone = this.goneDue(d)
     return d.state === 'sent' ? Math.min(gone, (d.sentAt ?? d.createdAt) + TIMER_MS.replyStartExpiry) : gone
   }
 
-  /** Expires every delivery that is due, and ends streams with nothing left to wait for (a reply marker can expire unseen). */
+  /**
+   * When an open delivery turn is taken to be over with no `ack_reply
+   * completed` (7.8 The delivery turn): its session gone, or 6 h after it
+   * started, so a lost answer never binds a session or holds a message for good.
+   */
+  private turnDueAt(d: ReplyDeliveryRow): number {
+    return Math.min(this.goneDue(d), (d.startedAt ?? d.createdAt) + TIMER_MS.replyTurnExpiry)
+  }
+
+  /**
+   * Expires every delivery that is due, ends every turn that is, and ends
+   * streams with nothing left to wait for (a reply marker can expire unseen).
+   * A started delivery whose session is gone expires first, so the front desk
+   * gets its message; one whose turn only ran out its 6 h is `done`.
+   */
   runTimers(): void {
     const now = this.io.now()
     this.endAll(this.io.repo.replyDeliveries.listByState(LIVE).filter((d) => this.dueAt(d) <= now), 'expired')
+    for (const d of this.io.repo.replyDeliveries.turnsOpen()) if (this.turnDueAt(d) <= now) this.turnOver(d)
     this.releaseIdle()
     this.pump()
   }
 
   nextDueAt(): number | null {
-    const due = this.io.repo.replyDeliveries.listByState(LIVE).map((d) => this.dueAt(d)).filter(Number.isFinite)
+    const due = [
+      ...this.io.repo.replyDeliveries.listByState(LIVE).map((d) => this.dueAt(d)),
+      ...this.io.repo.replyDeliveries.turnsOpen().map((d) => this.turnDueAt(d)),
+    ].filter(Number.isFinite)
     return due.length > 0 ? Math.min(...due) : null
   }
 

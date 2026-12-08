@@ -15,6 +15,8 @@ export const TIMER_MS = {
   detachGrace: 2 * 60_000,
   /** A delivery sent to its owner session whose turn never started (7.8). */
   replyStartExpiry: 10 * 60_000,
+  /** A delivery turn with no `ack_reply completed` is taken to be over this long after it started (7.8 The delivery turn). */
+  replyTurnExpiry: 6 * 60 * 60_000,
   /** The router's own 👀 never outlives this (6.2, v1's hard stop). */
   reactionHardStop: 15 * 60_000,
 } as const

@@ -11,9 +11,12 @@ type ReplyEvent = Extract<RouterToListener, { type: 'reply' }>
 /** Delivery ids kept as "this mod submitted it": enough for the one the router has out and a few lost answers. */
 const SUBMITTED_MAX = 20
 
+/** Why the router ends a listener stream: nothing left to wait for, or this session is the front desk now (4.3). */
+const LISTENER_ENDS: ReadonlySet<string> = new Set(['no_markers', 'front_desk'])
+
 /**
  * A stream line as a listener may act on it. Only hello (as a listener),
- * reply, withdrawn, ping and detached for no_markers: a wake, a draft or a
+ * reply, withdrawn, ping and detached as a listener is: a wake, a draft or a
  * status on this stream is dropped, so a listener can never act as the assistant.
  */
 export function listenerEvent(ev: RouterToAssistant | RouterToListener): RouterToListener | null {
@@ -21,7 +24,7 @@ export function listenerEvent(ev: RouterToAssistant | RouterToListener): RouterT
     case 'hello':
       return ev.role === 'listener' ? (ev as RouterToListener) : null
     case 'detached':
-      return ev.why === 'no_markers' ? ev : null
+      return LISTENER_ENDS.has(ev.why) ? (ev as RouterToListener) : null
     case 'reply':
     case 'withdrawn':
     case 'ping':
@@ -35,7 +38,7 @@ export function listenerEvent(ev: RouterToAssistant | RouterToListener): RouterT
 export function assistantEvent(ev: RouterToAssistant | RouterToListener): RouterToAssistant | null {
   if (ev.type === 'reply') return null
   if (ev.type === 'hello') return ev.role === 'listener' ? null : ev
-  if (ev.type === 'detached') return ev.why === 'no_markers' ? null : ev
+  if (ev.type === 'detached') return LISTENER_ENDS.has(ev.why) ? null : (ev as RouterToAssistant)
   return ev
 }
 

@@ -223,6 +223,8 @@ export interface ReplyDeliveryRow {
   state: ReplyDeliveryState
   /** The turn whose `ack_reply started` was accepted. */
   turnId: string | null
+  /** That turn is still running, as far as the router was told; it outlives `started` (7.8 The delivery turn). */
+  turnOpen: boolean
   createdAt: number
   sentAt: number | null
   startedAt: number | null
@@ -230,7 +232,7 @@ export interface ReplyDeliveryRow {
   updatedAt: number
 }
 
-export type ReplyDeliveryFields = Partial<Pick<ReplyDeliveryRow, 'turnId' | 'sentAt' | 'startedAt'>>
+export type ReplyDeliveryFields = Partial<Pick<ReplyDeliveryRow, 'turnId' | 'turnOpen' | 'sentAt' | 'startedAt'>>
 
 /** A policy row: the rule plus a display label for its target. */
 export type PolicyRow = PolicyRule & { label: string | null }
@@ -384,6 +386,8 @@ export interface Repo {
     list(state?: DraftState): DraftRow[]
     /** Pending (not yet placed) drafts at exactly this destination, oldest first (15.7). thread null = top level. */
     pendingAt(conversation: string, thread: string | null): DraftRow[]
+    /** A session's drafts at exactly this destination that are pending or placed, oldest first (7.8 row d). */
+    standingAt(sessionId: string, conversation: string, thread: string | null): DraftRow[]
   }
 
   /** Drafts just placed, until the person has seen them (15.5 Notices). Information only: nothing else reads it. */
@@ -455,8 +459,10 @@ export interface Repo {
     hintsFor(conversation: string, now: number): ReplyMarkerRow[]
     /** False when there was none. */
     remove(id: string): boolean
-    /** Removes the reply markers of a draft that ended withdrawn or failed; returns them. */
-    removeByDraft(draftId: string): ReplyMarkerRow[]
+    /** The reply markers last made or refreshed with this draft (7.8 row d). */
+    byDraft(draftId: string): ReplyMarkerRow[]
+    /** Ties a reply marker to another draft, or with null to none: it then stands like one a post made. */
+    tie(id: string, draftId: string | null): void
     /**
      * Moves a session's reply markers to its new id (`/clear`, `/resume`).
      * Where the new id already waits at the same place, the one that expires
@@ -478,8 +484,10 @@ export interface Repo {
     forRef(ref: string): ReplyDeliveryRow[]
     /** With `sessionId`, that session's only. */
     listByState(states: ReplyDeliveryState[], sessionId?: string): ReplyDeliveryRow[]
-    /** A session's `started` deliveries: what its turn may answer. */
+    /** A session's `started` deliveries: the messages its turn may still skip or notify. */
     startedFor(sessionId: string): ReplyDeliveryRow[]
+    /** The deliveries whose turn is still open, any state, oldest first; with `sessionId`, that session's only. */
+    turnsOpen(sessionId?: string): ReplyDeliveryRow[]
     /**
      * Moves a session's `waiting` deliveries to its new id; sent and started
      * ones stay and end by their timers. A waiting row whose message the new id

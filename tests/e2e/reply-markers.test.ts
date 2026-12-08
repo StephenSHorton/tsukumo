@@ -292,7 +292,7 @@ describe('reply markers through a real router process (U21)', () => {
     const { r, front } = await begin()
 
     // (a) Thread: A answers in a thread from a turn nobody typed, so it is a draft; the reply marker is made with it.
-    const inThread = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, platform: 'slack', conversation: CHAN, thread: THREAD, text: 'Can you review the plan?' })
+    const inThread = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: CHAN, thread: THREAD, text: 'Can you review the plan?' })
     expect(inThread).toMatchObject({ status: 'queued_draft' })
     expect(inThread.marker).toMatch(REPLY_MARKER_ID_RE)
     const la = await listener(r, A)
@@ -320,7 +320,7 @@ describe('reply markers through a real router process (U21)', () => {
     expect(st.inbox).toMatchObject({ queued: 0, skipped: 1 })
 
     // (b) Unthreaded DM: A's draft to Alice makes a conversation reply marker; her next DM goes to A.
-    const toDm = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, platform: 'slack', conversation: DM, text: 'Is Thursday fine for the release?' })
+    const toDm = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: DM, text: 'Is Thursday fine for the release?' })
     expect(toDm).toMatchObject({ status: 'queued_draft' })
     expect(toDm.marker).toMatch(REPLY_MARKER_ID_RE)
     const dmReply = fromAlice(r, DM, { text: 'Thursday works.' })
@@ -329,7 +329,7 @@ describe('reply markers through a real router process (U21)', () => {
     expect(second).toMatchObject({ markerId: toDm.marker!, conversation: { ref: DM }, items: [{ msg: { ref: dmReply.ref }, reason: 'dm' }] })
     await ownerTurn(r, A, second, async () => {
       // No reply_to given: it is filled from the delivery, so the draft answers Alice's message.
-      const answer = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, platform: 'slack', conversation: DM, text: 'Thursday it is.' })
+      const answer = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: DM, text: 'Thursday it is.' })
       expect(answer).toMatchObject({ status: 'queued_draft' })
     })
     expect((await drafts(r)).map((d) => [d.conversation, d.text])).toEqual([
@@ -411,7 +411,7 @@ describe('reply markers through a real router process (U21)', () => {
   test('done-when 4: reply markers survive a router restart on the same home, still match, show in status, and are cleared by their owner, the front desk and the person only', async () => {
     const { r } = await begin()
     // One made by a post the person typed in A (a new thread under A's own post), one by await_reply, one of B's.
-    const posted = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: PERSON, platform: 'slack', conversation: CHAN, text: 'Release plan is up for review.' })
+    const posted = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: PERSON, canListen: true, platform: 'slack', conversation: CHAN, text: 'Release plan is up for review.' })
     expect(posted).toMatchObject({ status: 'posted' })
     const own = posted.marker!
     const waited = (await data(r, { op: 'await_reply', sessionId: A, platform: 'slack', conversation: CHAN, thread: THREAD, waitDays: 5, note: 'waiting for the review' })).id

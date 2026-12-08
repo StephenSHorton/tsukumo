@@ -105,7 +105,7 @@ export const OP_SCHEMAS: OpSchemas = {
     platform, conversation: ref('conversation'), thread: ref('message').optional(), replyTo: ref('message').optional(),
     text: z.string().min(1).max(TEXT_CAPS.postText), files: z.array(absPath).max(TEXT_CAPS.files).optional(),
     needsApproval: z.boolean().optional(), reason: note.optional(), allowDuplicate: z.boolean().optional(),
-    waitDays: waitDays.optional(),
+    waitDays: waitDays.optional(), canListen: z.boolean().optional(),
   }).refine((r) => parseRef(r.conversation)?.platform === r.platform, 'conversation is on another platform'),
   skip: op('skip', { ref: ref('message'), note: note.optional() }),
   defer: op('defer', { ref: ref('message'), minutes: z.number().int().min(1).max(720), note: note.optional() }),

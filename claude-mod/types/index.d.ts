@@ -165,7 +165,7 @@ export type RouterToListener =
   | { type: 'reply'; deliveryId: string; markerId: string; conversation: Conversation; items: WakeItem[]; prompt: string }
   | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
   | { type: 'ping'; at: number }
-  | { type: 'detached'; why: 'no_markers' }
+  | { type: 'detached'; why: 'no_markers' | 'front_desk' }
 
 export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
   | { op: 'register_session'; cwd: string; label?: string; branch?: string;
@@ -175,7 +175,7 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
       text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
-      waitDays?: number }
+      waitDays?: number; canListen?: boolean }
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }

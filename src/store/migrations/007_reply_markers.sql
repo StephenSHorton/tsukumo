@@ -10,7 +10,7 @@ CREATE TABLE reply_markers (
   from_user TEXT,                        -- author id; NULL = anyone (only with a thread, or in a dm)
   note TEXT NOT NULL,                    -- written by the session's model: untrusted, one line, at most 200 chars
   source TEXT NOT NULL,                  -- post | draft | await_reply
-  draft_id TEXT,                         -- its draft: the reply marker goes if that draft ends withdrawn or failed
+  draft_id TEXT,                         -- the draft it was last made or refreshed with; it goes with that draft only when no other draft stands there (7.8 row d)
   hint_only INTEGER NOT NULL DEFAULT 0,  -- 1: made for a draft of a new top-level channel post; labels only, never delivers (7.8 row e)
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
@@ -31,8 +31,10 @@ CREATE TABLE reply_deliveries (
   hint_only INTEGER NOT NULL DEFAULT 0,  -- copied too: 1 = a "may be for" label row, made `expired` and never sent
   state TEXT NOT NULL,                   -- ReplyDeliveryState: waiting | sent | started | done | dropped | expired | withdrawn (7.8)
   turn_id TEXT,                          -- the turn that sent `ack_reply started`
+  turn_open INTEGER NOT NULL DEFAULT 0,  -- 1 from `ack_reply started` until that turn is over, whatever `state` is by then (7.8 The delivery turn)
   created_at INTEGER NOT NULL, sent_at INTEGER, started_at INTEGER,
   updated_at INTEGER NOT NULL            -- the CAS token, as on inbox and wakes (7.2)
 );
 CREATE UNIQUE INDEX reply_deliveries_one ON reply_deliveries(ref, session_id);
 CREATE INDEX reply_deliveries_state ON reply_deliveries(state, created_at);
+CREATE INDEX reply_deliveries_turn ON reply_deliveries(session_id) WHERE turn_open = 1;

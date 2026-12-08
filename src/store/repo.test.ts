@@ -532,6 +532,20 @@ describe('drafts (15.4)', () => {
     expect(repo.drafts.byReplyTo(m(DM, 1)).map((d) => [d.id, d.state])).toEqual([['d_aaaaaaaa', 'withdrawn'], ['d_bbbbbbbb', 'pending']])
   })
 
+  test('standingAt: a session\'s drafts waiting or placed at one conversation and thread, oldest first; a thread never stands for the top level', () => {
+    repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2, state: 'placed' }))
+    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1 }))
+    repo.drafts.insert(draft('d_cccccccc', { state: 'failed' }))
+    repo.drafts.insert(draft('d_dddddddd', { state: 'withdrawn' }))
+    repo.drafts.insert(draft('d_eeeeeeee', { thread: m(DM, 1) }))
+    repo.drafts.insert(draft('d_ffffffff', { sessionId: 's2' }))
+    repo.drafts.insert(draft('d_gggggggg', { conversation: CHAN }))
+    expect(repo.drafts.standingAt('s1', DM, null).map((d) => d.id)).toEqual(['d_aaaaaaaa', 'd_bbbbbbbb'])
+    expect(repo.drafts.standingAt('s1', DM, m(DM, 1)).map((d) => d.id)).toEqual(['d_eeeeeeee'])
+    expect(repo.drafts.standingAt('s1', DM, m(DM, 2))).toEqual([])
+    expect(repo.drafts.standingAt('s9', DM, null)).toEqual([])
+  })
+
   test('list: oldest first, by state', () => {
     repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2 }))
     repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'placed' }))
@@ -622,7 +636,7 @@ function marker(n: number, over: Partial<ReplyMarkerRow> = {}): ReplyMarkerRow {
 function delivery(n: number, over: Partial<ReplyDeliveryRow> = {}): Omit<ReplyDeliveryRow, 'updatedAt'> {
   return {
     id: deliveryId(n), ref: m(CHAN, 100 + n), sessionId: 's1', markerId: markerId(1), sessionLabel: 'work (main)',
-    note: 'waiting for the numbers', hintOnly: false, state: 'waiting', turnId: null, createdAt: T0 + n, sentAt: null,
+    note: 'waiting for the numbers', hintOnly: false, state: 'waiting', turnId: null, turnOpen: false, createdAt: T0 + n, sentAt: null,
     startedAt: null, ...over,
   }
 }
@@ -667,7 +681,7 @@ describe('replyMarkers (7.8)', () => {
     }))
     expect(ids(repo.replyMarkers.list())).toEqual([markerId(1)])
     // The refreshed one no longer belongs to the draft.
-    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
   })
 
   test('a live reply marker that stands on a post or an await_reply is not tied to a later draft there: the draft ending does not remove it', () => {
@@ -676,13 +690,13 @@ describe('replyMarkers (7.8)', () => {
       thread: m(CHAN, 1), note: 'my answer', source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 5 * DAY,
     }))
     expect(again).toEqual(marker(1, { source: 'await_reply', draftId: null, note: 'my answer', expiresAt: T0 + 5 * DAY }))
-    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
     expect(repo.replyMarkers.get(markerId(1))).not.toBeNull()
     // One draft's reply marker refreshed by a later draft follows the later draft.
     repo.replyMarkers.upsert(marker(3, { source: 'draft', draftId: 'd_bbbbbbbb' }))
     repo.replyMarkers.upsert(marker(4, { thread: m(CHAN, 3), source: 'draft', draftId: 'd_cccccccc' }))
-    expect(repo.replyMarkers.removeByDraft('d_bbbbbbbb')).toEqual([])
-    expect(ids(repo.replyMarkers.removeByDraft('d_cccccccc'))).toEqual([markerId(3)])
+    expect(repo.replyMarkers.byDraft('d_bbbbbbbb')).toEqual([])
+    expect(ids(repo.replyMarkers.byDraft('d_cccccccc'))).toEqual([markerId(3)])
   })
 
   test('an expired reply marker refreshed by a draft is that draft\'s: it goes when the draft is withdrawn', () => {
@@ -691,7 +705,7 @@ describe('replyMarkers (7.8)', () => {
       thread: m(CHAN, 1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 4 * DAY,
     }))
     expect(again).toMatchObject({ id: markerId(1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY })
-    expect(ids(repo.replyMarkers.removeByDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
+    expect(ids(repo.replyMarkers.byDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
   })
 
   test('a refresh of an expired reply marker starts again: createdAt moves, so nothing said in between matches', () => {
@@ -770,15 +784,20 @@ describe('replyMarkers (7.8)', () => {
     expect(ids(repo.replyMarkers.hintsFor(CHAN, T0 + 1))).toEqual([markerId(1)])
   })
 
-  test('remove deletes one; removeByDraft deletes and returns the reply markers of that draft only', () => {
+  test('remove deletes one; byDraft returns the reply markers of that draft only; tie gives one to another draft, or to none', () => {
     repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
     repo.replyMarkers.upsert(marker(2, { source: 'draft', draftId: 'd_bbbbbbbb' }))
     repo.replyMarkers.upsert(marker(3))
-    expect(ids(repo.replyMarkers.removeByDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
-    expect(repo.replyMarkers.removeByDraft('d_aaaaaaaa')).toEqual([])
+    expect(ids(repo.replyMarkers.byDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
+    repo.replyMarkers.tie(markerId(1), 'd_bbbbbbbb')
+    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
+    expect(ids(repo.replyMarkers.byDraft('d_bbbbbbbb'))).toEqual([markerId(1), markerId(2)])
+    repo.replyMarkers.tie(markerId(1), null)
+    expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ source: 'draft', draftId: null })
+    expect(ids(repo.replyMarkers.byDraft('d_bbbbbbbb'))).toEqual([markerId(2)])
     expect(repo.replyMarkers.remove(markerId(3))).toBe(true)
     expect(repo.replyMarkers.remove(markerId(3))).toBe(false)
-    expect(ids(repo.replyMarkers.list())).toEqual([markerId(2)])
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(1), markerId(2)])
   })
 
   test('reassign moves a session\'s reply markers to its new id and leaves other sessions alone', () => {
@@ -862,6 +881,21 @@ describe('replyDeliveries (7.8)', () => {
     expect(ids(repo.replyDeliveries.startedFor('s1'))).toEqual([deliveryId(3)])
     expect(ids(repo.replyDeliveries.startedFor('s2'))).toEqual([deliveryId(5)])
     expect(repo.replyDeliveries.startedFor('s9')).toEqual([])
+  })
+
+  test('turnsOpen: the deliveries whose turn is open, whatever their state, oldest first, for every session or one; cas closes one', () => {
+    repo.replyDeliveries.insert(delivery(1, { state: 'started', turnOpen: true }))
+    repo.replyDeliveries.insert(delivery(2, { state: 'done', turnOpen: true }))
+    repo.replyDeliveries.insert(delivery(3, { state: 'withdrawn', turnOpen: true, sessionId: 's2' }))
+    repo.replyDeliveries.insert(delivery(4, { state: 'done' }))
+    repo.replyDeliveries.insert(delivery(5, { state: 'sent' }))
+    expect(ids(repo.replyDeliveries.turnsOpen())).toEqual([deliveryId(1), deliveryId(2), deliveryId(3)])
+    expect(ids(repo.replyDeliveries.turnsOpen('s1'))).toEqual([deliveryId(1), deliveryId(2)])
+    expect(repo.replyDeliveries.turnsOpen('s9')).toEqual([])
+    const open = repo.replyDeliveries.get(deliveryId(2))!
+    expect(open.turnOpen).toBe(true)
+    expect(repo.replyDeliveries.cas(open.id, 'done', open.updatedAt, 'done', { turnOpen: false })).toBe(true)
+    expect(ids(repo.replyDeliveries.turnsOpen('s1'))).toEqual([deliveryId(1)])
   })
 
   test('reassign moves only the waiting deliveries of a session; sent and started ones stay with the old id', () => {

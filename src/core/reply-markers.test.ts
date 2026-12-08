@@ -127,6 +127,19 @@ describe('matchReplyMarkers (7.8 Matching)', () => {
     expect(match(message())).toEqual({ level: null, owners: [], labels: [] })
   })
 
+  test('RM44 in a DM the sender and the conversation alone are one level: a session that named the peer does not hide one that did not', () => {
+    marker('a', { conversation: DM, fromUser: ALICE })
+    marker('b', { conversation: DM })
+    const dm = message({ ref: ref(DM, 500), conversation: DM, conversationKind: 'dm' })
+    expect(match(dm)).toEqual({ level: 3, owners: ['a', 'b'], labels: [] })
+    // A thread there is still more specific than either.
+    marker('c', { conversation: DM, thread: ref(DM, 1) })
+    expect(match({ ...dm, thread: ref(DM, 1) })).toEqual({ level: 1, owners: ['c'], labels: [] })
+    // Outside a DM a sender is a real choice, and nothing waits on a conversation alone.
+    marker('d', { fromUser: ALICE })
+    expect(match(message())).toEqual({ level: 2, owners: ['d'], labels: [] })
+  })
+
   test('guards: only another person or a bot, never the self-DM, never older than the reply marker, never the front desk session', () => {
     marker('a', { thread: THREAD })
     const m = message({ thread: THREAD })

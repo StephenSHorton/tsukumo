@@ -182,8 +182,11 @@ export type RouterToListener =
   /** Drop an unsubmitted reply prompt. */
   | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
   | { type: 'ping'; at: number }
-  /** Last line; attach.ts exits 4 (4.3 Listener attach). */
-  | { type: 'detached'; why: 'no_markers' }
+  /**
+   * Last line; attach.ts exits 4 (4.3 Listener attach). `no_markers`: nothing is left to wait for.
+   * `front_desk`: the session took the assistant role; its reply markers stay and it listens again when the role leaves.
+   */
+  | { type: 'detached'; why: 'no_markers' | 'front_desk' }
 
 export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: PersonOp } & (
   | { op: 'register_session'; cwd: string; label?: string; branch?: string;
@@ -195,7 +198,12 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
       text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
       /** U21: life of the reply marker this send makes, 1..14 days, default 3 (7.8). */
-      waitDays?: number }
+      waitDays?: number;
+      /**
+       * U21, set by the mod, never by a tool argument: this session's mod can listen for replies. Without it a
+       * send makes no reply marker (an older mod has no listener, so nothing would take the delivery).
+       */
+      canListen?: boolean }
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }

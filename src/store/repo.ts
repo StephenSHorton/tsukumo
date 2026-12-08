@@ -100,7 +100,7 @@ function toReplyDelivery(r: Raw): ReplyDeliveryRow {
   return {
     id: str(r.id!), ref: str(r.ref!), sessionId: str(r.session_id!), markerId: str(r.marker_id!),
     sessionLabel: str(r.session_label!), note: str(r.note!), hintOnly: r.hint_only === 1,
-    state: str(r.state!) as ReplyDeliveryState, turnId: strOrNull(r.turn_id!), createdAt: num(r.created_at!),
+    state: str(r.state!) as ReplyDeliveryState, turnId: strOrNull(r.turn_id!), turnOpen: r.turn_open === 1, createdAt: num(r.created_at!),
     sentAt: numOrNull(r.sent_at!), startedAt: numOrNull(r.started_at!), updatedAt: num(r.updated_at!),
   }
 }
@@ -513,6 +513,11 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
           ? all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread IS NULL ORDER BY created_at, id", conversation)
           : all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread = ? ORDER BY created_at, id", conversation, thread)
         ).map(toDraft),
+      standingAt: (sessionId, conversation, thread) => all(
+        `SELECT * FROM drafts WHERE state IN ('pending', 'placed') AND session_id = ? AND conversation = ? AND thread IS ?
+         ORDER BY created_at, id`,
+        sessionId, conversation, thread,
+      ).map(toDraft),
     },
 
     draftNotices: {
@@ -582,7 +587,7 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         if (at) {
           exec(
             // Every right-hand side reads the stored row. A live one that stands on a post or an await_reply
-            // is not tied to a later draft, whose withdrawal would otherwise remove it (removeByDraft).
+            // is not tied to a later draft, whose withdrawal would otherwise remove it (byDraft).
             `UPDATE reply_markers SET session_label = ?, platform = ?, note = ?, hint_only = ?,
                source = CASE WHEN expires_at > ? AND draft_id IS NULL AND ? IS NOT NULL THEN source ELSE ? END,
                draft_id = CASE WHEN expires_at > ? AND draft_id IS NULL THEN NULL ELSE ? END,
@@ -635,11 +640,8 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         'SELECT * FROM reply_markers WHERE conversation = ? AND hint_only = 1 AND expires_at > ? ORDER BY created_at, id', conversation, now,
       ).map(toReplyMarker),
       remove: (id) => exec('DELETE FROM reply_markers WHERE id = ?', id) === 1,
-      removeByDraft: (draftId) => tx(() => {
-        const rows = all('SELECT * FROM reply_markers WHERE draft_id = ? ORDER BY created_at, id', draftId).map(toReplyMarker)
-        exec('DELETE FROM reply_markers WHERE draft_id = ?', draftId)
-        return rows
-      }),
+      byDraft: (draftId) => all('SELECT * FROM reply_markers WHERE draft_id = ? ORDER BY created_at, id', draftId).map(toReplyMarker),
+      tie: (id, draftId) => void exec('UPDATE reply_markers SET draft_id = ? WHERE id = ?', draftId, id),
       reassign: (fromSessionId, toSessionId) => tx(() => {
         if (fromSessionId === toSessionId) return 0
         // At a place both wait at, the one that lasts longer stays.
@@ -658,16 +660,16 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
     replyDeliveries: {
       insert: (row) => exec(
         `INSERT OR IGNORE INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, hint_only, state, turn_id,
-           created_at, sent_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           turn_open, created_at, sent_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.id, row.ref, row.sessionId, row.markerId, row.sessionLabel, row.note, bool(row.hintOnly), row.state, row.turnId,
-        row.createdAt, row.sentAt, row.startedAt, row.createdAt,
+        bool(row.turnOpen), row.createdAt, row.sentAt, row.startedAt, row.createdAt,
       ) === 1,
       get: (id) => {
         const r = one('SELECT * FROM reply_deliveries WHERE id = ?', id)
         return r && toReplyDelivery(r)
       },
       cas: (id, fromState, fromUpdatedAt, toState, fields: ReplyDeliveryFields = {}) => {
-        const set = setClause(fields, { turnId: 'turn_id', sentAt: 'sent_at', startedAt: 'started_at' })
+        const set = setClause(fields, { turnId: 'turn_id', turnOpen: 'turn_open', sentAt: 'sent_at', startedAt: 'started_at' })
         return exec(
           `UPDATE reply_deliveries SET state = ?, updated_at = ?${set.sql} WHERE id = ? AND state = ? AND updated_at = ?`,
           toState, nextToken(fromUpdatedAt), ...set.params, id, fromState, fromUpdatedAt,
@@ -687,6 +689,10 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       },
       startedFor: (sessionId) => all(
         "SELECT * FROM reply_deliveries WHERE session_id = ? AND state = 'started' ORDER BY created_at, id", sessionId,
+      ).map(toReplyDelivery),
+      turnsOpen: (sessionId) => (sessionId === undefined
+        ? all('SELECT * FROM reply_deliveries WHERE turn_open = 1 ORDER BY created_at, id')
+        : all('SELECT * FROM reply_deliveries WHERE turn_open = 1 AND session_id = ? ORDER BY created_at, id', sessionId)
       ).map(toReplyDelivery),
       reassign: (fromSessionId, toSessionId) =>
         exec("UPDATE OR IGNORE reply_deliveries SET session_id = ? WHERE session_id = ? AND state = 'waiting'", toSessionId, fromSessionId),

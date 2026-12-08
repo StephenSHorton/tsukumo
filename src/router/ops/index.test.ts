@@ -104,6 +104,16 @@ describe('op validation (4.4)', () => {
       expect(parseOpRequest({ ...send, waitDays }).ok).toBe(false)
     }
     expect(parseOpRequest({ ...send, waitDays: 14 }).ok).toBe(true)
+    // The mod's word that the session can listen (7.8): a boolean, on a send only.
+    expect(parseOpRequest({ ...send, canListen: true }).ok).toBe(true)
+    expect(parseOpRequest({ ...send, canListen: 'yes' }).ok).toBe(false)
+    expect(parseOpRequest({ ...wait, canListen: true }).ok).toBe(false)
+  })
+
+  test('a key the op does not know is refused by name: the mod reads that name to tell a router from before canListen (8.4)', () => {
+    const r = parseOpRequest({ op: 'send_as_me', sessionId: SID, platform: 'slack', conversation: CONV, text: 'hi', canListenToo: true })
+    expect(r).toMatchObject({ ok: false, error: 'invalid_request' })
+    expect(!r.ok && r.detail).toContain('canListenToo')
   })
 
   test('reply marker and delivery ids are checked', () => {

@@ -163,7 +163,7 @@ describe('openDb / migrate', () => {
     expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_deliveries')]).toEqual([1, 1, 0, 0])
     const indexes = up.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'reply_%' ORDER BY name").all()
     expect(indexes.map((i) => i.name)).toEqual([
-      'reply_deliveries_one', 'reply_deliveries_state', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
+      'reply_deliveries_one', 'reply_deliveries_state', 'reply_deliveries_turn', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
     ])
     up.close()
     const backups = readdirSync(join(dirname(file), 'backups'))

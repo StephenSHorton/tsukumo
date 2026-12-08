@@ -5,7 +5,7 @@
 // never choose where a message goes (9.3).
 
 import type { OpRequestOf, ReplyMarkerSource, ReplyMarkerStatus, ReplyMarkerView } from '../ipc/protocol.ts'
-import type { ReplyMarkerRow, Repo, SessionRow } from '../store/repo-api.ts'
+import type { ReplyMarkerMatch, ReplyMarkerRow, Repo, SessionRow } from '../store/repo-api.ts'
 import { randomBase32 } from './inbox.ts'
 import { conversationOf, isValidId, parseRef } from './refs.ts'
 import type { AuthorKind, ConversationKind, Platform } from './types.ts'
@@ -158,7 +158,7 @@ export interface MatchInput {
 }
 
 export interface MarkerMatches {
-  /** The most specific level with a live reply marker (7.8), or null. */
+  /** The level with a live reply marker that won (7.8), or null. In a DM, 3 stands for the sender and the conversation together. */
   level: 1 | 2 | 3 | null
   /** The live reply markers at that level, oldest first, one per owner session: each gets a delivery. */
   owners: ReplyMarkerRow[]
@@ -177,34 +177,49 @@ function onePerSession(rows: readonly ReplyMarkerRow[], taken: ReadonlySet<strin
  * 7.8 Matching. Levels, most specific first: the message's thread or replyTo;
  * its conversation and sender; its conversation alone, in a DM. The first
  * level with a live reply marker wins and every owner session there is
- * returned. Never for the person's or Tsukumo's own posts, the self-DM, a
- * message no newer than the reply marker, or the front desk session.
+ * returned. In a DM the last two are one level: there the sender is always
+ * the peer, so naming them makes a wait no more specific, and one session's
+ * must not hide another's. Never for the person's or Tsukumo's own posts, the
+ * self-DM, a message no newer than the reply marker, or the front desk session.
  */
 export function matchReplyMarkers(repo: Repo, m: MatchInput, author: AuthorKind, now: number, frontDesk: string | null): MarkerMatches {
   if ((author !== 'other' && author !== 'bot') || m.conversationKind === 'self_dm') return NO_MATCH
   const fits = (r: ReplyMarkerRow): boolean => r.conversation === m.conversation && m.at > r.createdAt && r.sessionId !== frontDesk
   const threadRefs = [m.thread !== m.ref ? m.thread : undefined, m.replyTo].filter((r): r is string => r !== undefined)
-  const levels = [
-    () => (threadRefs.length > 0 ? repo.replyMarkers.matchThread(threadRefs, now) : { live: [], expired: [] }),
-    () => repo.replyMarkers.matchSender(m.conversation, m.authorId, now),
-    () => (m.conversationKind === 'dm' ? repo.replyMarkers.matchConversation(m.conversation, now) : { live: [], expired: [] }),
-  ] as const
+  const none: ReplyMarkerMatch = { live: [], expired: [] }
+  const byThread = (): ReplyMarkerMatch => {
+    if (threadRefs.length === 0) return none
+    const found = repo.replyMarkers.matchThread(threadRefs, now)
+    const senderFits = (r: ReplyMarkerRow): boolean => r.fromUser === null || r.fromUser === m.authorId
+    return { live: found.live.filter(senderFits), expired: found.expired.filter(senderFits) }
+  }
+  const bySender = (): ReplyMarkerMatch => repo.replyMarkers.matchSender(m.conversation, m.authorId, now)
+  const byConversation = (): ReplyMarkerMatch => repo.replyMarkers.matchConversation(m.conversation, now)
+  const inDm = (): ReplyMarkerMatch => {
+    const [sender, alone] = [bySender(), byConversation()]
+    return { live: oldestFirst([...sender.live, ...alone.live]), expired: oldestFirst([...sender.expired, ...alone.expired]) }
+  }
+  const levels: Array<{ level: 1 | 2 | 3; at: () => ReplyMarkerMatch }> = m.conversationKind === 'dm'
+    ? [{ level: 1, at: byThread }, { level: 3, at: inDm }]
+    : [{ level: 1, at: byThread }, { level: 2, at: bySender }]
   let level: MarkerMatches['level'] = null
   let owners: ReplyMarkerRow[] = []
   const expired: ReplyMarkerRow[] = []
-  for (const [i, at] of levels.entries()) {
-    const found = at()
-    const senderFits = (r: ReplyMarkerRow): boolean => i !== 0 || r.fromUser === null || r.fromUser === m.authorId
-    owners = onePerSession(found.live.filter((r) => fits(r) && senderFits(r)))
+  for (const l of levels) {
+    const found = l.at()
+    owners = onePerSession(found.live.filter(fits))
     if (owners.length > 0) {
-      level = (i + 1) as 1 | 2 | 3
+      level = l.level
       break
     }
-    expired.push(...found.expired.filter((r) => fits(r) && senderFits(r)))
+    expired.push(...found.expired.filter(fits))
   }
   const delivered = new Set(owners.map((r) => r.sessionId))
   return { level, owners, labels: onePerSession([...expired, ...hints(repo, m, now).filter(fits)], delivered) }
 }
+
+const oldestFirst = (rows: readonly ReplyMarkerRow[]): ReplyMarkerRow[] =>
+  [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
 
 /**
  * Row e: live `hint_only` reply markers of the conversation, when the message

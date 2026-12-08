@@ -25,8 +25,8 @@ export type PostScript =
   /** Posts nothing new and answers a message already posted, `duplicate: true` (6.3 Dedupe); `ref` defaults to a fresh id. */
   | { kind: 'duplicate'; ref?: string }
 
-/** How the next placeDraft() answers: a failure, or a throw (as an adapter bug would). */
-export type DraftScript = Exclude<DraftPlacement, { ok: true }> | { throw: Error }
+/** How the next placeDraft() answers: a failure, a throw (as an adapter bug would), or `place`: placed, as an unscripted one is, for an order of answers that starts with one. */
+export type DraftScript = Exclude<DraftPlacement, { ok: true }> | { throw: Error } | { place: true }
 
 export interface HeldPost {
   ref: string
@@ -191,7 +191,7 @@ export class FakeAdapter implements Adapter {
     this.draftCalls.push(req)
     const script = this.draftScripts.shift()
     if (script && 'throw' in script) throw script.throw
-    if (script) return script
+    if (script && !('place' in script)) return script
     return { ok: true, draftId: `Dr${String(this.draftCalls.length).padStart(4, '0')}FAKE`, at: this.ctx?.now() ?? 0 }
   }
 
