@@ -207,6 +207,15 @@ export interface ReplyMarkerMatch {
   expired: ReplyMarkerRow[]
 }
 
+/** What a draft not yet placed would change of a reply marker that stands (`reply_marker_refreshes` row, 7.8 row d). */
+export interface ReplyMarkerRefresh {
+  draftId: string
+  markerId: string
+  note: string
+  expiresAt: number
+  createdAt: number
+}
+
 /** One matched message for one owner session (`reply_deliveries` row, 7.8). */
 export interface ReplyDeliveryRow {
   /** 'r_' + 26 Crockford base32. */
@@ -386,8 +395,6 @@ export interface Repo {
     list(state?: DraftState): DraftRow[]
     /** Pending (not yet placed) drafts at exactly this destination, oldest first (15.7). thread null = top level. */
     pendingAt(conversation: string, thread: string | null): DraftRow[]
-    /** A session's drafts at exactly this destination that are pending or placed, oldest first (7.8 row d). */
-    standingAt(sessionId: string, conversation: string, thread: string | null): DraftRow[]
   }
 
   /** Drafts just placed, until the person has seen them (15.5 Notices). Information only: nothing else reads it. */
@@ -461,8 +468,14 @@ export interface Repo {
     remove(id: string): boolean
     /** The reply markers last made or refreshed with this draft (7.8 row d). */
     byDraft(draftId: string): ReplyMarkerRow[]
-    /** Ties a reply marker to another draft, or with null to none: it then stands like one a post made. */
-    tie(id: string, draftId: string | null): void
+    /** Keeps what `draftId`, a draft still waiting to be placed, would change of a reply marker that stands (7.8 row d). */
+    defer(refresh: ReplyMarkerRefresh): void
+    /** What drafts still waiting would change of this reply marker, the oldest asked first. */
+    deferredFor(markerId: string): ReplyMarkerRefresh[]
+    /** Takes out what was kept for this draft: the draft was placed, or ended. Null when there was nothing. */
+    takeDeferred(draftId: string): ReplyMarkerRefresh | null
+    /** Drops all that was kept for this reply marker: the session said something there since. */
+    dropDeferred(markerId: string): void
     /**
      * Moves a session's reply markers to its new id (`/clear`, `/resume`).
      * Where the new id already waits at the same place, the one that expires

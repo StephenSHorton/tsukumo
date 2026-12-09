@@ -19,7 +19,7 @@ import type {
 import { LIVE_REPLY_DELIVERY_STATES, openDb, prune, type OpenDbOptions } from './db.ts'
 import type {
   AccountRow, AgentPostRow, AgentPostState, ConversationRow, DraftDecider, DraftFields, DraftRow, InboxFields,
-  InboxRow, NewAgentPost, PolicyRow, ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerMatch, ReplyMarkerRow, Repo, ReserveResult,
+  InboxRow, NewAgentPost, PolicyRow, ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerMatch, ReplyMarkerRefresh, ReplyMarkerRow, Repo, ReserveResult,
   SessionRow, StoredMessage, ThreadRow, WakeFields, WakeRow,
 } from './repo-api.ts'
 
@@ -93,6 +93,12 @@ function toReplyMarker(r: Raw): ReplyMarkerRow {
     conversation: str(r.conversation!), thread: strOrNull(r.thread!), fromUser: strOrNull(r.from_user!), note: str(r.note!),
     source: str(r.source!) as ReplyMarkerSource, draftId: strOrNull(r.draft_id!), hintOnly: r.hint_only === 1,
     createdAt: num(r.created_at!), expiresAt: num(r.expires_at!),
+  }
+}
+
+function toRefresh(r: Raw): ReplyMarkerRefresh {
+  return {
+    draftId: str(r.draft_id!), markerId: str(r.marker_id!), note: str(r.note!), expiresAt: num(r.expires_at!), createdAt: num(r.created_at!),
   }
 }
 
@@ -513,11 +519,6 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
           ? all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread IS NULL ORDER BY created_at, id", conversation)
           : all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread = ? ORDER BY created_at, id", conversation, thread)
         ).map(toDraft),
-      standingAt: (sessionId, conversation, thread) => all(
-        `SELECT * FROM drafts WHERE state IN ('pending', 'placed') AND session_id = ? AND conversation = ? AND thread IS ?
-         ORDER BY created_at, id`,
-        sessionId, conversation, thread,
-      ).map(toDraft),
     },
 
     draftNotices: {
@@ -641,7 +642,18 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       ).map(toReplyMarker),
       remove: (id) => exec('DELETE FROM reply_markers WHERE id = ?', id) === 1,
       byDraft: (draftId) => all('SELECT * FROM reply_markers WHERE draft_id = ? ORDER BY created_at, id', draftId).map(toReplyMarker),
-      tie: (id, draftId) => void exec('UPDATE reply_markers SET draft_id = ? WHERE id = ?', draftId, id),
+      defer: (r) => void exec(
+        'INSERT OR REPLACE INTO reply_marker_refreshes (draft_id, marker_id, note, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+        r.draftId, r.markerId, r.note, r.expiresAt, r.createdAt,
+      ),
+      deferredFor: (markerId) =>
+        all('SELECT * FROM reply_marker_refreshes WHERE marker_id = ? ORDER BY created_at, draft_id', markerId).map(toRefresh),
+      takeDeferred: (draftId) => tx(() => {
+        const r = one('SELECT * FROM reply_marker_refreshes WHERE draft_id = ?', draftId)
+        if (r) exec('DELETE FROM reply_marker_refreshes WHERE draft_id = ?', draftId)
+        return r && toRefresh(r)
+      }),
+      dropDeferred: (markerId) => void exec('DELETE FROM reply_marker_refreshes WHERE marker_id = ?', markerId),
       reassign: (fromSessionId, toSessionId) => tx(() => {
         if (fromSessionId === toSessionId) return 0
         // At a place both wait at, the one that lasts longer stays.

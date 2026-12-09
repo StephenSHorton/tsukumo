@@ -90,6 +90,8 @@ export interface DraftIO {
   warn(text: string): void
   /** Takes a status warning back. */
   unwarn(text: string): void
+  /** A draft was placed: what it would change of a reply marker that stood while it waited takes effect (7.8 row d). */
+  placed(draftId: string): void
   /** A draft ended withdrawn or failed: the reply marker made with it goes (7.8 row d). */
   gone(draftId: string): void
 }
@@ -410,7 +412,8 @@ export class DraftDesk {
   private end(d: DraftRow, state: Exclude<DraftState, 'pending'>, fields: DraftFields): DraftRow | null {
     if (!this.io.repo.drafts.cas(d.id, d.state, d.updatedAt, state, { nextAttemptAt: null, ...fields })) return null
     // A placed draft is the person's and keeps its reply marker: they may still send it (U12).
-    if (state !== 'placed') this.io.gone(d.id)
+    if (state === 'placed') this.io.placed(d.id)
+    else this.io.gone(d.id)
     return this.get(d.id)
   }
 

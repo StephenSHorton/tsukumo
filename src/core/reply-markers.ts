@@ -99,19 +99,48 @@ const samePlace = (row: ReplyMarkerRow, place: MarkerPlace): boolean =>
  * Makes or refreshes `owner`'s reply marker at `place`. Null at the limit of
  * 50 live ones, unless the place already has one (a refresh adds none). The
  * returned row carries the stored id, which a refresh keeps.
+ *
+ * A draft that still waits to be placed (`draft.waits`) changes nothing of a
+ * live reply marker (7.8 row d): what it would change is kept, and the row
+ * comes back as it stands. Anything else is something the session really
+ * said there, so it also drops what waiting drafts would have changed.
  */
 export function putReplyMarker(repo: Repo, now: number, owner: SessionRow, place: MarkerPlace, made: {
-  note: string; source: ReplyMarkerSource; draftId: string | null; expiresAt: number
+  note: string; source: ReplyMarkerSource; expiresAt: number; draft: { id: string; waits: boolean } | null
 }): ReplyMarkerRow | null {
   return repo.transaction(() => {
-    const atLimit = repo.replyMarkers.countLive(owner.sessionId, now) >= REPLY_MARKER_LIMITS.perSession
-    if (atLimit && !repo.replyMarkers.listBySession(owner.sessionId, now).some((r) => samePlace(r, place))) return null
-    return repo.replyMarkers.upsert({
+    const standing = repo.replyMarkers.listBySession(owner.sessionId, now).find((r) => samePlace(r, place))
+    if (!standing && repo.replyMarkers.countLive(owner.sessionId, now) >= REPLY_MARKER_LIMITS.perSession) return null
+    const note = flattenNote(made.note)
+    if (standing && made.draft?.waits) {
+      repo.replyMarkers.defer({ draftId: made.draft.id, markerId: standing.id, note, expiresAt: made.expiresAt, createdAt: now })
+      return standing
+    }
+    const row = repo.replyMarkers.upsert({
       id: newReplyMarkerId(), sessionId: owner.sessionId, sessionLabel: derivedLabel(owner) ?? owner.sessionId,
       platform: place.platform, conversation: place.conversation, thread: place.thread, fromUser: place.fromUser,
-      note: flattenNote(made.note), source: made.source, draftId: made.draftId, hintOnly: place.hintOnly,
+      note, source: made.source, draftId: made.draft?.id ?? null, hintOnly: place.hintOnly,
       createdAt: now, expiresAt: made.expiresAt,
     })
+    if (!made.draft?.waits) repo.replyMarkers.dropDeferred(row.id)
+    return row
+  })
+}
+
+/**
+ * The refresh kept for `draftId` takes effect (7.8 row d): the draft was
+ * placed, or the draft the reply marker was made with ended and this one
+ * takes it over. Nothing, and false, when none was kept, the reply marker is
+ * gone, or the life the draft asked for has run out while it waited: a draft
+ * only just placed must not end the wait that stands.
+ */
+export function applyDeferred(repo: Repo, now: number, draftId: string): boolean {
+  return repo.transaction(() => {
+    const kept = repo.replyMarkers.takeDeferred(draftId)
+    const stored = kept && repo.replyMarkers.get(kept.markerId)
+    if (!stored || kept.expiresAt <= now) return false
+    repo.replyMarkers.upsert({ ...stored, note: kept.note, source: 'draft', draftId, createdAt: now, expiresAt: kept.expiresAt })
+    return true
   })
 }
 

@@ -10,7 +10,7 @@ CREATE TABLE reply_markers (
   from_user TEXT,                        -- author id; NULL = anyone (only with a thread, or in a dm)
   note TEXT NOT NULL,                    -- written by the session's model: untrusted, one line, at most 200 chars
   source TEXT NOT NULL,                  -- post | draft | await_reply
-  draft_id TEXT,                         -- the draft it was last made or refreshed with; it goes with that draft only when no other draft stands there (7.8 row d)
+  draft_id TEXT,                         -- the draft it was last made or refreshed with: it goes when that draft is withdrawn or fails (7.8 row d)
   hint_only INTEGER NOT NULL DEFAULT 0,  -- 1: made for a draft of a new top-level channel post; labels only, never delivers (7.8 row e)
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
@@ -19,6 +19,17 @@ CREATE UNIQUE INDEX reply_markers_one ON reply_markers(session_id, conversation,
 CREATE INDEX reply_markers_thread ON reply_markers(thread) WHERE thread IS NOT NULL;
 CREATE INDEX reply_markers_conv ON reply_markers(conversation, from_user) WHERE thread IS NULL;
 CREATE INDEX reply_markers_draft ON reply_markers(draft_id) WHERE draft_id IS NOT NULL;
+
+-- What a draft still waiting to be placed would change of a reply marker that stood when it was made (7.8 row d).
+-- Applied when the draft is placed; deleted when the draft ends, and when the reply marker is refreshed by something
+-- the session really said there. A row whose reply marker is gone does nothing.
+CREATE TABLE reply_marker_refreshes (
+  draft_id TEXT PRIMARY KEY,
+  marker_id TEXT NOT NULL,
+  note TEXT NOT NULL, expires_at INTEGER NOT NULL,   -- as the reply marker would have taken them at once
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX reply_marker_refreshes_marker ON reply_marker_refreshes(marker_id, created_at);
 
 -- One row per (matched message, owner session). While one is waiting, sent or started, the inbox row stays
 -- `queued` and is not formed into a front desk wake.

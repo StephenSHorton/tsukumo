@@ -532,20 +532,6 @@ describe('drafts (15.4)', () => {
     expect(repo.drafts.byReplyTo(m(DM, 1)).map((d) => [d.id, d.state])).toEqual([['d_aaaaaaaa', 'withdrawn'], ['d_bbbbbbbb', 'pending']])
   })
 
-  test('standingAt: a session\'s drafts waiting or placed at one conversation and thread, oldest first; a thread never stands for the top level', () => {
-    repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2, state: 'placed' }))
-    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1 }))
-    repo.drafts.insert(draft('d_cccccccc', { state: 'failed' }))
-    repo.drafts.insert(draft('d_dddddddd', { state: 'withdrawn' }))
-    repo.drafts.insert(draft('d_eeeeeeee', { thread: m(DM, 1) }))
-    repo.drafts.insert(draft('d_ffffffff', { sessionId: 's2' }))
-    repo.drafts.insert(draft('d_gggggggg', { conversation: CHAN }))
-    expect(repo.drafts.standingAt('s1', DM, null).map((d) => d.id)).toEqual(['d_aaaaaaaa', 'd_bbbbbbbb'])
-    expect(repo.drafts.standingAt('s1', DM, m(DM, 1)).map((d) => d.id)).toEqual(['d_eeeeeeee'])
-    expect(repo.drafts.standingAt('s1', DM, m(DM, 2))).toEqual([])
-    expect(repo.drafts.standingAt('s9', DM, null)).toEqual([])
-  })
-
   test('list: oldest first, by state', () => {
     repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2 }))
     repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'placed' }))
@@ -784,20 +770,34 @@ describe('replyMarkers (7.8)', () => {
     expect(ids(repo.replyMarkers.hintsFor(CHAN, T0 + 1))).toEqual([markerId(1)])
   })
 
-  test('remove deletes one; byDraft returns the reply markers of that draft only; tie gives one to another draft, or to none', () => {
+  test('remove deletes one; byDraft returns the reply markers of that draft only', () => {
     repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
     repo.replyMarkers.upsert(marker(2, { source: 'draft', draftId: 'd_bbbbbbbb' }))
     repo.replyMarkers.upsert(marker(3))
     expect(ids(repo.replyMarkers.byDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
-    repo.replyMarkers.tie(markerId(1), 'd_bbbbbbbb')
-    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
-    expect(ids(repo.replyMarkers.byDraft('d_bbbbbbbb'))).toEqual([markerId(1), markerId(2)])
-    repo.replyMarkers.tie(markerId(1), null)
-    expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ source: 'draft', draftId: null })
     expect(ids(repo.replyMarkers.byDraft('d_bbbbbbbb'))).toEqual([markerId(2)])
+    expect(repo.replyMarkers.byDraft('d_cccccccc')).toEqual([])
     expect(repo.replyMarkers.remove(markerId(3))).toBe(true)
     expect(repo.replyMarkers.remove(markerId(3))).toBe(false)
     expect(ids(repo.replyMarkers.list())).toEqual([markerId(1), markerId(2)])
+  })
+
+  test('deferred refreshes: one per draft, kept by reply marker the oldest asked first; taken out once, dropped by reply marker', () => {
+    const kept = (n: number, draftId: string, at: number) => ({ draftId, markerId: markerId(n), note: `note of ${draftId}`, expiresAt: T0 + 9_000 + at, createdAt: T0 + at })
+    repo.replyMarkers.defer(kept(1, 'd_bbbbbbbb', 2))
+    repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 5))
+    repo.replyMarkers.defer(kept(2, 'd_cccccccc', 1))
+    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_bbbbbbbb', 2), kept(1, 'd_aaaaaaaa', 5)])
+    expect(repo.replyMarkers.deferredFor(markerId(3))).toEqual([])
+    // A draft keeps one: asked again, the later one replaces it.
+    repo.replyMarkers.defer(kept(2, 'd_bbbbbbbb', 7))
+    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_aaaaaaaa', 5)])
+    expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toEqual(kept(2, 'd_bbbbbbbb', 7))
+    expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toBeNull()
+    expect(repo.replyMarkers.deferredFor(markerId(2))).toEqual([kept(2, 'd_cccccccc', 1)])
+    repo.replyMarkers.dropDeferred(markerId(2))
+    expect(repo.replyMarkers.takeDeferred('d_cccccccc')).toBeNull()
+    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_aaaaaaaa', 5)])
   })
 
   test('reassign moves a session\'s reply markers to its new id and leaves other sessions alone', () => {

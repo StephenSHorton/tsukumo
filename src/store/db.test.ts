@@ -34,7 +34,7 @@ describe('openDb / migrate', () => {
     const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
     expect(tables.map((t) => t.name)).toEqual([
       'accounts', 'agent_posts', 'conversations', 'draft_notices', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
-      'reply_deliveries', 'reply_markers', 'seen_events', 'sessions', 'settings', 'threads', 'wakes',
+      'reply_deliveries', 'reply_marker_refreshes', 'reply_markers', 'seen_events', 'sessions', 'settings', 'threads', 'wakes',
     ])
   })
 
@@ -160,10 +160,10 @@ describe('openDb / migrate', () => {
     const n = (table: string): number => up.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n
     expect(up.query<Record<string, unknown>, []>('SELECT ref, state, updated_at FROM inbox').all()).toEqual([{ ref: msgRef(1), state: 'queued', updated_at: 5 }])
     expect(up.query<Record<string, unknown>, []>('SELECT session_id, role FROM sessions').all()).toEqual([{ session_id: 's1', role: 'tools' }])
-    expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_deliveries')]).toEqual([1, 1, 0, 0])
+    expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_marker_refreshes'), n('reply_deliveries')]).toEqual([1, 1, 0, 0, 0])
     const indexes = up.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'reply_%' ORDER BY name").all()
     expect(indexes.map((i) => i.name)).toEqual([
-      'reply_deliveries_one', 'reply_deliveries_state', 'reply_deliveries_turn', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
+      'reply_deliveries_one', 'reply_deliveries_state', 'reply_deliveries_turn', 'reply_marker_refreshes_marker', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
     ])
     up.close()
     const backups = readdirSync(join(dirname(file), 'backups'))

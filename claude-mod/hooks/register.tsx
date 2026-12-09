@@ -69,7 +69,7 @@ const dropPendingAtom = atom({ plugin: 'tsukumo', key: 'dropPending' } as const,
 const replyQueueAtom = atom({ plugin: 'tsukumo', key: 'replyQueue' } as const, [])
 // In $.state, so a reload between a submit and its turn, or inside a delivery turn, still acks it (8.4).
 const submittedAtom = atom({ plugin: 'tsukumo', key: 'submittedReplies' } as const, [])
-const deliveryAtom = atom({ plugin: 'tsukumo', key: 'openDelivery' } as const, null)
+const deliveriesAtom = atom({ plugin: 'tsukumo', key: 'openDeliveries' } as const, [])
 
 // Module state: a reload starts it over, and session.start registers again
 // (a new secret, 9.3) and respawns attach (4.3).
@@ -103,6 +103,14 @@ let wantListen = false
  * Only then does a send say this session can listen (7.8), and a listener start.
  */
 let routerListens = false
+/**
+ * The router refused a listener because this session holds the assistant role
+ * (exit 3), and the mod has not heard so yet: its own designate call is still
+ * on its way. The session still waits (`wantListen` stays); no child is started
+ * until the role leaves, or the router says more (a register_session answer, a
+ * new reply marker).
+ */
+let listenRefused = false
 let listenRun = 0
 /** A listener loop is starting or running: a second start is a no-op. */
 let listenActive = false
@@ -224,6 +232,7 @@ async function registerSession($: EngineInterface): Promise<boolean> {
   // A router older than reply markers gives no count and knows no listener role: none is ever started against it (8.4).
   routerListens = typeof r.data.markers === 'number'
   wantListen = routerListens && r.data.markers > 0
+  listenRefused = false
   // The router revoked the old secret on the carry-over; nothing is left to send.
   if (previous === carried) {
     previous = null
@@ -231,6 +240,8 @@ async function registerSession($: EngineInterface): Promise<boolean> {
     previousHeldMarkers = false
   }
   await update($, statusAtom, () => r.data.status)
+  // Before the role shows, as wherever it comes from: a listener still ending must find it (listenAgainIfWaiting).
+  if (r.data.isAssistant) wantAttach = true
   await setRole($, r.data.isAssistant)
   return r.data.isAssistant
 }
@@ -245,11 +256,7 @@ async function reRegisterIfNeeded($: EngineInterface) {
 }
 
 async function reRegister($: EngineInterface) {
-  const isAssistant = await registerSession($)
-  if (isAssistant) {
-    wantAttach = true
-    startAttach($)
-  }
+  if (await registerSession($)) startAttach($)
   await ensureListener($)
 }
 
@@ -299,7 +306,10 @@ async function setRole($: EngineInterface, isAssistant: boolean) {
   if (isAssistant) {
     stopListen()
     void dropQueuedReplies($).catch(err => debug($, `drop replies: ${errText(err)}`))
-  } else await ensureListener($)
+    return
+  }
+  listenRefused = false
+  await ensureListener($)
 }
 
 function startAttach($: EngineInterface) {
@@ -515,11 +525,12 @@ function stopListen() {
 /**
  * Starts the listener child where this session waits for replies and has none
  * running. Never in the front desk session, nor in one that is about to be it
- * (`wantAttach`), nor against a router that does not know the role.
+ * (`wantAttach`) or that the router already takes for it (`listenRefused`),
+ * nor against a router that does not know the role.
  */
 async function ensureListener($: EngineInterface) {
   const isAssistant = await read($, isAssistantAtom)
-  if (isAssistant || wantAttach || !wantListen || !routerListens || listenActive || listenTimer) return
+  if (isAssistant || wantAttach || listenRefused || !wantListen || !routerListens || listenActive || listenTimer) return
   listenActive = true
   listenRun += 1
   void listenLoop($, listenRun).catch(err => debug($, `listen loop: ${errText(err)}`))
@@ -588,9 +599,14 @@ async function listenLoop($: EngineInterface, run: number) {
   if (code === ATTACH_EXIT.unknownRole) routerListens = false
   // Ended because this session took the role: its reply markers stay, and it listens again when the role leaves (setRole).
   if (code === ATTACH_EXIT.detached && ended === 'front_desk') return
+  // Refused for the same reason, by a router that gave this session the role before the mod heard of it.
+  if (code === ATTACH_EXIT.assistantAttached) {
+    listenRefused = true
+    return
+  }
   // Over for good (8.4): no timer, no turn end and no later check starts it again; the next register_session
   // answer, or the next result that carries a reply marker, does.
-  const isOver = code === ATTACH_EXIT.parentGone || code === ATTACH_EXIT.assistantAttached || code === ATTACH_EXIT.detached || code === ATTACH_EXIT.unknownRole
+  const isOver = code === ATTACH_EXIT.parentGone || code === ATTACH_EXIT.detached || code === ATTACH_EXIT.unknownRole
   if (!isOver) {
     if (wantListen) scheduleListen($)
     return
@@ -603,11 +619,14 @@ async function listenLoop($: EngineInterface, run: number) {
  * After the router ended the stream for `no_markers`: asked once whether this
  * session waits for a reply after all. A reply marker made while the stream
  * was ending is not seen in any order of the two answers otherwise (8.4).
- * Never as the front desk, which does not listen. The new child starts after
- * the backoff, as after a crash: two answers that disagree never spin.
+ * Never by the front desk nor by a session on its way to the role: both
+ * want the assistant's stream (`wantAttach`, set before the role is), and a
+ * session that has the role has no listener left besides (setRole). The new
+ * child starts after the backoff, as after a crash: two answers that disagree
+ * never spin.
  */
 async function listenAgainIfWaiting($: EngineInterface) {
-  if ((await read($, isAssistantAtom)) || wantAttach) return
+  if (wantAttach) return
   const r = await op($, { op: 'list_markers' })
   if (!r.ok || !Array.isArray(r.data) || !r.data.some(m => m.own)) return
   wantListen = true
@@ -620,7 +639,7 @@ async function onListenerEvent($: EngineInterface, ev: RouterToListener) {
       listenDelay = RESPAWN_FIRST_MS
       void pumpSubmit($)
       // The router is there again: a turn end it never heard of is told now (7.8 The delivery turn).
-      void closeDelivery($, open => open !== runningTurn).catch(err => debug($, `close delivery: ${errText(err)}`))
+      void closeDeliveries($, open => open !== runningTurn).catch(err => debug($, `close delivery: ${errText(err)}`))
       return
     case 'reply': {
       const reply = queuedReply(ev)
@@ -847,37 +866,40 @@ async function confirmReply($: EngineInterface, deliveryId: string, turnId: stri
 
 /**
  * A delivery turn: told to the router, and kept open until the router has
- * heard that its turn ended. The ack gives the turn nothing: its origin is
- * `other` already. Refused (the delivery expired, and the front desk has the
- * message): the turn ends, as a wake turn does after the role left, unless the
- * person typed into it. Open only once `started` was asked to the end, so a
- * `completed` never overtakes it; a turn that ended meanwhile is closed here.
+ * heard that its turn ended, whatever it answered: a refusal may follow a
+ * `started` that it took and whose answer was lost, and then it holds the turn
+ * open (7.8). The ack gives the turn nothing: its origin is `other` already.
+ * Refused (the delivery expired, and the front desk has the message, or it was
+ * answered meanwhile): the turn ends, as a wake turn does after the role left,
+ * unless the person typed into it. Open only once `started` was asked to the
+ * end, so a `completed` never overtakes it; a turn that ended meanwhile with
+ * no turn end to say so (another one runs) is closed here.
  */
 async function startDelivery($: EngineInterface, deliveryId: string, turnId: string) {
   await update($, submittedAtom, list => list.filter(id => id !== deliveryId))
-  if ((await confirmReply($, deliveryId, turnId)) === false) {
-    if (runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await endWakeTurn($, turnId, REPLY_GONE_TEXT)
-    return
-  }
-  await update($, deliveryAtom, () => ({ deliveryId, turnId }))
-  if (runningTurn !== turnId) await closeDelivery($, () => true)
+  const accepted = await confirmReply($, deliveryId, turnId)
+  await update($, deliveriesAtom, list => [...list.filter(d => d.deliveryId !== deliveryId), { deliveryId, turnId }])
+  if (accepted === false && runningTurn === turnId && !(await read($, turnAtom))?.isJoined) await endWakeTurn($, turnId, REPLY_GONE_TEXT)
+  // Its own only: a newer delivery turn may be running, and that one is not over.
+  if (runningTurn !== turnId) await closeDeliveries($, open => open === turnId)
 }
 
 /** Answers the router itself gave: asking again gets the same. Anything else is an answer that was lost. */
 const ROUTER_REFUSALS: ReadonlySet<string> = new Set(['unknown_op', 'invalid_request', 'unknown_session'])
 
 /**
- * ack_reply completed for the delivery whose turn is over. Kept open until
+ * ack_reply completed for each delivery whose turn is over. Kept open until
  * the router answers: while the answer is lost it is asked again when the next
  * turn starts, when any turn ends and when the listener stream comes back, so
  * the session is not held to the delivery turn's bounds by one lost call (7.8).
  */
-async function closeDelivery($: EngineInterface, isOver: (turnId: string) => boolean) {
-  const open = await read($, deliveryAtom)
-  if (!open || !isOver(open.turnId)) return
-  const r = await op($, { op: 'ack_reply', deliveryId: open.deliveryId, state: 'completed', turnId: open.turnId })
-  if (!r.ok && !ROUTER_REFUSALS.has(r.error)) return
-  await update($, deliveryAtom, d => (d?.deliveryId === open.deliveryId ? null : d))
+async function closeDeliveries($: EngineInterface, isOver: (turnId: string) => boolean) {
+  for (const open of await read($, deliveriesAtom)) {
+    if (!isOver(open.turnId)) continue
+    const r = await op($, { op: 'ack_reply', deliveryId: open.deliveryId, state: 'completed', turnId: open.turnId })
+    if (!r.ok && !ROUTER_REFUSALS.has(r.error)) continue
+    await update($, deliveriesAtom, list => list.filter(d => d.deliveryId !== open.deliveryId || d.turnId !== open.turnId))
+  }
 }
 
 async function onTurnStart($: EngineInterface, text: string, turnId: string) {
@@ -886,7 +908,7 @@ async function onTurnStart($: EngineInterface, text: string, turnId: string) {
   await update($, promptsAtom, () => [])
   const found = originAtStart(text, prompts)
   // Completed before this turn's own acks, so a lost turn end cannot leave the session capped at `other` (7.8).
-  await closeDelivery($, open => open !== turnId)
+  await closeDeliveries($, open => open !== turnId)
   const deliveryId = found.kind === 'wake' ? null : await deliveryIn($, text)
   if (deliveryId) {
     await update($, turnAtom, () => ({ turnId, origin: { kind: 'other' as const, detail: DELIVERY_DETAIL } }))
@@ -917,7 +939,7 @@ async function onTurnComplete($: EngineInterface, turnId: string) {
     await update($, inboxAtom, list => list.filter(r => r.wakeId !== wakeId))
   }
   // This turn's own, or an older one whose `completed` got no answer; never that of a turn already running.
-  await closeDelivery($, open => open !== runningTurn)
+  await closeDeliveries($, open => open !== runningTurn)
   const appended = await read($, appendedAtom)
   if (appended && appended.duringTurn !== turnId) {
     await update($, appendedAtom, () => null)
@@ -956,6 +978,7 @@ async function runTool($: EngineInterface, name: string, input: Readonly<Record<
   // This session now waits for replies: its listener starts, if it has none (8.4).
   if (result.ok && madeMarker(body.op, result.data)) {
     wantListen = true
+    listenRefused = false
     await ensureListener($)
   }
   return resultText(body.op, result)
@@ -1359,6 +1382,7 @@ async function onSessionEnd($: EngineInterface, sessionId: string, reason: strin
   }
   wantAttach = false
   wantListen = false
+  listenRefused = false
 }
 
 export const register: Register = (on, pluginOptions) => {

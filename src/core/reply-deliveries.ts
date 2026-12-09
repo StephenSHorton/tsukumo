@@ -230,15 +230,17 @@ export class ReplyDesk {
 
   /**
    * `ack_reply` from `sessionId` (8.4). Accepted only for its own delivery.
-   * `started` is accepted from `sent`, and again for the same turn; it opens
-   * the delivery turn, and a new one starting means the session's older one is
-   * over. `completed` ends the turn whatever became of the message meanwhile.
+   * `started` is accepted from `sent`; it opens the delivery turn, and a new
+   * one starting means the session's older one is over. Asked again for a turn
+   * still open (the first answer was lost) it is answered as it was, whatever
+   * became of the message meanwhile: the mod must hold that turn to end it.
+   * `completed` ends the turn, likewise.
    */
   ack(sessionId: string, id: string, state: 'started' | 'completed' | 'dropped', turnId: string | null): boolean {
     const d = this.io.repo.replyDeliveries.get(id)
     if (!d || d.sessionId !== sessionId) return false
     if (state === 'started') {
-      if (d.state !== 'sent') return d.state === 'started' && d.turnId === turnId
+      if (d.state !== 'sent') return d.turnOpen && d.turnId === turnId
       if (!this.move(d, 'started', { turnId, startedAt: this.io.now(), turnOpen: true })) return false
       for (const older of this.io.repo.replyDeliveries.turnsOpen(sessionId)) if (older.id !== id) this.turnOver(older)
       this.pump()

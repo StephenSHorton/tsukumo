@@ -322,7 +322,7 @@ export interface SendResult {
    * is `refused` with `draftId` and a why starting `draft_not_placed:` (15.6).
    */
   why: string
-  /** U21: id of the reply marker this send made or refreshed (7.8); the mod then starts its listener (8.4). */
+  /** U21: id of the reply marker this send made or refreshed, or that its draft, still waiting to be placed, refreshes once placed (7.8 row d); the mod then starts its listener (8.4). */
   marker?: string
 }
 

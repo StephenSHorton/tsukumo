@@ -212,7 +212,7 @@ export interface SendResult {
   draftId?: string
   tier: Tier
   why: string
-  /** U21: id of the reply marker this send made or refreshed (7.8). */
+  /** U21: id of the reply marker this send made or refreshed, or that its draft, still waiting to be placed, refreshes once placed (7.8 row d). */
   marker?: string
 }
 
@@ -301,7 +301,7 @@ export type AppendedWake = { wakeId: string; duringTurn: string | null }
 /** A delivery waiting for the submitter (U21, 8.4): the router's owner prompt, sent unchanged, and the message it carries. */
 export type QueuedReply = { deliveryId: string; prompt: string; ref: string }
 
-/** The delivery whose turn runs here, kept until `ack_reply completed` is sent (8.4). */
+/** A delivery turn this mod asked the router to start, kept until the router has answered its `ack_reply completed` (8.4). */
 export type OpenDelivery = { deliveryId: string; turnId: string }
 
 /** The session id and secret a /clear or /resume left behind, for re-registering (8.4); module memory only (9.3). */
@@ -327,7 +327,8 @@ declare module 'claude-code' {
       replyQueue: QueuedReply[]
       /** Ids of the deliveries this mod submitted, newest last: only these start a delivery turn (8.4). */
       submittedReplies: string[]
-      openDelivery: OpenDelivery | null
+      /** More than one only while an answer is lost: a newer delivery turn never takes an older one's place (8.4). */
+      openDeliveries: OpenDelivery[]
     }
   }
 }

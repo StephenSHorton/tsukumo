@@ -24,7 +24,7 @@ import { BUILTIN_DEFAULT_TIER, resolveTier, senderRuleMatches } from './policy.t
 import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import { ReplyDesk, type ReplyEvent } from './reply-deliveries.ts'
 import {
-  checkAwait, derivedLabel, expiryOf, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS, toMarkerStatus, toMarkerView,
+  applyDeferred, checkAwait, derivedLabel, expiryOf, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS, toMarkerStatus, toMarkerView,
   type MarkerMatches,
 } from './reply-markers.ts'
 import type {
@@ -255,6 +255,7 @@ class CoreEngineImpl implements CoreEngine {
       clearWorking: (ref) => this.clearWorking(ref),
       warn: (text) => this.warn(text),
       unwarn: (text) => void this.warnings.delete(text),
+      placed: (draftId) => void applyDeferred(this.repo, this.now(), draftId),
       gone: (draftId) => this.draftGone(draftId),
     })
     this.replies = new ReplyDesk({
@@ -1451,7 +1452,7 @@ class CoreEngineImpl implements CoreEngine {
         const r = draftOutcome(placed, d.why, conversation.name)
         // 7.8 row d: made once the first placement attempt has not ended the draft, so a refused send touches no reply marker.
         const stands = placed.state === 'placed' || placed.state === 'pending'
-        const marker = stands ? this.markSend(req, asked, conversation, thread, null, source, placed.id) : null
+        const marker = stands ? this.markSend(req, asked, conversation, thread, null, source, placed) : null
         return result(r.status, tier, r.why, { draftId: placed.id, ...(marker && { marker: marker.id }) })
       }
       const posted = await this.postLocked(adapter, { conversation: conversation.ref, thread, replyTo }, req.text, {
@@ -1467,7 +1468,8 @@ class CoreEngineImpl implements CoreEngine {
   /**
    * 7.8 rows a to e: the reply marker of a send that went out or became a
    * draft, so replies come back to the session that sent it. It waits from
-   * `asked`, when the send was asked for. None for the front desk session (it
+   * `asked`, when the send was asked for. A draft not placed yet leaves a
+   * reply marker that stands as it is (row d). None for the front desk session (it
    * receives everything), a session that never registered, one whose mod did
    * not say it can listen (an older mod: nothing would take the delivery), one
    * at its limit, or, in a delivery turn, a send to another conversation
@@ -1475,7 +1477,7 @@ class CoreEngineImpl implements CoreEngine {
    */
   private markSend(
     req: OpRequestOf<'send_as_me'>, asked: number, conversation: Conversation, thread: string | null, postedRef: string | null,
-    source: Source | null, draftId: string | null,
+    source: Source | null, draft: DraftRow | null,
   ): ReplyMarkerRow | null {
     const owner = this.repo.sessions.get(req.sessionId)
     if (!owner || owner.role === 'assistant' || req.canListen !== true) return null
@@ -1486,7 +1488,9 @@ class CoreEngineImpl implements CoreEngine {
     const place = placeOfSend({ platform: conversation.platform, conversation: conversation.ref, kind: conversation.kind, thread, postedRef, answered })
     const expiresAt = expiryOf(asked, { waitDays: req.waitDays })
     if (place === null || expiresAt === null) return null
-    return putReplyMarker(this.repo, asked, owner, place, { note: req.text, source: draftId === null ? 'post' : 'draft', draftId, expiresAt })
+    return putReplyMarker(this.repo, asked, owner, place, {
+      note: req.text, source: draft === null ? 'post' : 'draft', expiresAt, draft: draft && { id: draft.id, waits: draft.state === 'pending' },
+    })
   }
 
   /** In a delivery turn of `sessionId`: `ref` is an inbox item still open that is not the message of that turn's delivery. */
@@ -1504,19 +1508,17 @@ class CoreEngineImpl implements CoreEngine {
   }
 
   /**
-   * A draft ended `withdrawn` or `failed` (7.8 row d). The reply marker last
-   * made with it goes too, unless another draft of that session stands at the
-   * same conversation and thread: one still pending takes it over, and one
-   * placed since the session began to wait there keeps it for good.
+   * A draft ended `withdrawn` or `failed` (7.8 row d). What it would have
+   * changed of a reply marker is dropped. A reply marker made with it goes
+   * too, unless another draft still waits to refresh it: the one asked first
+   * whose change still applies takes it over, with its own note and life.
    */
   private draftGone(draftId: string): void {
+    this.repo.replyMarkers.takeDeferred(draftId)
     const gone: ReplyMarkerRow[] = []
     for (const m of this.repo.replyMarkers.byDraft(draftId)) {
-      const others = this.repo.drafts.standingAt(m.sessionId, m.conversation, m.thread).filter((d) => d.id !== draftId)
-      const pending = others.find((d) => d.state === 'pending')
-      if (pending) this.repo.replyMarkers.tie(m.id, pending.id)
-      else if (others.some((d) => d.createdAt >= m.createdAt)) this.repo.replyMarkers.tie(m.id, null)
-      else gone.push(m)
+      const takenOver = this.repo.replyMarkers.deferredFor(m.id).some((next) => applyDeferred(this.repo, this.now(), next.draftId))
+      if (!takenOver) gone.push(m)
     }
     this.removeMarkers(gone)
   }
@@ -1793,7 +1795,7 @@ class CoreEngineImpl implements CoreEngine {
     // Read again: the role may have moved while membership was asked.
     const owner = this.repo.sessions.get(req.sessionId)
     if (!owner || owner.role === 'assistant') return fail('front_desk')
-    const row = putReplyMarker(this.repo, this.now(), owner, place, { note: checked.note, source: 'await_reply', draftId: null, expiresAt: checked.expiresAt })
+    const row = putReplyMarker(this.repo, this.now(), owner, place, { note: checked.note, source: 'await_reply', expiresAt: checked.expiresAt, draft: null })
     if (!row) return fail('marker_limit', `this session already has ${REPLY_MARKER_LIMITS.perSession} live reply markers; clear one first`)
     return ok<'await_reply'>({ id: row.id, expiresAt: row.expiresAt })
   }
@@ -1820,8 +1822,10 @@ class CoreEngineImpl implements CoreEngine {
   /** `ack_reply` (8.4): the mod's word on a delivery it was sent. It gives the turn nothing: the origin stays `other`. */
   private ackReply(req: OpRequestOf<'ack_reply'>): OpResult<'ack_reply'> {
     const accepted = this.replies.ack(req.sessionId, req.deliveryId, req.state, req.turnId ?? null)
-    const conversation = accepted ? conversationOf(this.repo.replyDeliveries.get(req.deliveryId)?.ref ?? '') : null
-    if (conversation !== null && req.state === 'started') this.startTyping(conversation)
+    const delivery = accepted ? this.repo.replyDeliveries.get(req.deliveryId) : null
+    const conversation = delivery ? conversationOf(delivery.ref) : null
+    // Only work that is happening shows (6.3): a `started` asked again after its message was closed starts none.
+    if (conversation !== null && req.state === 'started' && delivery?.state === 'started') this.startTyping(conversation)
     // As ack_wake completed (R18): the turn is over, so no work is happening there.
     if (conversation !== null && req.state === 'completed') this.stopTyping(conversation)
     this.pump()

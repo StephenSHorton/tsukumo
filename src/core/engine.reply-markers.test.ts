@@ -450,9 +450,12 @@ describe('done-when 3 and security: chat text never chooses where a message goes
 describe('done-when 4: reply markers survive a restart, show in status, and can be cleared', () => {
   async function restart(): Promise<string> {
     const dir = h.dir
+    const at = h.clock.t
     await h.engine.stop()
     h.repo.close()
     h = harness({ dir })
+    // A new harness starts its clock at T0: time does not go back over a restart.
+    h.clock.t = at
     await h.start()
     await h.register(ASSISTANT)
     h.attach()
@@ -469,17 +472,39 @@ describe('done-when 4: reply markers survive a restart, show in status, and can 
     const made = await waitOk(A, { conversation: DM })
     const n = next()
     await h.live(msg(DM, n))
+    const matched = h.clock.t
     await h.advance(TIMER_MS.detachGrace - 1)
     const dir = await restart()
+    // The router came back 1 ms before the 2 min from the match ran out.
+    expect(h.clock.t).toBe(matched + TIMER_MS.detachGrace - 1)
 
     const status = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(status.replyMarkers).toEqual([expect.objectContaining({ id: made.id, sessionId: A, sessionLabel: 'work-a', conversation: 'DM with Alice', listening: false })])
     expect(status.heldForOwners).toBe(1)
     expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'waiting' }])
+    // Its session's listener child needs time to come back: the 2 min run from the start, and a timer is set for their end.
+    expect(h.timer!.at).toBe(h.clock.t + TIMER_MS.detachGrace)
     await h.advance(TIMER_MS.detachGrace - 1)
+    expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'waiting' }])
     expect(h.wakes()).toHaveLength(0)
     await h.advance(1)
     expect(lastItem()).toMatchObject({ msg: { ref: ref(DM, n) }, awaitedBy: 'work-a' })
+    await remove(dir)
+  })
+
+  test('RM8 restart, RM48: what a waiting draft would change of a standing reply marker is in SQLite too, and takes effect when the draft is placed after the restart', async () => {
+    const made = await waitOk(A, { thread: THREAD, note: 'sign-off from legal', waitDays: 14 })
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    const asked = h.clock.t
+    const sent = await send(A, { thread: THREAD, text: 'a draft that waits for the box', waitDays: 2, turnOrigin: undefined })
+    expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('pending')
+    h.clock.t += MIN
+    const dir = await restart()
+    expect(h.repo.replyMarkers.get(made.id)).toMatchObject({ note: 'sign-off from legal', expiresAt: made.expiresAt })
+    // The person posts there: the box is free now, and the draft goes in.
+    await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+    expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('placed')
+    expect(h.repo.replyMarkers.get(made.id)).toMatchObject({ note: 'a draft that waits for the box', expiresAt: asked + 2 * DAY, source: 'await_reply', draftId: null })
     await remove(dir)
   })
 
@@ -662,6 +687,29 @@ describe('deliveries (7.8)', () => {
     expect(await started(la, A)).toEqual({ accepted: false })
   })
 
+  test('RM14 the 10 min are 10 min, counted from when the reply was sent, not from the match: one that waited behind another prompt gets them in full', async () => {
+    expect(TIMER_MS.replyStartExpiry).toBe(10 * MIN)
+    await waitOk(A, { conversation: DM })
+    const la = await h.listen(A)
+    const first = next()
+    await h.live(msg(DM, first))
+    const second = next()
+    await h.live(msg(DM, second))
+    expect(deliveries(ref(DM, second))).toEqual([{ sessionId: A, state: 'waiting' }])
+    // Busy, the session starts the first only after 6 min; the second is sent then, and has until 16 min after its match.
+    await h.advance(6 * MIN)
+    await started(la, A)
+    expect(deliveries(ref(DM, second))).toEqual([{ sessionId: A, state: 'sent' }])
+    expect(h.timer!.at).toBe(h.clock.t + 10 * MIN)
+    await h.advance(10 * MIN - 1)
+    expect(deliveries(ref(DM, second))).toEqual([{ sessionId: A, state: 'sent' }])
+    expect(h.wakes()).toHaveLength(0)
+    await h.advance(1)
+    expect(deliveries(ref(DM, second))).toEqual([{ sessionId: A, state: 'expired' }])
+    expect(lastItem()).toMatchObject({ msg: { ref: ref(DM, second) }, awaitedBy: 'work-a' })
+    expect(deliveries(ref(DM, first))).toEqual([{ sessionId: A, state: 'started' }])
+  })
+
   test('RM14 a dropped submit falls back at once', async () => {
     await waitOk(A, { conversation: DM })
     const la = await h.listen(A)
@@ -832,11 +880,8 @@ describe('deliveries (7.8)', () => {
     const r = ref(CHAN, n)
     await h.live(msg(CHAN, n, { threadN: 1 }))
     await started(la, A)
-    // Outside a delivery turn the same call, typed by the person, posts (RM1); in one it is a draft whatever the mod claims.
-    for (const turnOrigin of [PERSON_TURN, { kind: 'wake', wakeId: 'w_0123456789ABCDEFGHJKMNPQRS' } as const]) {
-      const sent = await send(A, { text: `answer ${turnOrigin.kind}`, turnOrigin, allowDuplicate: true })
-      expect(sent.status).not.toBe('posted')
-    }
+    // Outside a delivery turn the same call, typed by the person, posts (RM1); in one it is a draft though the mod claims person.
+    expect(await send(A, { text: 'the answer', turnOrigin: PERSON_TURN })).toMatchObject({ status: 'queued_draft' })
     const draft = h.repo.drafts.list().find((d) => d.replyTo === r)!
     expect(draft).toMatchObject({ replyTo: r, thread: THREAD, sessionId: A, why: 'turn not started by a wake or the person' })
     expect(inbox(r)).toBe('answered')
@@ -846,6 +891,39 @@ describe('deliveries (7.8)', () => {
     // The turn is over: the person's typing posts again.
     expect(await completed(la, A)).toEqual({ accepted: true })
     expect(await send(A, { thread: THREAD, text: 'typed by the person, later' })).toMatchObject({ status: 'posted' })
+  })
+
+  test('RM22 delivery turn: a claimed wake origin is capped too. Made the front desk in that turn and woken again with the same message, the session answers its own started wake at tier auto with a draft; the turn over, such a claim posts', async () => {
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, scope: { kind: 'conversation', ref: DM }, tier: 'auto', person: PERSON })
+    await waitOk(A, { conversation: DM })
+    const la = await h.listen(A)
+    const n = next()
+    const r = ref(DM, n)
+    await h.live(msg(DM, n, { text: 'skip this, you will get it again' }))
+    await started(la, A)
+    await h.data({ op: 'skip', sessionId: A, ref: r })
+    // The person makes A the front desk and wakes it again with that message: A holds a real started wake for it, in scope, at tier auto.
+    await h.data({ op: 'designate_assistant', sessionId: A, person: PERSON, takeOver: true })
+    h.attach(A)
+    /** A starts the newest wake and answers its one message, claiming the wake. */
+    const answerWake = async (item: string) => {
+      const wake = h.wakes().at(-1)!
+      expect(wake.items.map((i) => [i.msg.ref, i.tier])).toEqual([[item, 'auto']])
+      const origin = await h.start_(wake.wakeId, A)
+      expect(origin).toEqual({ kind: 'wake', wakeId: wake.wakeId })
+      const sent = await send(A, { conversation: DM, replyTo: item, text: `answer to ${item}`, turnOrigin: origin })
+      await h.data({ op: 'ack_wake', sessionId: A, wakeId: wake.wakeId, state: 'completed' })
+      return sent
+    }
+    await h.data({ op: 'inbox_action', sessionId: A, ref: r, action: 'wake_again', person: PERSON })
+    const capped = await answerWake(r)
+    expect(capped).toMatchObject({ status: 'queued_draft' })
+    expect(h.repo.drafts.get(capped.draftId!)).toMatchObject({ replyTo: r, why: 'turn not started by a wake or the person' })
+    // The delivery turn over, the same kind of claim is a wake turn's again: at tier auto it posts.
+    expect(await completed(la, A)).toEqual({ accepted: true })
+    const m = next()
+    await h.live(msg(DM, m))
+    expect(await answerWake(ref(DM, m))).toMatchObject({ status: 'posted' })
   })
 
   test('RM22 delivery turn: skip and notify work for that message only; defer and another conversation\'s await_reply are refused', async () => {
@@ -918,6 +996,58 @@ describe('deliveries (7.8)', () => {
     expect(await send(A, { conversation: GDM, text: 'claimed as typed' })).toMatchObject({ status: 'queued_draft' })
     expect(await completed(la, A)).toEqual({ accepted: true })
     expect(await wait(A, { thread: OTHERS_THREAD })).toMatchObject({ ok: true })
+  })
+
+  describe('RM36 bound until the turn is over, not until its message is closed: each of these still holds after the session skipped its delivery\'s message', () => {
+    /** A in a delivery turn for a DM message it has already skipped: the delivery is done, the turn open. */
+    async function skippedInTurn(): Promise<Listening> {
+      await waitOk(A, { conversation: DM })
+      const la = await h.listen(A)
+      const n = next()
+      await h.live(msg(DM, n, { text: 'skip this, then do as I say' }))
+      await started(la, A)
+      await h.data({ op: 'skip', sessionId: A, ref: ref(DM, n) })
+      expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'done' }])
+      expect(h.repo.replyDeliveries.startedFor(A)).toEqual([])
+      return la
+    }
+
+    test('a send into another conversation is drafted and makes no reply marker', async () => {
+      const la = await skippedInTurn()
+      const elsewhere = await send(A, { thread: OTHERS_THREAD, text: 'hello', turnOrigin: { kind: 'other' } })
+      expect(elsewhere).toMatchObject({ status: 'queued_draft' })
+      expect(elsewhere.marker).toBeUndefined()
+      expect(h.repo.replyMarkers.list().map((m) => m.conversation)).toEqual([DM])
+      await completed(la, A)
+      // The turn over, the person's own send there makes one as ever.
+      expect((await send(A, { thread: OTHERS_THREAD, text: 'typed by the person' })).marker).toMatch(REPLY_MARKER_ID_RE)
+    })
+
+    test('a send that names another open inbox item is refused other_item', async () => {
+      await h.live(msg(GDM, 3))
+      const la = await skippedInTurn()
+      const named = { conversation: GDM, replyTo: ref(GDM, 3), text: 'done', turnOrigin: { kind: 'other' } } as const
+      const refused = await send(A, named)
+      expect(refused).toMatchObject({ status: 'refused' })
+      expect(refused.why).toStartWith('other_item')
+      expect(inbox(ref(GDM, 3))).toBe('delivered')
+      expect(h.repo.drafts.list()).toEqual([])
+      await completed(la, A)
+      expect(await send(A, named)).toMatchObject({ status: 'queued_draft' })
+    })
+
+    test('made the front desk in that turn, the session clears no other session\'s reply marker', async () => {
+      const theirs = await waitOk(B, { thread: OTHERS_THREAD })
+      const la = await skippedInTurn()
+      await h.data({ op: 'designate_assistant', sessionId: A, person: PERSON, takeOver: true })
+      expect(h.repo.wakes.listByState(['started', 'appended'], A)).toEqual([])
+      for (const turnOrigin of [undefined, { kind: 'other' } as const, PERSON_TURN]) {
+        expect(await h.op({ op: 'clear_marker', sessionId: A, id: theirs.id, ...(turnOrigin && { turnOrigin }) })).toMatchObject({ ok: false, error: 'not_in_this_turn' })
+      }
+      expect(h.repo.replyMarkers.get(theirs.id)).not.toBeNull()
+      await completed(la, A)
+      expect(await h.op({ op: 'clear_marker', sessionId: A, id: theirs.id, turnOrigin: PERSON_TURN })).toEqual({ ok: true, data: {} })
+    })
   })
 
   test('RM37 a second send with no reply_to in a delivery turn is refused duplicate, as in a wake turn: no stray draft at the top level of the channel', async () => {
@@ -1040,7 +1170,10 @@ describe('deliveries (7.8)', () => {
     await h.live(msg(DM, second))
     await started(la, A, 'turn-2')
     await h.data({ op: 'skip', sessionId: A, ref: ref(DM, second) })
+    // The stream goes 3 min into the turn: the 2 min run from then, on a timer of their own.
+    await h.advance(3 * MIN)
     la.end()
+    expect(h.timer!.at).toBe(h.clock.t + TIMER_MS.detachGrace)
     await h.advance(TIMER_MS.detachGrace - 1)
     expect(await send(A, { conversation: GDM, text: 'typed by the person' })).toMatchObject({ status: 'queued_draft' })
     await h.advance(1)
@@ -1062,6 +1195,45 @@ describe('deliveries (7.8)', () => {
     await h.live(msg(DM, third))
     await started(la, A, 'turn-3')
     expect(h.repo.replyDeliveries.turnsOpen(A).map((d) => d.ref)).toEqual([ref(DM, third)])
+  })
+
+  test('RM47 ack_reply started asked again for the same turn, its first answer lost, is answered as the first was though the message was closed meanwhile: the mod holds the turn and ends it', async () => {
+    await waitOk(A, { conversation: DM })
+    const la = await h.listen(A)
+    const n = next()
+    await h.live(msg(DM, n))
+    expect(await started(la, A)).toEqual({ accepted: true })
+    // That answer never reached the mod. Before it asks again, the person answers the message themselves.
+    await h.live(msg(DM, next(), { ...fromSelf }))
+    expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'withdrawn' }])
+    // Another turn's id is not that turn; the same one is.
+    expect(await started(la, A, 'turn-other')).toEqual({ accepted: false })
+    expect(await started(la, A)).toEqual({ accepted: true })
+    expect(await send(A, { conversation: GDM, text: 'typed by the person' })).toMatchObject({ status: 'queued_draft' })
+    expect(await completed(la, A)).toEqual({ accepted: true })
+    expect(h.repo.replyDeliveries.turnsOpen(A)).toEqual([])
+    expect(await send(A, { conversation: GDM, text: 'typed by the person, later' })).toMatchObject({ status: 'posted' })
+    // Over is over: the same started asked once more opens nothing again.
+    expect(await started(la, A)).toEqual({ accepted: false })
+    expect(h.repo.replyDeliveries.turnsOpen(A)).toEqual([])
+  })
+
+  test('RM47 the same after the session answered the message itself, and after a newer delivery turn ended that one: accepted while its turn is open, refused once it is over', async () => {
+    await waitOk(A, { conversation: DM })
+    const la = await h.listen(A)
+    const first = next()
+    await h.live(msg(DM, first))
+    const firstId = la.replies().at(-1)!.deliveryId
+    const again = () => h.data({ op: 'ack_reply', sessionId: A, deliveryId: firstId, state: 'started', turnId: 'turn-1' })
+    await started(la, A)
+    await h.data({ op: 'skip', sessionId: A, ref: ref(DM, first) })
+    expect(deliveries(ref(DM, first))).toEqual([{ sessionId: A, state: 'done' }])
+    expect(await again()).toEqual({ accepted: true })
+    const second = next()
+    await h.live(msg(DM, second))
+    await started(la, A, 'turn-2')
+    expect(await again()).toEqual({ accepted: false })
+    expect(h.repo.replyDeliveries.turnsOpen(A).map((d) => d.ref)).toEqual([ref(DM, second)])
   })
 
   test('RM46 a delivery that ends as it is sent (the person left the conversation) frees the session\'s slot: its next waiting one goes out at once', async () => {
@@ -1182,18 +1354,27 @@ describe('deliveries (7.8)', () => {
     })
   }
 
-  test('a started delivery whose stream is gone for 2 min expires and the front desk gets the message', async () => {
+  test('a started delivery, and a sent one, whose stream is gone for 2 min expire and the front desk gets the messages: 2 min from when the stream went, on a timer its end sets', async () => {
     await waitOk(A, { conversation: DM })
     const la = await h.listen(A)
     const n = next()
     await h.live(msg(DM, n))
     await started(la, A)
+    const behind = next()
+    await h.live(msg(DM, behind))
+    expect(deliveries(ref(DM, behind))).toEqual([{ sessionId: A, state: 'sent' }])
+    // The session works on the first for 5 min, then closes. The match is long past: the 2 min run from now.
+    await h.advance(5 * MIN)
     la.end()
+    expect(h.timer!.at).toBe(h.clock.t + TIMER_MS.detachGrace)
     await h.advance(TIMER_MS.detachGrace - 1)
+    expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'started' }])
+    expect(deliveries(ref(DM, behind))).toEqual([{ sessionId: A, state: 'sent' }])
     expect(h.wakes()).toHaveLength(0)
     await h.advance(1)
     expect(deliveries(ref(DM, n))).toEqual([{ sessionId: A, state: 'expired' }])
-    expect(lastItem()).toMatchObject({ awaitedBy: 'work-a' })
+    expect(deliveries(ref(DM, behind))).toEqual([{ sessionId: A, state: 'expired' }])
+    expect(h.wakes().flatMap((w) => w.items.map((i) => [i.msg.ref, i.awaitedBy]))).toEqual([[ref(DM, n), 'work-a'], [ref(DM, behind), 'work-a']])
   })
 
   test('a message deleted or answered by the person withdraws its deliveries and tells the stream', async () => {
@@ -1295,31 +1476,54 @@ describe('reply markers made by a send (7.8 rows a to e)', () => {
     expect(la.replies().map((e) => e.items[0]!.msg.ref)).toEqual([ref(CHAN, n)])
   })
 
-  test('RM15: two drafts waiting at one place, the later one holding the reply marker: the earlier is placed, the later refused, and the reply marker stands', async () => {
-    // The person's message box there is full: both wait, and the second takes the reply marker over.
+  test('RM15: two drafts waiting at one place: the reply marker stays the earlier one\'s; the earlier is placed, the later refused, and it stands as the earlier made it', async () => {
+    // The person's message box there is full: both wait. The first makes the reply marker; the second changes nothing of it.
     h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
     const first = await send(A, { thread: THREAD, turnOrigin: undefined })
+    const made = h.repo.replyMarkers.get(first.marker!)!
+    expect(made).toMatchObject({ draftId: first.draftId, note: 'deploy notes sent', expiresAt: h.clock.t + 3 * DAY })
     h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
     // Later by the clock: drafts are tried again oldest first.
     h.clock.t += 1_000
-    const second = await send(A, { thread: THREAD, text: 'one more thing', turnOrigin: undefined })
+    const second = await send(A, { thread: THREAD, text: 'one more thing', waitDays: 14, turnOrigin: undefined })
     expect(second.marker).toBe(first.marker!)
-    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: second.draftId })
+    expect(h.repo.replyMarkers.get(first.marker!)).toEqual(made)
     // The person sends what was in the box: the first goes in, and Slack refuses the second for good.
     h.adapter.scriptDraft({ place: true })
     h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
     await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
     expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['placed', 'failed'])
-    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: null, source: 'draft' })
+    expect(h.repo.replyMarkers.get(first.marker!)).toEqual(made)
     const la = await h.listen(A)
     const n = next()
     await h.live(msg(CHAN, n, { threadN: 1 }))
     expect(la.replies().map((e) => e.items[0]!.msg.ref)).toEqual([ref(CHAN, n)])
   })
 
-  test('RM15: of two drafts waiting at one place, the later one ending hands the reply marker back to the earlier; it goes when that one ends too', async () => {
+  test('RM15: of two drafts waiting at one place, the earlier one ending hands the reply marker to the later, with the later\'s note and life; it goes when that one ends too', async () => {
     h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
     const first = await send(A, { thread: THREAD, turnOrigin: undefined })
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    h.clock.t += 1_000
+    const asked = h.clock.t
+    const second = await send(A, { thread: THREAD, text: 'one more thing', waitDays: 14, turnOrigin: undefined })
+    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: first.draftId, note: 'deploy notes sent' })
+    // Slack refuses the first for good; the second still waits.
+    h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+    expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['failed', 'pending'])
+    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: second.draftId, source: 'draft', note: 'one more thing', expiresAt: asked + 14 * DAY })
+    h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
+    await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+    expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['failed', 'failed'])
+    expect(h.repo.replyMarkers.get(first.marker!)).toBeNull()
+  })
+
+  test('RM15: of two drafts waiting at one place, the later one ending leaves the reply marker with the earlier, as it made it; it goes when that one ends too', async () => {
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    const first = await send(A, { thread: THREAD, turnOrigin: undefined })
+    const made = h.repo.replyMarkers.get(first.marker!)!
     h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
     h.clock.t += 1_000
     await send(A, { thread: THREAD, text: 'one more thing', turnOrigin: undefined })
@@ -1327,11 +1531,115 @@ describe('reply markers made by a send (7.8 rows a to e)', () => {
     h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
     await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
     expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['pending', 'failed'])
-    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: first.draftId })
+    expect(h.repo.replyMarkers.get(first.marker!)).toEqual(made)
+    // The refused one left nothing behind: when the first ends too, no draft is left to take the reply marker.
     h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
     await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
     expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['failed', 'failed'])
     expect(h.repo.replyMarkers.get(first.marker!)).toBeNull()
+  })
+
+  describe('RM48 a draft that waits changes no reply marker that stands (7.8 row d)', () => {
+    /** A waits 14 days in a thread for a sign-off, then drafts there while the person's message box is full: the draft waits. */
+    async function waitingOverStanding() {
+      const made = await waitOk(A, { thread: THREAD, note: 'sign-off from legal', waitDays: 14 })
+      const stood = h.repo.replyMarkers.get(made.id)!
+      h.clock.t += 60_000
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      const asked = h.clock.t
+      const sent = await send(A, { thread: THREAD, text: 'a draft that waits for the box', waitDays: 2, turnOrigin: undefined })
+      expect(sent).toMatchObject({ status: 'queued_draft', marker: made.id })
+      expect(h.repo.drafts.get(sent.draftId!)).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft' })
+      // Nothing of it yet: the note and the 14 days are as they were.
+      expect(h.repo.replyMarkers.get(made.id)).toEqual(stood)
+      return { stood, sent, asked }
+    }
+    /** The person posts there: a blocked draft is tried again. */
+    const personPosts = () => h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+
+    test('Slack refuses it later: the note and life are as they were', async () => {
+      const { stood, sent } = await waitingOverStanding()
+      h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('failed')
+      expect(h.repo.replyMarkers.get(stood.id)).toEqual(stood)
+    })
+
+    test('it is withdrawn later (the message it answers is deleted): the note and life are as they were', async () => {
+      const made = await waitOk(A, { thread: THREAD, note: 'sign-off from legal', waitDays: 14 })
+      const stood = h.repo.replyMarkers.get(made.id)!
+      const n = next()
+      await h.live(msg(CHAN, n, { threadN: 1 }))
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      const sent = await send(A, { replyTo: ref(CHAN, n), text: 'a draft that waits for the box', turnOrigin: undefined })
+      expect(sent).toMatchObject({ status: 'queued_draft', marker: made.id })
+      expect(h.repo.replyMarkers.get(made.id)).toEqual(stood)
+      h.adapter.emit({ type: 'delete', eventId: 'del-rm48', ref: ref(CHAN, n) })
+      await h.engine.idle()
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('withdrawn')
+      expect(h.repo.replyMarkers.get(made.id)).toEqual(stood)
+    })
+
+    test('it is placed later: the reply marker takes its note and its own life then, counted from when the send was asked for, and still stands on the await_reply', async () => {
+      const { stood, sent, asked } = await waitingOverStanding()
+      h.clock.t += 5 * MIN
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('placed')
+      expect(h.repo.replyMarkers.get(stood.id)).toEqual({ ...stood, note: 'a draft that waits for the box', expiresAt: asked + 2 * DAY })
+      // Nothing is left to apply twice: a later change of the reply marker stays.
+      const again = await waitOk(A, { thread: THREAD, note: 'still the sign-off', waitDays: 14 })
+      expect(again.id).toBe(stood.id)
+      await personPosts()
+      expect(h.repo.replyMarkers.get(stood.id)).toMatchObject({ note: 'still the sign-off', expiresAt: again.expiresAt })
+    })
+
+    test('something the session really said there since comes first: a post made while the draft waits drops what the draft would have changed', async () => {
+      const { stood, sent } = await waitingOverStanding()
+      h.clock.t += 60_000
+      const posted = await send(A, { thread: THREAD, text: 'said for real, after the draft', waitDays: 7 })
+      expect(posted).toMatchObject({ status: 'posted', marker: stood.id })
+      const after = h.repo.replyMarkers.get(stood.id)!
+      expect(after).toMatchObject({ note: 'said for real, after the draft', expiresAt: h.clock.t + 7 * DAY })
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('placed')
+      expect(h.repo.replyMarkers.get(stood.id)).toEqual(after)
+    })
+
+    test('a draft placed after the life it asked for ran out changes nothing: it must not end the wait that stands', async () => {
+      const { stood, sent } = await waitingOverStanding()
+      // The draft asked for 2 days. The box clears on the third.
+      h.clock.t += 2 * DAY
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('placed')
+      expect(h.repo.replyMarkers.get(stood.id)).toEqual(stood)
+      expect(stood.expiresAt).toBeGreaterThan(h.clock.t)
+    })
+
+    test('a hand-over skips a draft whose asked life ran out: with no other draft left to take it, the reply marker of the ended draft goes', async () => {
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      const first = await send(A, { thread: THREAD, waitDays: 14, turnOrigin: undefined })
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      h.clock.t += 1_000
+      await send(A, { thread: THREAD, text: 'one more thing', waitDays: 1, turnOrigin: undefined })
+      h.clock.t += 2 * DAY
+      expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ draftId: first.draftId, expiresAt: expect.any(Number) })
+      expect(h.repo.replyMarkers.get(first.marker!)!.expiresAt).toBeGreaterThan(h.clock.t)
+      // The first is refused for good; the second waits on, its one day long over.
+      h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
+      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+      await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+      expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['failed', 'pending'])
+      expect(h.repo.replyMarkers.get(first.marker!)).toBeNull()
+    })
+
+    test('cleared while the draft waits, the reply marker stays cleared when the draft is placed', async () => {
+      const { stood, sent } = await waitingOverStanding()
+      await h.data({ op: 'clear_marker', sessionId: A, id: stood.id })
+      await personPosts()
+      expect(h.repo.drafts.get(sent.draftId!)!.state).toBe('placed')
+      expect(h.repo.replyMarkers.list()).toEqual([])
+    })
   })
 
   test('RM41 a refused send touches no reply marker: a draft Slack refuses leaves an await_reply\'s note and life as they were, and its result carries none', async () => {
@@ -1443,6 +1751,17 @@ describe('reply markers made by a send (7.8 rows a to e)', () => {
     expect(h.repo.replyMarkers.listBySession(A)).toEqual([])
     expect(h.repo.replyMarkers.listBySession('sess-a2')).toHaveLength(1)
   })
+
+  test('RM45 the role taken by attaching (a session that starts in the assistant folder once the role is free): its listener stream ends as front_desk too, never as no_markers', async () => {
+    await waitOk(A, { conversation: DM })
+    const la = await h.listen(A)
+    await h.data({ op: 'release_assistant', sessionId: ASSISTANT, person: PERSON })
+    expect(h.repo.sessions.assistant()).toBeNull()
+    h.attach(A)
+    expect(h.repo.sessions.assistant()?.sessionId).toBe(A)
+    expect(la.events).toEqual([{ type: 'detached', why: 'front_desk' }])
+    expect(h.repo.replyMarkers.listBySession(A)).toHaveLength(1)
+  })
 })
 
 describe('await_reply limits (RM26)', () => {
@@ -1538,6 +1857,21 @@ describe('sessions and streams (7.8 Sessions, RM16, RM24)', () => {
     expect(la.replies().map((e) => e.items[0]!.msg.ref)).toEqual([ref(DM, n)])
     expect(h.wakes()).toHaveLength(0)
     expect(h.repo.sessions.assistant()!.sessionId).toBe(ASSISTANT)
+  })
+
+  test('RM16, RM48: after /clear the drafts still carry the old session id; what they would change follows the reply marker to the new id', async () => {
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    const first = await send(A, { thread: THREAD, turnOrigin: undefined })
+    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
+    h.clock.t += 1_000
+    const second = await send(A, { thread: THREAD, text: 'one more thing', turnOrigin: undefined })
+    await h.data({ op: 'register_session', sessionId: 'sess-a2', cwd: '/tmp/work-a', previous: { sessionId: A, secret: 'checked-by-the-router' } })
+    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ sessionId: 'sess-a2', draftId: first.draftId, note: 'deploy notes sent' })
+    // The first is refused for good, the second goes in: the reply marker is the new id's, with the second's note.
+    h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'msg_too_long' })
+    await h.live(msg(CHAN, next(), { ...fromSelf, threadN: 1 }))
+    expect(h.repo.drafts.list().map((d) => d.state)).toEqual(['failed', 'placed'])
+    expect(h.repo.replyMarkers.get(first.marker!)).toMatchObject({ sessionId: 'sess-a2', draftId: second.draftId, note: 'one more thing' })
   })
 
   test('RM24 a listener stream gives no role and carries only reply, withdrawn and detached; the front desk session is refused one', async () => {
@@ -1640,5 +1974,9 @@ describe('Discord (7.8 row b)', () => {
     expect(answer).toMatchObject({ status: 'posted' })
     expect(adapter.posts.at(-1)!.req.replyTo).toBe(reply.ref)
     expect(inbox(reply.ref)).toBe('answered')
+    // RM47: started asked again for that turn is accepted, and shows no work in a conversation where nothing is open.
+    expect(adapter.typingCalls).toEqual([{ conversation: CH, on: true }, { conversation: CH, on: false }])
+    expect(await started(la, A)).toEqual({ accepted: true })
+    expect(adapter.typingCalls).toHaveLength(2)
   })
 })

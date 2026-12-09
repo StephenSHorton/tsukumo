@@ -2444,8 +2444,8 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     expect(session.appended().filter(r => JSON.stringify(r.message).includes('went to the front desk'))).toHaveLength(1)
     await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: true, reason: 'aborted' })
     await w.clock.settle()
-    // Refused, so nothing is left open to complete.
-    expect(w.ops('ack_reply').map(r => r.state)).toEqual(['started'])
+    // Refused, and completed all the same: an earlier started the mod got no answer to may have opened the turn (RM47).
+    expect(w.ops('ack_reply').map(r => r.state)).toEqual(['started', 'completed'])
   })
 
   test('a refused delivery whose turn the person typed into goes on', async ($, on) => {
@@ -2633,11 +2633,62 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     expect(listeners(w)).toHaveLength(2)
   })
 
-  test('after exit 4 with nothing waited for, the one question is all: no listener, and none asked as the front desk', async ($, on) => {
+  test('after exit 4 with nothing waited for, the one question is all: no listener', async ($, on) => {
     const w = world(on, { answer: registered(1), listener: { chunks: [LISTEN, line({ type: 'detached', why: 'no_markers' })], code: 4 } })
     await start($)
     await w.clock.advance(120_000)
     expect(w.ops('list_markers')).toHaveLength(1)
+    expect(listeners(w)).toHaveLength(1)
+  })
+
+  test('RM45 (mod): the front desk has no listener and asks nothing: what the stream it had says after the role came (a reply, then detached no_markers) is not submitted, not acked, and no list_markers follows', async ($, on) => {
+    let say: (text: string) => void = () => {}
+    let end: (text: string) => void = () => {}
+    const said = new Promise<string>(resolve => (say = resolve))
+    const ending = new Promise<string>(resolve => (end = resolve))
+    const { w, submitted } = await listening($, on, [], {
+      // It has a reply marker of its own all along: asked, it would be told so.
+      answer: r => registered(1)(r) ?? waiting(r), listener: { chunks: [LISTEN, said, ending], code: 4 }, attach: { chunks: [HELLO], hold: NEVER },
+    })
+    expect((await commandAs($, 'assistant here', 'composer')).text).toBe('This session is now your chat assistant.')
+    await w.clock.settle()
+    say(line(replyEvent()))
+    await w.clock.settle()
+    expect(submitted).toEqual([])
+    end(line({ type: 'detached', why: 'no_markers' }))
+    await w.clock.advance(30_000)
+    expect(submitted).toEqual([])
+    expect(w.ops('ack_reply')).toEqual([])
+    expect(w.ops('list_markers')).toEqual([])
+    expect(listeners(w)).toHaveLength(1)
+  })
+
+  test('RM45 (mod): nor is it asked by a session on its way to the role: the folder\'s session, attaching once the role is free, asks nothing when its stream ends for no_markers', async ($, on) => {
+    let assistant: RouterStatus['assistant'] = { sessionId: 'sess-lead', attachedAt: 0 }
+    let roleHolder: RouterStatus['roleHolder'] = { sessionId: 'sess-lead', held: false }
+    let end: (text: string) => void = () => {}
+    const ending = new Promise<string>(resolve => (end = resolve))
+    const setup: Setup = {
+      // It has a reply marker of its own all along: asked, it would be told so.
+      answer: r => registered(1)(r) ?? waiting(r),
+      attach: { chunks: [], code: 3 },
+      listener: { chunks: [LISTEN, ending], code: 4 },
+      socket: () => ({ ...QUIET, assistant, roleHolder }),
+    }
+    const w = world(on, setup)
+    await start($, ASSISTANT_DIR)
+    await w.clock.settle()
+    // Refused the role, it listens like any other session.
+    expect(listeners(w)).toHaveLength(1)
+    // Nobody holds the role any more: it attaches for it. Its hello has not come yet.
+    setup.attach = { chunks: [], hold: NEVER }
+    assistant = null
+    roleHolder = null
+    await w.clock.advance(30_000)
+    expect(w.spawns).toHaveLength(3)
+    end(line({ type: 'detached', why: 'no_markers' }))
+    await w.clock.advance(30_000)
+    expect(w.ops('list_markers')).toEqual([])
     expect(listeners(w)).toHaveLength(1)
   })
 
@@ -2701,6 +2752,46 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     await here
     await w.clock.settle()
     expect(w.ops('ack_reply').map(r => [r.deliveryId, r.state])).toEqual([[REPLY, 'dropped']])
+  })
+
+  test('RM45 (mod): a turn that ends while this session\'s own designate_assistant call is in flight starts a listener the router refuses (exit 3): the session still knows that it waits, and listens again when the role leaves', async ($, on) => {
+    let release: (text: string) => void = () => {}
+    const later = new Promise<string>(resolve => (release = resolve))
+    let answerOp: () => void = () => {}
+    const opHeld = new Promise<void>(resolve => (answerOp = resolve))
+    const setup: Setup = {
+      answer: registered(1),
+      listener: { chunks: [LISTEN, later], code: 4 },
+      attach: { chunks: [HELLO], hold: NEVER },
+      hold: r => {
+        if (r.op !== 'designate_assistant') return undefined
+        release(line({ type: 'detached', why: 'front_desk' }))
+        return opHeld
+      },
+    }
+    const w = world(on, setup)
+    await start($)
+    await w.clock.settle()
+    await $.turn.start({ text: 'my own work', turnId: 't1' })
+    const here = commandAs($, 'assistant here', 'composer')
+    await w.clock.settle()
+    expect(listeners(w)).toHaveLength(1)
+    // The router has given this session the role and refuses it a listener stream; the mod has not heard yet.
+    setup.listener = { chunks: [], code: 3 }
+    await $.turn.complete({ turnId: 't1', ...done })
+    await w.clock.settle()
+    expect(listeners(w)).toHaveLength(2)
+    answerOp()
+    expect((await here).text).toBe('This session is now your chat assistant.')
+    await w.clock.settle()
+    await $.turn.start({ text: 'more', turnId: 't2' })
+    await $.turn.complete({ turnId: 't2', ...done })
+    await w.clock.advance(60_000)
+    expect(listeners(w)).toHaveLength(2)
+    setup.listener = { chunks: [LISTEN], hold: NEVER }
+    expect((await commandAs($, 'assistant off', 'composer')).text).toContain('no longer the assistant')
+    await w.clock.settle()
+    expect(listeners(w)).toHaveLength(3)
   })
 
   test('after detached no_markers a new reply marker starts the listener again', async ($, on) => {
@@ -2847,6 +2938,70 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     await $.turn.complete({ turnId: 't2', ...done })
     await w.clock.advance(600_000)
     expect(w.ops('ack_reply')).toHaveLength(3)
+  })
+
+  test('RM47 (mod): a started whose first answer was lost and whose second is a refusal: the turn is ended, and completed is still sent, so the router holds no turn the mod has left', async ($, on) => {
+    let tries = 0
+    const { w } = await listening($, on, [replyEvent()], {
+      answer: r => {
+        if (r.op !== 'ack_reply' || r.state !== 'started') return registered(1)(r)
+        // The router applied the first and its answer was lost; by the second the message was closed.
+        return ++tries < 2 ? { ok: false, error: 'timeout' } : { ok: true, data: { accepted: false } }
+      },
+    })
+    await $.turn.start({ text: promptOf(), turnId: 't1' })
+    await w.clock.advance(3_000)
+    expect(w.aborted).toEqual(['t1'])
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: true, reason: 'aborted' })
+    await w.clock.settle()
+    expect(w.ops('ack_reply').map(r => `${r.state}:${r.turnId}`)).toEqual(['started:t1', 'started:t1', 'completed:t1'])
+    await $.turn.start({ text: 'my own work', turnId: 't2' })
+    await $.turn.complete({ turnId: 't2', ...done })
+    await w.clock.settle()
+    expect(w.ops('ack_reply')).toHaveLength(3)
+  })
+
+  test('RM47 (mod): a started that never got an answer, known only after the next delivery turn began, takes nothing from that turn: each is completed, its own turn over, and the running one is not', async ($, on) => {
+    let second: (text: string) => void = () => {}
+    const later = new Promise<string>(resolve => (second = resolve))
+    const { w, submitted } = await listening($, on, [replyEvent()], {
+      listener: { chunks: [LISTEN, line(replyEvent()), later], hold: NEVER },
+      // Every started for the first delivery is lost; the router took it all the same, and sent the next one.
+      answer: r => registered(1)(r) ?? (r.op === 'ack_reply' && r.state === 'started' && r.deliveryId === REPLY ? { ok: false, error: 'timeout' } : undefined),
+    })
+    await $.turn.start({ text: promptOf(), turnId: 't1' })
+    await w.clock.settle()
+    await $.turn.complete({ turnId: 't1', ...done })
+    second(line(replyEvent(REPLY2, MSG2)))
+    await w.clock.settle()
+    expect(submitted).toEqual([promptOf(), promptOf(REPLY2)])
+    await $.turn.start({ text: promptOf(REPLY2), turnId: 't2' })
+    await w.clock.settle()
+    const acks = () => w.ops('ack_reply').filter(r => r.state !== 'started' || r.deliveryId === REPLY2).map(r => `${r.deliveryId === REPLY ? 'first' : 'second'}:${r.state}:${r.turnId}`)
+    expect(acks()).toEqual(['second:started:t2'])
+    // The fifth try for the first ends 12 s after its turn began: its turn is over, so completed follows; the second's turn still runs.
+    await w.clock.advance(12_000)
+    expect(w.ops('ack_reply').filter(r => r.state === 'started' && r.deliveryId === REPLY)).toHaveLength(5)
+    expect(acks()).toEqual(['second:started:t2', 'first:completed:t1'])
+    await $.turn.complete({ turnId: 't2', ...done })
+    await w.clock.settle()
+    expect(acks()).toEqual(['second:started:t2', 'first:completed:t1', 'second:completed:t2'])
+  })
+
+  test('RM40 (mod): a delivery turn whose end was never told (the started answer came late, another turn already runs) is completed at once, not when that other turn ends', async ($, on) => {
+    let tries = 0
+    const { w } = await listening($, on, [replyEvent()], {
+      answer: r => registered(1)(r) ?? (r.op === 'ack_reply' && r.state === 'started' && ++tries < 2 ? { ok: false, error: 'timeout' } : undefined),
+    })
+    await $.turn.start({ text: promptOf(), turnId: 't1' })
+    await w.clock.settle()
+    // No turn.complete for t1 (a reload, a crash of the turn): the person's own turn starts while started is still asked.
+    await $.turn.start({ text: 'my own question', turnId: 't2' })
+    await w.clock.settle()
+    expect(w.ops('ack_reply').map(r => `${r.state}:${r.turnId}`)).toEqual(['started:t1'])
+    await w.clock.advance(3_000)
+    // Now, while t2 runs: its sends must not stay capped as a delivery turn's for as long as it lasts.
+    expect(w.ops('ack_reply').map(r => `${r.state}:${r.turnId}`)).toEqual(['started:t1', 'started:t1', 'completed:t1'])
   })
 
   test('taking the assistant role stops the listener and hands back what it had not submitted', async ($, on) => {
