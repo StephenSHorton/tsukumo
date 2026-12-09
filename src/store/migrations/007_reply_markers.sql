@@ -21,8 +21,9 @@ CREATE INDEX reply_markers_conv ON reply_markers(conversation, from_user) WHERE 
 CREATE INDEX reply_markers_draft ON reply_markers(draft_id) WHERE draft_id IS NOT NULL;
 
 -- What a draft still waiting to be placed would change of a reply marker that stood when it was made (7.8 row d).
--- Applied when the draft is placed; deleted when the draft ends, and when the reply marker is refreshed by something
--- the session really said there. A row whose reply marker is gone does nothing.
+-- Applied when the draft is placed, or when that reply marker's life runs out while the draft still waits (the draft
+-- takes it over); deleted when the draft ends, and when the reply marker is refreshed by something the session
+-- really said there. A row whose reply marker is gone does nothing.
 CREATE TABLE reply_marker_refreshes (
   draft_id TEXT PRIMARY KEY,
   marker_id TEXT NOT NULL,

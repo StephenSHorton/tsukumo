@@ -96,6 +96,16 @@ const samePlace = (row: ReplyMarkerRow, place: MarkerPlace): boolean =>
   row.conversation === place.conversation && row.thread === place.thread && row.fromUser === place.fromUser
 
 /**
+ * The reply markers live at `now`, soonest to expire first: one session's, or
+ * every session's. One whose life ran out while a draft with life left waits
+ * to refresh it is that draft's by now, and live (7.8 row d).
+ */
+export function liveReplyMarkers(repo: Repo, now: number, sessionId?: string): ReplyMarkerRow[] {
+  repo.replyMarkers.handOver(now)
+  return sessionId === undefined ? repo.replyMarkers.list(now) : repo.replyMarkers.listBySession(sessionId, now)
+}
+
+/**
  * Makes or refreshes `owner`'s reply marker at `place`. Null at the limit of
  * 50 live ones, unless the place already has one (a refresh adds none). The
  * returned row carries the stored id, which a refresh keeps.
@@ -109,8 +119,9 @@ export function putReplyMarker(repo: Repo, now: number, owner: SessionRow, place
   note: string; source: ReplyMarkerSource; expiresAt: number; draft: { id: string; waits: boolean } | null
 }): ReplyMarkerRow | null {
   return repo.transaction(() => {
-    const standing = repo.replyMarkers.listBySession(owner.sessionId, now).find((r) => samePlace(r, place))
-    if (!standing && repo.replyMarkers.countLive(owner.sessionId, now) >= REPLY_MARKER_LIMITS.perSession) return null
+    const live = liveReplyMarkers(repo, now, owner.sessionId)
+    const standing = live.find((r) => samePlace(r, place))
+    if (!standing && live.length >= REPLY_MARKER_LIMITS.perSession) return null
     const note = flattenNote(made.note)
     if (standing && made.draft?.waits) {
       repo.replyMarkers.defer({ draftId: made.draft.id, markerId: standing.id, note, expiresAt: made.expiresAt, createdAt: now })
@@ -133,14 +144,35 @@ export function putReplyMarker(repo: Repo, now: number, owner: SessionRow, place
  * takes it over. Nothing, and false, when none was kept, the reply marker is
  * gone, or the life the draft asked for has run out while it waited: a draft
  * only just placed must not end the wait that stands.
+ *
+ * A reply marker whose life had run out is handed over first, so the change
+ * only ever meets a live one and its `createdAt` stays, read before or not.
  */
 export function applyDeferred(repo: Repo, now: number, draftId: string): boolean {
   return repo.transaction(() => {
+    repo.replyMarkers.handOver(now)
     const kept = repo.replyMarkers.takeDeferred(draftId)
     const stored = kept && repo.replyMarkers.get(kept.markerId)
     if (!stored || kept.expiresAt <= now) return false
     repo.replyMarkers.upsert({ ...stored, note: kept.note, source: 'draft', draftId, createdAt: now, expiresAt: kept.expiresAt })
     return true
+  })
+}
+
+/**
+ * A draft ended `withdrawn` or `failed` (7.8 row d). What it would have
+ * changed of a live reply marker is dropped. Returns the reply markers that
+ * go with it: those it made or took over, unless another draft still waits
+ * to refresh one, when the one asked first whose change still applies takes
+ * it over, with its own note and life.
+ */
+export function endDraft(repo: Repo, now: number, draftId: string): ReplyMarkerRow[] {
+  return repo.transaction(() => {
+    // First: a reply marker whose life ran out was a waiting draft's from then, this draft's too, read since or not.
+    repo.replyMarkers.handOver(now)
+    repo.replyMarkers.takeDeferred(draftId)
+    return repo.replyMarkers.byDraft(draftId)
+      .filter((m) => !repo.replyMarkers.deferredFor(m.id).some((next) => applyDeferred(repo, now, next.draftId)))
   })
 }
 
@@ -213,6 +245,8 @@ function onePerSession(rows: readonly ReplyMarkerRow[], taken: ReadonlySet<strin
  */
 export function matchReplyMarkers(repo: Repo, m: MatchInput, author: AuthorKind, now: number, frontDesk: string | null): MarkerMatches {
   if ((author !== 'other' && author !== 'bot') || m.conversationKind === 'self_dm') return NO_MATCH
+  // 7.8 row d: a reply marker a waiting draft holds up is live, not an expired one that only labels.
+  repo.replyMarkers.handOver(now)
   const fits = (r: ReplyMarkerRow): boolean => r.conversation === m.conversation && m.at > r.createdAt && r.sessionId !== frontDesk
   const threadRefs = [m.thread !== m.ref ? m.thread : undefined, m.replyTo].filter((r): r is string => r !== undefined)
   const none: ReplyMarkerMatch = { live: [], expired: [] }

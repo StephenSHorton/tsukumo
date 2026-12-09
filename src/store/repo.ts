@@ -238,10 +238,30 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
   const agentPostByReplyTo = (replyTo: string): AgentPostRow[] =>
     all('SELECT * FROM agent_posts WHERE reply_to = ? ORDER BY started_at, id', replyTo).map(toAgentPost)
 
+  const markerHandOver = (now: number): void => tx(() => {
+    const waiting = all(
+      `SELECT f.* FROM reply_marker_refreshes f JOIN reply_markers m ON m.id = f.marker_id
+       WHERE m.expires_at <= ? AND f.expires_at > ? ORDER BY f.created_at, f.draft_id`,
+      now, now,
+    ).map(toRefresh)
+    for (const f of waiting) {
+      // Only while its life is still out: the draft asked first has it, and the later ones stay kept.
+      const taken = exec(
+        "UPDATE reply_markers SET note = ?, expires_at = ?, source = 'draft', draft_id = ? WHERE id = ? AND expires_at <= ?",
+        f.note, f.expiresAt, f.draftId, f.markerId, now,
+      ) === 1
+      if (taken) exec('DELETE FROM reply_marker_refreshes WHERE draft_id = ?', f.draftId)
+    }
+  })
+
   return {
     transaction: tx,
     close: () => db.close(),
-    prune: (at) => prune(db, at),
+    prune: (at) => {
+      // A reply marker a waiting draft still holds up is not an expired one (7.8 row d).
+      markerHandOver(at)
+      return prune(db, at)
+    },
 
     meta: {
       get: (key) => strOrNull(one('SELECT value FROM meta WHERE key = ?', key)?.value ?? null),
@@ -619,8 +639,6 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         ? all('SELECT * FROM reply_markers WHERE session_id = ? ORDER BY expires_at, id', sessionId)
         : all('SELECT * FROM reply_markers WHERE session_id = ? AND expires_at > ? ORDER BY expires_at, id', sessionId, liveAt)
       ).map(toReplyMarker),
-      countLive: (sessionId, now) =>
-        num(one('SELECT COUNT(*) AS n FROM reply_markers WHERE session_id = ? AND expires_at > ?', sessionId, now)!.n!),
       matchThread: (refs, now) => {
         if (!refs.length) return { live: [], expired: [] }
         return markerMatch(all(
@@ -654,6 +672,7 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         return r && toRefresh(r)
       }),
       dropDeferred: (markerId) => void exec('DELETE FROM reply_marker_refreshes WHERE marker_id = ?', markerId),
+      handOver: markerHandOver,
       reassign: (fromSessionId, toSessionId) => tx(() => {
         if (fromSessionId === toSessionId) return 0
         // At a place both wait at, the one that lasts longer stays.

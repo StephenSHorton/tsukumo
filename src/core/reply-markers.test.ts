@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { openRepo } from '../store/repo.ts'
 import type { ReplyMarkerRow, Repo } from '../store/repo-api.ts'
 import {
-  checkAwait, derivedLabel, expiryOf, flattenNote, matchReplyMarkers, placeOfSend, type MatchInput,
+  applyDeferred, checkAwait, derivedLabel, endDraft, expiryOf, flattenNote, liveReplyMarkers, matchReplyMarkers, placeOfSend, type MatchInput,
 } from './reply-markers.ts'
 
 const WS = 'slack:T0123ABCD'
@@ -169,5 +169,118 @@ describe('matchReplyMarkers (7.8 Matching)', () => {
     marker('a', { hintOnly: true, source: 'draft' })
     expect(match(message())).toEqual({ level: null, owners: [], labels: [] })
     expect(match(message({ thread: THREAD }))).toEqual({ level: null, owners: [], labels: [] })
+  })
+
+  describe('RM49 a reply marker whose life ran out while a draft waits to refresh it (7.8 row d)', () => {
+    const later = T0 + 2 * DAY
+    /** What draft `draftId`, asked a second after T0 and still waiting, would change of `row`: its note, and a life of `days`. */
+    const waits = (row: ReplyMarkerRow, draftId: string, days = 5): void =>
+      repo.replyMarkers.defer({ draftId, markerId: row.id, note: `note of ${draftId}`, expiresAt: T0 + 1_000 + days * DAY, createdAt: T0 + 1_000 })
+
+    test('matching hands over first, every reply marker at once: the owner gets a delivery where an expired one would only label', () => {
+      waits(marker('a', { thread: THREAD }), 'd_aaaaaaaa')
+      waits(marker('b', { fromUser: ALICE }), 'd_bbbbbbbb')
+      waits(marker('c', { conversation: DM }), 'd_cccccccc')
+      expect(match(message({ thread: THREAD, at: later - 1 }), { now: later })).toEqual({ level: 1, owners: ['a'], labels: [] })
+      expect(repo.replyMarkers.list(later).map((r) => [r.sessionId, r.draftId])).toEqual([['a', 'd_aaaaaaaa'], ['b', 'd_bbbbbbbb'], ['c', 'd_cccccccc']])
+    })
+
+    test('the sender level and, in a DM, the conversation alone', () => {
+      waits(marker('b', { fromUser: ALICE }), 'd_bbbbbbbb')
+      expect(match(message({ at: later - 1 }), { now: later })).toEqual({ level: 2, owners: ['b'], labels: [] })
+      waits(marker('c', { conversation: DM }), 'd_cccccccc')
+      const dm = message({ ref: ref(DM, 500), conversation: DM, conversationKind: 'dm', authorId: BOB, at: later + 9 })
+      expect(match(dm, { now: later + 10 })).toEqual({ level: 3, owners: ['c'], labels: [] })
+    })
+
+    test('a message said after the first life ended and matched later fits: createdAt is not the time of reading', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      expect(match(message({ thread: THREAD, at: T0 + DAY + 1 }), { now: later })).toEqual({ level: 1, owners: ['a'], labels: [] })
+      expect(repo.replyMarkers.get(stood.id)).toMatchObject({ createdAt: stood.createdAt })
+    })
+
+    test('nothing is read, so nothing handed over, for a message that can match nothing: the person\'s own, or one in the self-DM', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      match(message({ thread: THREAD }), { author: 'person', now: later })
+      match(message({ thread: THREAD, conversationKind: 'self_dm' }), { now: later })
+      expect(repo.replyMarkers.get(stood.id)).toEqual(stood)
+    })
+
+    test('liveReplyMarkers: one session\'s or all, soonest to expire first, the handed-over one among them', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      marker('a', { thread: ref(CHAN, 2), expiresAt: T0 + 3 * DAY })
+      marker('b', { thread: THREAD, expiresAt: T0 + 9 * DAY })
+      marker('b', { fromUser: ALICE })
+      expect(liveReplyMarkers(repo, T0 + DAY - 1, 'a').map((r) => r.note)).toEqual(['n', 'n'])
+      expect(liveReplyMarkers(repo, later, 'a').map((r) => [r.note, r.expiresAt])).toEqual([['n', T0 + 3 * DAY], ['note of d_aaaaaaaa', T0 + 1_000 + 5 * DAY]])
+      expect(liveReplyMarkers(repo, later).map((r) => r.sessionId)).toEqual(['a', 'a', 'b'])
+    })
+
+    test('applyDeferred, the draft placed with nothing read since the life ran out: the reply marker is the draft\'s and has waited since it was made', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      expect(applyDeferred(repo, later, 'd_aaaaaaaa')).toBe(false)
+      expect(repo.replyMarkers.get(stood.id)).toEqual({ ...stood, note: 'note of d_aaaaaaaa', source: 'draft', draftId: 'd_aaaaaaaa', expiresAt: T0 + 1_000 + 5 * DAY })
+    })
+
+    test('applyDeferred, a later draft placed first: the one asked first had taken it over, and the placed draft\'s word comes last', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      repo.replyMarkers.defer({ draftId: 'd_bbbbbbbb', markerId: stood.id, note: 'note of d_bbbbbbbb', expiresAt: T0 + 2_000 + 7 * DAY, createdAt: T0 + 2_000 })
+      expect(applyDeferred(repo, later, 'd_bbbbbbbb')).toBe(true)
+      expect(repo.replyMarkers.get(stood.id)).toEqual({ ...stood, note: 'note of d_bbbbbbbb', source: 'draft', draftId: 'd_bbbbbbbb', expiresAt: T0 + 2_000 + 7 * DAY })
+      expect(repo.replyMarkers.deferredFor(stood.id)).toEqual([])
+    })
+
+    test('endDraft, the draft a reply marker was made with ends after its life ran out: the next waiting draft has it already, and nothing goes', () => {
+      const stood = marker('a', { thread: THREAD, source: 'draft', draftId: 'd_aaaaaaaa' })
+      waits(stood, 'd_bbbbbbbb')
+      expect(endDraft(repo, later, 'd_aaaaaaaa')).toEqual([])
+      expect(repo.replyMarkers.get(stood.id)).toEqual({ ...stood, note: 'note of d_bbbbbbbb', draftId: 'd_bbbbbbbb', expiresAt: T0 + 1_000 + 5 * DAY })
+    })
+
+    test('endDraft: the draft that took a reply marker over ends, and it goes with it; while it lives, a draft that waits on takes it instead', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      repo.replyMarkers.handOver(later)
+      expect(endDraft(repo, later, 'd_aaaaaaaa').map((r) => r.id)).toEqual([stood.id])
+      waits(stood, 'd_bbbbbbbb', 7)
+      expect(endDraft(repo, later, 'd_aaaaaaaa')).toEqual([])
+      expect(repo.replyMarkers.get(stood.id)).toMatchObject({ draftId: 'd_bbbbbbbb', expiresAt: T0 + 1_000 + 7 * DAY, createdAt: stood.createdAt })
+    })
+
+    test('endDraft while the reply marker is live drops what the ended draft would have changed, and the reply marker is as it was', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      expect(endDraft(repo, T0 + DAY - 1, 'd_aaaaaaaa')).toEqual([])
+      expect(repo.replyMarkers.get(stood.id)).toEqual(stood)
+      expect(repo.replyMarkers.deferredFor(stood.id)).toEqual([])
+    })
+
+    test('endDraft after the life ran out, with nothing read since: the reply marker was the ended draft\'s from then, and goes with it as if it had been read', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      expect(endDraft(repo, later, 'd_aaaaaaaa')).toEqual([expect.objectContaining({ id: stood.id, draftId: 'd_aaaaaaaa' })])
+      expect(repo.replyMarkers.deferredFor(stood.id)).toEqual([])
+    })
+
+    test('endDraft after the life ran out, with nothing read since and another draft waiting: asked after the ended one it takes the reply marker from it, asked before it had it already', () => {
+      const stood = marker('a', { thread: THREAD })
+      waits(stood, 'd_aaaaaaaa')
+      repo.replyMarkers.defer({ draftId: 'd_bbbbbbbb', markerId: stood.id, note: 'note of d_bbbbbbbb', expiresAt: T0 + 2_000 + 7 * DAY, createdAt: T0 + 2_000 })
+      expect(endDraft(repo, later, 'd_aaaaaaaa')).toEqual([])
+      expect(repo.replyMarkers.get(stood.id)).toEqual({ ...stood, note: 'note of d_bbbbbbbb', source: 'draft', draftId: 'd_bbbbbbbb', expiresAt: T0 + 2_000 + 7 * DAY })
+      expect(repo.replyMarkers.deferredFor(stood.id)).toEqual([])
+
+      const other = marker('b', { thread: THREAD })
+      repo.replyMarkers.defer({ draftId: 'd_dddddddd', markerId: other.id, note: 'note of d_dddddddd', expiresAt: T0 + 500 + 7 * DAY, createdAt: T0 + 500 })
+      waits(other, 'd_cccccccc')
+      expect(endDraft(repo, later, 'd_cccccccc')).toEqual([])
+      expect(repo.replyMarkers.get(other.id)).toEqual({ ...other, note: 'note of d_dddddddd', source: 'draft', draftId: 'd_dddddddd', expiresAt: T0 + 500 + 7 * DAY })
+      expect(repo.replyMarkers.deferredFor(other.id)).toEqual([])
+    })
   })
 })

@@ -9,7 +9,7 @@ import type { ReplyDeliveryState, RouterToListener, WithdrawnWhy } from '../ipc/
 import type { ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerRow, Repo } from '../store/repo-api.ts'
 import { randomBase32, type Inbox } from './inbox.ts'
 import { TIMER_MS } from './inbox-timers.ts'
-import type { MarkerMatches } from './reply-markers.ts'
+import { liveReplyMarkers, type MarkerMatches } from './reply-markers.ts'
 
 /** 'r_' + 26 Crockford base32 chars (5.4, 8.1). */
 export function newReplyId(): string {
@@ -112,7 +112,7 @@ export class ReplyDesk {
   releaseIdle(only?: string): void {
     const now = this.io.now()
     for (const sessionId of only !== undefined ? [only] : [...this.listeners.keys()]) {
-      if (this.io.repo.replyMarkers.countLive(sessionId, now) > 0) continue
+      if (liveReplyMarkers(this.io.repo, now, sessionId).length > 0) continue
       if (this.io.repo.replyDeliveries.listByState(LIVE, sessionId).length > 0) continue
       if (this.io.repo.replyDeliveries.turnsOpen(sessionId).length > 0) continue
       this.release(sessionId)

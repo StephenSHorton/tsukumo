@@ -432,11 +432,12 @@ export interface Repo {
   }
 
   /**
-   * Reply markers (7.8). "Live" is `expiresAt > now`. The match methods check
-   * only the place, never `hint_only` rows; the other guards of 7.8 (the
-   * message is newer than `createdAt`, a level 1 `fromUser` is the author, the
-   * owner is not the front desk, the conversation kind) are the caller's.
-   * Lists are oldest first unless said otherwise.
+   * Reply markers (7.8). "Live" is `expiresAt > now`, as stored: whoever asks
+   * which ones are live at a time calls `handOver` for that time first. The
+   * match methods check only the place, never `hint_only` rows; the other
+   * guards of 7.8 (the message is newer than `createdAt`, a level 1 `fromUser`
+   * is the author, the owner is not the front desk, the conversation kind) are
+   * the caller's. Lists are oldest first unless said otherwise.
    */
   replyMarkers: {
     /**
@@ -452,10 +453,8 @@ export interface Repo {
     get(id: string): ReplyMarkerRow | null
     /** Soonest to expire first; with `liveAt`, only those live then. */
     list(liveAt?: number): ReplyMarkerRow[]
-    /** Soonest to expire first; with `liveAt`, only those live then. */
+    /** Soonest to expire first; with `liveAt`, only those live then, `hint_only` ones too. */
     listBySession(sessionId: string, liveAt?: number): ReplyMarkerRow[]
-    /** `hint_only` ones count too. */
-    countLive(sessionId: string, now: number): number
     /** Level 1: `thread` is one of `refs` (the message's thread and replyTo). */
     matchThread(refs: readonly string[], now: number): ReplyMarkerMatch
     /** Level 2: no thread, this conversation, `fromUser` is this author. */
@@ -476,6 +475,15 @@ export interface Repo {
     takeDeferred(draftId: string): ReplyMarkerRefresh | null
     /** Drops all that was kept for this reply marker: the session said something there since. */
     dropDeferred(markerId: string): void
+    /**
+     * 7.8 row d: every reply marker whose life has run out at `now` while a
+     * draft still waits to refresh it goes to that draft, the one asked first
+     * whose own asked life has not run out. It takes what was kept for the
+     * draft (note and life), `source` draft and the draft's id, and that kept
+     * row is used up. Its id, place and `createdAt` stay: the session never
+     * stopped waiting there. One still live is not touched.
+     */
+    handOver(now: number): void
     /**
      * Moves a session's reply markers to its new id (`/clear`, `/resume`).
      * Where the new id already waits at the same place, the one that expires

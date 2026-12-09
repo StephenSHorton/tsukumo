@@ -24,7 +24,8 @@ import { BUILTIN_DEFAULT_TIER, resolveTier, senderRuleMatches } from './policy.t
 import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import { ReplyDesk, type ReplyEvent } from './reply-deliveries.ts'
 import {
-  applyDeferred, checkAwait, derivedLabel, expiryOf, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS, toMarkerStatus, toMarkerView,
+  applyDeferred, checkAwait, derivedLabel, endDraft, expiryOf, liveReplyMarkers, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS,
+  toMarkerStatus, toMarkerView,
   type MarkerMatches,
 } from './reply-markers.ts'
 import type {
@@ -256,7 +257,7 @@ class CoreEngineImpl implements CoreEngine {
       warn: (text) => this.warn(text),
       unwarn: (text) => void this.warnings.delete(text),
       placed: (draftId) => void applyDeferred(this.repo, this.now(), draftId),
-      gone: (draftId) => this.draftGone(draftId),
+      gone: (draftId) => this.removeMarkers(endDraft(this.repo, this.now(), draftId)),
     })
     this.replies = new ReplyDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
@@ -625,14 +626,13 @@ class CoreEngineImpl implements CoreEngine {
     }
   }
 
-  /** The matches as they stand now: a reply marker cleared, moved or expired while the message's name was resolved gets no delivery. */
+  /**
+   * The matches as they stand now: a reply marker cleared, moved or expired while the message's name was resolved
+   * gets no delivery. One a waiting draft took over meanwhile has not expired (7.8 row d).
+   */
   private stillWaiting(matches: MarkerMatches): MarkerMatches {
-    const now = this.now()
-    const owners = matches.owners.flatMap((m) => {
-      const current = this.repo.replyMarkers.get(m.id)
-      return current !== null && current.expiresAt > now ? [current] : []
-    })
-    return { ...matches, owners }
+    const live = liveReplyMarkers(this.repo, this.now())
+    return { ...matches, owners: matches.owners.flatMap((m) => live.filter((current) => current.id === m.id)) }
   }
 
   private tierFor(conversation: Conversation, senderId: string | undefined): Tier {
@@ -1508,22 +1508,6 @@ class CoreEngineImpl implements CoreEngine {
   }
 
   /**
-   * A draft ended `withdrawn` or `failed` (7.8 row d). What it would have
-   * changed of a reply marker is dropped. A reply marker made with it goes
-   * too, unless another draft still waits to refresh it: the one asked first
-   * whose change still applies takes it over, with its own note and life.
-   */
-  private draftGone(draftId: string): void {
-    this.repo.replyMarkers.takeDeferred(draftId)
-    const gone: ReplyMarkerRow[] = []
-    for (const m of this.repo.replyMarkers.byDraft(draftId)) {
-      const takenOver = this.repo.replyMarkers.deferredFor(m.id).some((next) => applyDeferred(this.repo, this.now(), next.draftId))
-      if (!takenOver) gone.push(m)
-    }
-    this.removeMarkers(gone)
-  }
-
-  /**
    * A post can sit beside a draft of ours still in the person's message box
    * there (U12: Tsukumo can't remove it), so the same words may go twice. Say
    * so when a draft was placed at this destination within draftStaleHours and
@@ -1682,14 +1666,14 @@ class CoreEngineImpl implements CoreEngine {
           return {
             sessionId: s.sessionId, cwd: s.cwd, lastSeen: s.lastSeen, isAssistant: s.role === 'assistant',
             ...(label !== null && { label }), ...(s.branch !== null && { branch: s.branch }),
-            listening: this.replies.listening(s.sessionId), markers: this.repo.replyMarkers.countLive(s.sessionId, this.now()),
+            listening: this.replies.listening(s.sessionId), markers: liveReplyMarkers(this.repo, this.now(), s.sessionId).length,
           }
         }))
       case 'await_reply':
         return this.awaitReply(req)
       case 'list_markers': {
         const all = this.repo.sessions.get(req.sessionId)?.role === 'assistant'
-        const rows = all ? this.repo.replyMarkers.list(this.now()) : this.repo.replyMarkers.listBySession(req.sessionId, this.now())
+        const rows = liveReplyMarkers(this.repo, this.now(), all ? undefined : req.sessionId)
         return ok<'list_markers'>(rows.map((r) => toMarkerView(r, req.sessionId, this.replies.listening(r.sessionId))))
       }
       case 'clear_marker':
@@ -1759,14 +1743,14 @@ class CoreEngineImpl implements CoreEngine {
     })
     // 7.8 Sessions: what the old id waited for moves with it, whatever its role. The router checked its secret.
     if (req.previous && req.previous.sessionId !== req.sessionId) {
+      // Where both ids wait at one place the longer life stays: one a waiting draft holds up has that draft's (row d).
+      this.repo.replyMarkers.handOver(this.now())
       this.repo.replyMarkers.reassign(req.previous.sessionId, req.sessionId)
       if (this.repo.replyDeliveries.reassign(req.previous.sessionId, req.sessionId) > 0) this.replies.moved(req.sessionId)
     }
+    const markers = liveReplyMarkers(this.repo, this.now(), req.sessionId).length
     // The router mints the secret and fills it in (9.3).
-    return ok<'register_session'>({
-      secret: '', isAssistant: role === 'assistant', status: this.status(),
-      markers: this.repo.replyMarkers.countLive(req.sessionId, this.now()),
-    })
+    return ok<'register_session'>({ secret: '', isAssistant: role === 'assistant', status: this.status(), markers })
   }
 
   /** `await_reply` (7.8): a reply marker for the calling session, for a reply to something it did not post through Tsukumo. */
@@ -2027,7 +2011,7 @@ class CoreEngineImpl implements CoreEngine {
       draftNotices: this.desk.notices(),
       warnings: [...this.warnings, ...this.notStartedWarnings(), ...[...this.catchupFailures].map(([ws, what]) => redact(`catch-up of ${ws}: ${what}`))],
       // 7.8 The person's view: the front desk's FYI is this list, drawn in the pane, never put in a model's context.
-      replyMarkers: this.repo.replyMarkers.list(now).slice(0, REPLY_MARKER_LIMITS.statusRows)
+      replyMarkers: liveReplyMarkers(this.repo, now).slice(0, REPLY_MARKER_LIMITS.statusRows)
         .map((m) => toMarkerStatus(m, this.conversationRow(m.conversation)?.name ?? m.conversation, this.replies.listening(m.sessionId))),
       heldForOwners: this.replies.heldRefs().size,
     }

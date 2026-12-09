@@ -643,17 +643,16 @@ describe('replyMarkers (7.8)', () => {
     expect(repo.replyMarkers.listBySession('s9')).toEqual([])
   })
 
-  test('list, listBySession and countLive with a time leave out what has expired: live is expiresAt > now', () => {
+  test('list and listBySession with a time leave out what has expired: live is expiresAt > now, hint_only ones too', () => {
     repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
     repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + 2 * DAY, hintOnly: true, thread: null }))
     repo.replyMarkers.upsert(marker(3, { sessionId: 's2', expiresAt: T0 + 2 * DAY }))
     expect(ids(repo.replyMarkers.list(T0 + DAY - 1))).toEqual([markerId(1), markerId(2), markerId(3)])
     expect(ids(repo.replyMarkers.list(T0 + DAY))).toEqual([markerId(2), markerId(3)])
     expect(ids(repo.replyMarkers.listBySession('s1', T0 + DAY))).toEqual([markerId(2)])
-    expect(repo.replyMarkers.countLive('s1', T0)).toBe(2)
-    expect(repo.replyMarkers.countLive('s1', T0 + DAY)).toBe(1)
-    expect(repo.replyMarkers.countLive('s1', T0 + 2 * DAY)).toBe(0)
-    expect(repo.replyMarkers.countLive('s9', T0)).toBe(0)
+    expect(ids(repo.replyMarkers.listBySession('s1', T0))).toEqual([markerId(1), markerId(2)])
+    expect(repo.replyMarkers.listBySession('s1', T0 + 2 * DAY)).toEqual([])
+    expect(repo.replyMarkers.listBySession('s9', T0)).toEqual([])
   })
 
   test('one per session and place: a second one keeps the id and createdAt, and takes the note, expiry, source and draft', () => {
@@ -800,6 +799,71 @@ describe('replyMarkers (7.8)', () => {
     expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_aaaaaaaa', 5)])
   })
 
+  describe('handOver (7.8 row d): a reply marker whose life has run out goes to the draft that waits to refresh it', () => {
+    const kept = (n: number, draftId: string, askedAt: number, days: number) =>
+      ({ draftId, markerId: markerId(n), note: `note of ${draftId}`, expiresAt: T0 + askedAt + days * DAY, createdAt: T0 + askedAt })
+
+    test('it takes the kept note and life, source draft and the draft\'s id; its id, place, label, hint and createdAt stay, and the kept row is used up', () => {
+      const stood = repo.replyMarkers.upsert(marker(1, { source: 'await_reply', expiresAt: T0 + DAY, sessionLabel: 'work (main)' }))
+      const hint = repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, source: 'draft', draftId: 'd_zzzzzzzz', expiresAt: T0 + DAY }))
+      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 60, 5))
+      repo.replyMarkers.defer(kept(2, 'd_bbbbbbbb', 60, 5))
+      repo.replyMarkers.handOver(T0 + 2 * DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toEqual({ ...stood, note: 'note of d_aaaaaaaa', source: 'draft', draftId: 'd_aaaaaaaa', expiresAt: T0 + 60 + 5 * DAY })
+      expect(repo.replyMarkers.get(markerId(2))).toEqual({ ...hint, note: 'note of d_bbbbbbbb', draftId: 'd_bbbbbbbb', expiresAt: T0 + 60 + 5 * DAY })
+      expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([])
+      expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toBeNull()
+      expect(ids(repo.replyMarkers.list(T0 + 2 * DAY))).toEqual([markerId(1), markerId(2)])
+    })
+
+    test('live is expiresAt > now: nothing at the last millisecond of its life, the hand-over at the next', () => {
+      const stood = repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 60, 5))
+      repo.replyMarkers.handOver(T0 + DAY - 1)
+      expect(repo.replyMarkers.get(markerId(1))).toEqual(stood)
+      expect(repo.replyMarkers.deferredFor(markerId(1))).toHaveLength(1)
+      repo.replyMarkers.handOver(T0 + DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ draftId: 'd_aaaaaaaa', createdAt: stood.createdAt })
+    })
+
+    test('of several waiting drafts the one asked first whose own life has not run out; the others stay kept, and take it in their turn', () => {
+      repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+      repo.replyMarkers.defer(kept(1, 'd_cccccccc', 30, 7))
+      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 10, 1))
+      repo.replyMarkers.defer(kept(1, 'd_bbbbbbbb', 20, 3))
+      // d_aaaaaaaa was asked first, and its day is over: its life ends at T0 + 10 + DAY, live is expiresAt > now.
+      repo.replyMarkers.handOver(T0 + 10 + DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ note: 'note of d_bbbbbbbb', draftId: 'd_bbbbbbbb', expiresAt: T0 + 20 + 3 * DAY })
+      expect(repo.replyMarkers.deferredFor(markerId(1)).map((k) => k.draftId)).toEqual(['d_aaaaaaaa', 'd_cccccccc'])
+      // Again at the same time changes nothing: it is live.
+      repo.replyMarkers.handOver(T0 + 10 + DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ draftId: 'd_bbbbbbbb' })
+      repo.replyMarkers.handOver(T0 + 20 + 3 * DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ note: 'note of d_cccccccc', draftId: 'd_cccccccc', expiresAt: T0 + 30 + 7 * DAY, createdAt: T0 })
+      expect(repo.replyMarkers.deferredFor(markerId(1)).map((k) => k.draftId)).toEqual(['d_aaaaaaaa'])
+    })
+
+    test('with no kept change whose life is left it stays expired; a kept row whose reply marker is gone does nothing', () => {
+      const stood = repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 10, 1))
+      repo.replyMarkers.defer(kept(9, 'd_bbbbbbbb', 10, 5))
+      repo.replyMarkers.handOver(T0 + 2 * DAY)
+      expect(repo.replyMarkers.get(markerId(1))).toEqual(stood)
+      expect(repo.replyMarkers.list(T0 + 2 * DAY)).toEqual([])
+      expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).not.toBeNull()
+    })
+
+    test('prune hands over first: a reply marker 9 days past its own life is kept while a waiting draft\'s 14 days run, and pruned 7 days after those', () => {
+      repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
+      repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + DAY }))
+      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 0, 14))
+      expect(repo.prune(T0 + 9 * DAY).reply_markers).toBe(1)
+      expect(repo.replyMarkers.list()).toEqual([expect.objectContaining({ id: markerId(1), draftId: 'd_aaaaaaaa', expiresAt: T0 + 14 * DAY })])
+      expect(repo.prune(T0 + 21 * DAY).reply_markers).toBe(0)
+      expect(repo.prune(T0 + 21 * DAY + 1).reply_markers).toBe(1)
+    })
+  })
+
   test('reassign moves a session\'s reply markers to its new id and leaves other sessions alone', () => {
     repo.replyMarkers.upsert(marker(1))
     repo.replyMarkers.upsert(marker(2))
@@ -931,7 +995,7 @@ describe('reply markers survive a restart (7.8 Router restart)', () => {
     repo = openRepo(file, { now: () => clock.t })
     expect(repo.replyMarkers.get(markerId(1))).toEqual(kept)
     expect(repo.replyMarkers.get(markerId(2))).toMatchObject({ hintOnly: true, draftId: 'd_aaaaaaaa', thread: null })
-    expect(repo.replyMarkers.countLive('s1', T0)).toBe(2)
+    expect(repo.replyMarkers.listBySession('s1', T0)).toHaveLength(2)
     expect(ids(repo.replyMarkers.matchThread([m(CHAN, 1)], T0).live)).toEqual([markerId(1)])
     expect(repo.replyDeliveries.get(deliveryId(1))).toEqual(sent)
     expect(ids(repo.replyDeliveries.live(sent.ref))).toEqual([deliveryId(1)])
