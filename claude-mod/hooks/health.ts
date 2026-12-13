@@ -3,7 +3,7 @@
 // each said in the name of the platform it is about (8.5 Per platform).
 
 import type { RouterStatus } from '../types'
-import { downPlatforms, namesOf, platformsOf } from './pane/platform'
+import { downPlatforms, namesOf } from './pane/platform'
 
 /** The socket is asked this often while all is well, and at every watchdog tick while something is wrong. */
 export const CHECK_EVERY_MS = 30_000
@@ -26,19 +26,14 @@ export function allUp(status: RouterStatus): boolean {
 }
 
 /**
- * A session hears the wakes: one is attached, or the role is held for its
- * holder while it reconnects (4.3 Role hold: a router restart, a /clear).
+ * One short line after the mark, or null when nothing needs the person. A router still starting says nothing either way.
+ * No assistant attached is never trouble: the person may run it on another computer, or not want one now, and
+ * messages simply wait in the inbox until a session takes the role.
  */
-export function isListening(status: RouterStatus): boolean {
-  return status.assistant !== null || status.roleHolder?.held === true
-}
-
-/** One short line after the mark, or null when nothing needs the person. A router still starting says nothing either way. */
 export function troubleOf(status: RouterStatus): string | null {
   if (status.starting) return null
   if (status.accounts.length === 0) return 'Slack: no account (/tsukumo setup)'
   if (!allUp(status)) return `${namesOf(downPlatforms(status))} disconnected`
-  if (!isListening(status) && !status.paused && waitingCount(status) > 0) return `${namesOf(platformsOf(status))}: no session listening`
   return null
 }
 

@@ -1239,7 +1239,6 @@ describe('the band of every other session (U14)', () => {
     ['router unreachable', 'down', 'Slack: router not reachable'],
     ['Slack disconnected', DOWN, 'Slack disconnected'],
     ['no account', { ...QUIET, accounts: [] }, 'Slack: no account (/tsukumo setup)'],
-    ['nobody listening', WAITING_NONE, 'Slack: no session listening'],
   ]
   for (const [name, bad, text] of troubles) {
     test(`${name}: one red line after two bad answers, gone after one good one, again and again`, async ($, on) => {
@@ -1276,6 +1275,8 @@ describe('the band of every other session (U14)', () => {
   const held = { sessionId: 'sess-lead', held: true }
   const stillListening: Array<[string, RouterStatus]> = [
     ['the holder is reconnecting (its role hold runs)', { ...WAITING_NONE, roleHolder: held }],
+    ['nobody holds the role, with messages waiting (it may be on another computer)', WAITING_NONE],
+    ['a holder gone past its hold, with messages waiting', { ...WAITING_NONE, roleHolder: { sessionId: 'sess-lead', held: false } }],
     ['the router is still starting', { ...QUIET, accounts: [], assistant: null, inbox: { ...QUIET.inbox, queued: 2 }, starting: true }],
   ]
   for (const [name, answer] of stillListening) {
@@ -1286,13 +1287,6 @@ describe('the band of every other session (U14)', () => {
       expect(await bandTexts($)).toEqual([])
     })
   }
-
-  test('a holder gone past its hold, with messages waiting: nobody is listening', async ($, on) => {
-    const w = world(on, { socket: () => ({ ...WAITING_NONE, roleHolder: { sessionId: 'sess-lead', held: false } }) })
-    await start($)
-    await w.clock.advance(40_000)
-    expect(await bandTexts($)).toEqual(['❖', 'Slack: no session listening'])
-  })
 
   test('one bad answer before the role came and went counts for nothing after it', async ($, on) => {
     let answer: RouterStatus = WAITING_NONE
@@ -1979,10 +1973,19 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
 
   const troubles: Array<[string, RouterStatus, string, string]> = [
     ['Discord disconnected', DISCORD_DOWN, '◈', 'Discord disconnected'],
-    ['nobody listening on Discord', { ...DISCORD_ONLY, assistant: null, inbox: { ...QUIET.inbox, queued: 2 } }, '◈', 'Discord: no session listening'],
     ['both platforms, Discord down', BOTH_DISCORD_DOWN, '◈', 'Discord disconnected'],
-    ['both platforms, nobody listening', { ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], assistant: null, inbox: { ...QUIET.inbox, queued: 1 } }, '❖', 'Slack and Discord: no session listening'],
   ]
+  test('every other session: nobody listening on Discord, or on both platforms, is no trouble', async ($, on) => {
+    let answer: RouterStatus = { ...DISCORD_ONLY, assistant: null, inbox: { ...QUIET.inbox, queued: 2 } }
+    const w = world(on, { socket: () => answer })
+    await start($)
+    await w.clock.advance(40_000)
+    expect(await bandTexts($)).toEqual([])
+    answer = { ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], assistant: null, inbox: { ...QUIET.inbox, queued: 1 } }
+    await w.clock.advance(40_000)
+    expect(await bandTexts($)).toEqual([])
+  })
+
   for (const [name, bad, glyph, text] of troubles) {
     test(`every other session: ${name} is said in its platform's name and mark`, async ($, on) => {
       const w = world(on, { socket: () => bad })
