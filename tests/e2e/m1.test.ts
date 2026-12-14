@@ -140,7 +140,7 @@ describe('E2: sender rule auto → posted directly in the wake turn (criterion 1
     expect(wake.tier).toBe('auto')
     const r = await sendAsMe(e, { origin: await e.startTurn(wake), replyTo: m.ref, text: 'Yes, see you then.' })
     expect(r).toMatchObject({ status: 'posted', tier: 'auto' })
-    expect(e.postsTo(DM).map((p) => [p.ref, p.req.text, p.req.thread])).toEqual([[r.ref, 'Yes, see you then.', undefined]])
+    expect(e.postsTo(DM).map((p) => [p.ref, p.req.text, p.req.thread])).toEqual([[r.ref, 'Yes, see you then.\n\n_Sent from Claude_', undefined]])
     expect(e.postsTo(SELF_DM)).toHaveLength(0)
     expect(e.slack.draftCalls).toHaveLength(0)
 

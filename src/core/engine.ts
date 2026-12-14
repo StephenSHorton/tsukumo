@@ -106,7 +106,7 @@ interface Attached { sessionId: string; sink: (e: RouterToAssistant) => void; at
 interface Source { ref: string; thread: string | null; authorId: string; deleted: boolean }
 /** Where a post goes. thread null = top level. */
 interface PostTarget { conversation: string; thread: string | null; replyTo: string | null }
-interface PostMeta { sessionId: string; allowDup: boolean; files?: readonly SendableFile[] }
+interface PostMeta { sessionId: string; codexDirect?: boolean; allowDup: boolean; files?: readonly SendableFile[] }
 type PostOutcome =
   | { ok: true; refs: string[] }
   | { ok: false; why: 'duplicate' | 'files_not_supported' }
@@ -1278,7 +1278,10 @@ class CoreEngineImpl implements CoreEngine {
     const refs: string[] = []
     let firstId: string | null = null
     const replyId = t.replyTo !== null ? parseRef(t.replyTo, 'message')?.messageId : undefined
-    for (const part of splitText(text, adapter.maxPostChars)) {
+    const footer = adapter.platform === 'slack' ? `\n\n_Sent from ${meta.codexDirect ? 'Codex' : 'Claude'}_` : ''
+    const budget = adapter.maxPostChars - footer.length
+    if (budget < 1) return { ok: false, why: 'post_failed', detail: 'no room for attribution' }
+    for (const part of splitText(text, budget)) {
       const id = newPostId()
       const reserved = this.repo.agentPosts.reserve({
         id, conversation: t.conversation, thread: t.thread, replyTo: firstId === null ? t.replyTo : null,
@@ -1291,7 +1294,7 @@ class CoreEngineImpl implements CoreEngine {
       const first = firstId === null
       firstId ??= id
       const req: PostRequest = {
-        conversation: t.conversation, text: part, postId: id,
+        conversation: t.conversation, text: part + footer, postId: id,
         ...(t.thread !== null && { thread: t.thread }), ...(t.replyTo !== null && { replyTo: t.replyTo }),
         ...(first && meta.files !== undefined && meta.files.length > 0 && { files: [...meta.files] }),
         ...(first && replyId !== undefined && !meta.allowDup && { dedupeKey: `r${replyId}` }),
@@ -1438,6 +1441,7 @@ class CoreEngineImpl implements CoreEngine {
       }
       if (d.result === 'refused') return result('refused', tier, d.why)
       if (d.result === 'queued_draft') {
+        if (req.codexDirect) return result('refused', tier, `draft_required: ${d.why}. Nothing was posted or drafted.`)
         // The draft goes exactly where the row says (15.5): with the replied-to message unreadable, that is unknown.
         if (replyTo !== null && source === null && req.thread === undefined) {
           return result('refused', tier, 'draft_not_placed: the message being answered could not be read, so the thread for the draft is unknown; nothing was placed or posted. Try again, or pass thread')
@@ -1456,7 +1460,7 @@ class CoreEngineImpl implements CoreEngine {
         return result(r.status, tier, r.why, { draftId: placed.id, ...(marker && { marker: marker.id }) })
       }
       const posted = await this.postLocked(adapter, { conversation: conversation.ref, thread, replyTo }, req.text, {
-        sessionId: req.sessionId, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files: checked,
+        sessionId: req.sessionId, codexDirect: req.codexDirect, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files: checked,
       })
       if (!posted.ok) return result('refused', tier, posted.why === 'post_failed' ? `post_failed: ${posted.detail}` : posted.why)
       const marker = this.markSend(req, asked, conversation, thread, posted.refs[0]!, source, null)

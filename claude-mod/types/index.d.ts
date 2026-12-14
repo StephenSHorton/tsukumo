@@ -175,7 +175,7 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
       text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
-      waitDays?: number; canListen?: boolean }
+      codexDirect?: boolean; waitDays?: number; canListen?: boolean }
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }

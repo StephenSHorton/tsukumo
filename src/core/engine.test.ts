@@ -947,12 +947,12 @@ describe('send_as_me through the gate (15.6)', () => {
 
   test('long text is split on paragraphs; only the first part answers reply_to', async () => {
     h.cleanup()
-    h = harness({ adapter: new FakeAdapter(account, { maxPostChars: 20 }) })
+    h = harness({ adapter: new FakeAdapter(account, { maxPostChars: 36 }) })
     await h.start()
     await h.live(msg(DM, 1))
     const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, text: 'first paragraph\n\nsecond paragraph' })
     expect(r.status).toBe('posted')
-    expect(h.adapter.posts.map((p) => p.req.text)).toEqual(['first paragraph', 'second paragraph'])
+    expect(h.adapter.posts.map((p) => p.req.text)).toEqual(['first paragraph\n\n_Sent from Claude_', 'second paragraph\n\n_Sent from Claude_'])
     const [one, two] = h.adapter.posts.map((p) => h.repo.agentPosts.byRef(p.ref)!)
     expect(one!.replyTo).toBe(ref(DM, 1))
     expect(two!).toMatchObject({ replyTo: null, partOf: one!.id })

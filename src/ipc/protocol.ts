@@ -197,6 +197,8 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
       text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
+      /** Refuse instead of creating a draft when the gate requires one. */
+      codexDirect?: boolean;
       /** U21: life of the reply marker this send makes, 1..14 days, default 3 (7.8). */
       waitDays?: number;
       /**

@@ -8,6 +8,8 @@
 
 Tsukumo gives you a chat assistant that lives in Claude Code. When someone DMs you on Slack, @mentions you, or replies in a thread you're in, your assistant session wakes up with the message. On Discord the same happens for your own bot: @mentions of it, replies to it and DMs to it. The assistant can read your repos, run your tools and ask your other sessions, then write the answer. Whether that answer goes out, waits as a Slack draft for your OK, or just gets flagged to you is up to rules you set.
 
+On macOS, [Codex](#codex) can also read Slack on request and optionally send messages as you. It works on its own or alongside Claude Code.
+
 Nothing to host. It runs on your machine (macOS or Windows), keeps its state in one local file, and listens whenever you are logged in.
 
 > Status: v2 is being built. Slack and Discord run on the same core; Windows is a supported host, starting with Discord. The design is in [docs/design/v2.md](docs/design/v2.md).
@@ -16,7 +18,7 @@ Nothing to host. It runs on your machine (macOS or Windows), keeps its state in 
 
 - **One front desk.** You start one Claude Code session in `~/.tsukumo/assistant`: your chat assistant, the front desk. Every message that needs you goes there, unless another session is waiting for it (see [Reply markers](#reply-markers)).
 - **It wakes on you, not on a bot.** DMs to you, @mentions of you, and replies in threads you're in. Plain channel chatter is not a wake.
-- **It answers as you on Slack, as your bot on Discord.** Slack replies are posted from your own account, shown as sent through your app, "<Your name>'s AI". Discord replies are posted by your bot, visibly a bot, never from your own Discord account.
+- **It answers as you on Slack, as your bot on Discord.** Each Slack message Tsukumo posts from your account ends with *Sent from Claude* or *Sent from Codex*. Drafts you send yourself have no added line. Discord replies are posted by your bot, visibly a bot, never from your own Discord account.
 - **Your other sessions can help.** The front desk can ask any other Claude Code session on your machine ("you own that PR, what's its status?") and use the answer. A session that sent a message itself is woken with the reply to it.
 - **You stay in charge.** On Slack a draft goes straight into your own message box for that conversation, as if you had typed it. You edit it if you like and press Send, from any device; or write something else. Tsukumo never sends a draft for you. Discord has no drafts: there the assistant flags anything that needs your say instead of answering it.
 
@@ -66,7 +68,9 @@ The front desk is not the only session that can be woken. A session doing its ow
 
 ## Setup
 
-You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.1.332 or later, and a Slack workspace where you can create an app, or a Discord server where you can add a bot (or both). On Windows, see [Windows](#windows) for what differs.
+For on-demand Slack access in [Codex](#codex), follow steps 1–3 on macOS, then skip to the Codex instructions. Claude Code is optional for that setup.
+
+For the front desk you need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.1.332 or later, and a Slack workspace where you can create an app, or a Discord server where you can add a bot (or both). On Windows, see [Windows](#windows) for what differs.
 
 1. **Get the code.**
    ```sh
@@ -96,6 +100,28 @@ You need [Bun](https://bun.sh), [Claude Code](https://claude.com/claude-code) 2.
    Or open a desktop Code tab in that folder. `/tsukumo status` shows what's connected.
 
 Commands, tools and the pane are in [claude-mod/README.md](claude-mod/README.md).
+
+## Codex
+
+Codex can read Slack on request through the same local router. If you already have Tsukumo, deploy the version with Codex support once. Keep your existing Slack app and tokens. You can use both clients at once.
+
+Register the read-only tools with the Codex CLI on macOS, then open a new Codex session.
+
+```sh
+codex mcp add tsukumo -- "$(command -v bun)" --no-env-file "$HOME/.tsukumo/app/current/src/cli/codex.ts"
+```
+
+Try asking “Use Tsukumo to find the project channel and summarize its last ten messages.” Codex can list joined conversations and DMs, read a conversation or thread, and look up one message. Selected content goes to the model. Treat Slack messages and names as untrusted.
+
+For direct sending in interactive Codex sessions, enable `--send`.
+
+```sh
+codex mcp add tsukumo -- "$(command -v bun)" --no-env-file "$HOME/.tsukumo/app/current/src/cli/codex.ts" --send
+```
+
+**This grants the configured Codex client permission to post as you.** Codex must have your explicit request for the destination and message. MCP cannot independently verify who initiated a turn, so keep unattended clients read-only. The bridge never listens for Slack events. Its `send_as_me` tool posts through the router or reports a refusal without creating a draft. Automatic replies still follow the front desk’s existing policy.
+
+Re-run the first command to return to read-only access, or run `codex mcp remove tsukumo` to disconnect. Restart Codex after changing access. These commands assume the default Tsukumo home. Automatic wakes, reply listeners, the pane and policy controls still require Claude Code.
 
 ## Discord
 
