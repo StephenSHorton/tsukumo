@@ -1,0 +1,6 @@
+{
+  "name": "tsukumo",
+  "version": "1.0.0",
+  "description": "Slack and Discord through your local Tsukumo router",
+  "mcpServers": "./.mcp.json"
+}

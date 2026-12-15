@@ -8,7 +8,7 @@
 
 Tsukumo gives you a chat assistant that lives in Claude Code. When someone DMs you on Slack, @mentions you, or replies in a thread you're in, your assistant session wakes up with the message. On Discord the same happens for your own bot: @mentions of it, replies to it and DMs to it. The assistant can read your repos, run your tools and ask your other sessions, then write the answer. Whether that answer goes out, waits as a Slack draft for your OK, or just gets flagged to you is up to rules you set.
 
-On macOS, [Codex](#codex) can also read Slack on request and optionally send messages as you. It works on its own or alongside Claude Code.
+On macOS, the [Codex plugin](#codex) brings the same router to the terminal fork. Stock Codex can also use a smaller Slack bridge.
 
 Nothing to host. It runs on your machine (macOS or Windows), keeps its state in one local file, and listens whenever you are logged in.
 
@@ -102,6 +102,23 @@ For the front desk you need [Bun](https://bun.sh), [Claude Code](https://claude.
 Commands, tools and the pane are in [claude-mod/README.md](claude-mod/README.md).
 
 ## Codex
+
+### Terminal plugin for StephenSHorton/codex on macOS
+
+Use the fork with concurrent terminal extensions, Bun on PATH and a deployed Tsukumo router. Run `bun run deploy` from the clean Tsukumo main checkout after setup. If you registered the optional Slack bridge below, remove that MCP entry first. Both use the name `tsukumo`.
+
+```sh
+codex plugin marketplace add "$HOME/.tsukumo/app/current"
+codex plugin add tsukumo@tsukumo
+```
+
+Start a new terminal session. Open `/tsukumo` for status, Slack drafts, policy and reply markers. Use `/tsukumo help` for commands. The ❖ badge stays quiet when there’s nothing to flag outside the front desk. Other plugins can keep their own badges.
+
+The plugin shares your router and accounts. A directly typed turn can post through the router when you ask it to. Automatic replies stay subject to the router’s gate. A session waiting on a reply can receive a queued turn while it is connected. This uses your Codex account. Only a fixed notice enters the queue. The inbox supplies the fenced message after the router accepts delivery.
+
+Installing leaves the current front desk in place. To use this thread as the front desk, enter `/tsukumo assistant here` and confirm. To move it from another active session, explicitly add `--take-over`. Use `/tsukumo assistant off` to release it before removing the plugin. Run `codex plugin remove tsukumo@tsukumo` and relaunch. This leaves the router and Claude plugin installed.
+
+### Optional Slack bridge for stock Codex
 
 Codex can read Slack on request through the same local router. If you already have Tsukumo, deploy the version with Codex support once. Keep your existing Slack app and tokens. You can use both clients at once.
 

@@ -1278,7 +1278,7 @@ class CoreEngineImpl implements CoreEngine {
     const refs: string[] = []
     let firstId: string | null = null
     const replyId = t.replyTo !== null ? parseRef(t.replyTo, 'message')?.messageId : undefined
-    const footer = adapter.platform === 'slack' ? `\n\n_Sent from ${meta.codexDirect ? 'Codex' : 'Claude'}_` : ''
+    const footer = adapter.platform === 'slack' ? `\n\n_Sent from ${meta.codexDirect || meta.sessionId.startsWith('codex-thread-') ? 'Codex' : 'Claude'}_` : ''
     const budget = adapter.maxPostChars - footer.length
     if (budget < 1) return { ok: false, why: 'post_failed', detail: 'no room for attribution' }
     for (const part of splitText(text, budget)) {
