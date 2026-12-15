@@ -41,14 +41,6 @@ describe('start', () => {
     expect(ctx.of('connection').map((c) => c.state)).toEqual(['connecting', 'up'])
     expect(await adapter.openSelfDm()).toBe(conv(SELF_DM))
   })
-
-  test("the workspace's own address comes from the same auth.test; anything else there is left out", async () => {
-    for (const [url, want] of [['https://example-co.slack.com/', 'https://example-co.slack.com/'], ['https://example.com/', undefined]] as const) {
-      const { adapter, api } = await started((a) => void a.on('auth.test', { ok: true, team_id: TEAM, team: 'Fixture Team', user_id: SELF, user: 'self', url }))
-      expect(adapter.account.teamUrl).toBe(want)
-      expect(api.callsTo('auth.test')).toHaveLength(1)
-    }
-  })
 })
 
 describe('start again after a failed start (the engine retries, 4.3)', () => {
@@ -254,66 +246,6 @@ describe('post (6.2 Posting)', () => {
     expect(await adapter.post({ conversation: conv(DM), text: 'x', files: [{ path: '/tmp/a', id: null }], postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(await adapter.post({ conversation: 'slack:T0999ZZZZ/D0111AAAA', text: 'x', postId: 'p' }).catch((e) => e)).toBeInstanceOf(Invalid)
     expect(api.count('chat.postMessage')).toBe(0)
-  })
-})
-
-describe('placeDraft (6.2 Drafts, U11)', () => {
-  const draft = { conversation: conv(DM), text: 'Sounds good, *see* you then', clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b' }
-
-  test('drafts.create with rich text blocks, the destination, the client id; placed at Slack\'s time', async () => {
-    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
-    expect(await adapter.placeDraft(draft)).toEqual({ ok: true, draftId: 'Dr0FIXTURE01', at: 1700001000123 })
-    const p = api.callsTo('drafts.create')[0]?.params ?? {}
-    expect(JSON.parse(p.destinations ?? '')).toEqual([{ channel_id: DM }])
-    expect(JSON.parse(p.blocks ?? '')).toEqual([{ type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
-      { type: 'text', text: 'Sounds good, ' }, { type: 'text', text: 'see', style: { bold: true } }, { type: 'text', text: ' you then' },
-    ] }] }])
-    expect(p).toMatchObject({ client_msg_id: draft.clientMsgId, file_ids: '[]', is_from_composer: 'false' })
-    expect(p.text).toBeUndefined()
-  })
-
-  test('the destination is the core\'s: thread_ts only for a given thread, never derived from a message', async () => {
-    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
-    const dest = async (req: { conversation: string; thread?: string }) => {
-      await adapter.placeDraft({ ...draft, ...req })
-      return JSON.parse(api.callsTo('drafts.create').at(-1)?.params.destinations ?? '')
-    }
-    expect(await dest({ conversation: conv(CHANNEL), thread: msgRef(CHANNEL, '1700000050.000100') }))
-      .toEqual([{ channel_id: CHANNEL, thread_ts: '1700000050.000100' }])
-    expect(await dest({ conversation: conv(CHANNEL) })).toEqual([{ channel_id: CHANNEL }])
-    expect(await dest({ conversation: conv(DM) })).toEqual([{ channel_id: DM }])
-    // No lookup of a message: the stored destination is where the draft goes.
-    expect(api.count('conversations.replies')).toBe(0)
-    expect(await adapter.placeDraft({ ...draft, conversation: conv(DM), thread: msgRef(CHANNEL, '1700000050.000100') }))
-      .toMatchObject({ ok: false, why: 'refused' })
-  })
-
-  test('attached_draft_exists → draft_exists (the person has a draft there)', async () => {
-    const { adapter } = await started((a) => a.on('drafts.create', fixture('drafts-create-attached-draft-exists')))
-    expect(await adapter.placeDraft(draft)).toEqual({ ok: false, why: 'draft_exists' })
-  })
-
-  test('not_allowed_token_type and other Slack errors → refused, naming the error', async () => {
-    const { adapter } = await started((a) => a.on('drafts.create', fixture('drafts-create-not-allowed-token-type')))
-    expect(await adapter.placeDraft(draft)).toEqual({ ok: false, why: 'refused', detail: 'drafts.create: not_allowed_token_type' })
-    for (const error of ['unknown_method', 'invalid_auth', 'channel_not_found', 'invalid_blocks']) {
-      const t = await started((a) => a.on('drafts.create', slackError(error)))
-      expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'refused' })
-    }
-  })
-
-  test('rate limits are transient and surely not placed; a lost answer is transient and unclear', async () => {
-    const t = await started((a) => a.on('drafts.create', () => fetchError('ECONNRESET')))
-    expect(await t.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient', unclear: true })
-    const r = await started((a) => a.on('drafts.create', () => new Response('{}', { status: 429, headers: { 'retry-after': '1' } })))
-    expect(await r.adapter.placeDraft(draft)).toMatchObject({ ok: false, why: 'transient', unclear: false })
-    expect(r.api.count('drafts.create')).toBe(3)
-  })
-
-  test('never calls drafts.update, drafts.delete, drafts.info or drafts.list (create only with a user token)', async () => {
-    const { adapter, api } = await started((a) => a.on('drafts.create', fixture('drafts-create-ok')))
-    await adapter.placeDraft(draft)
-    expect(api.calls.map((c) => c.method).filter((m) => m.startsWith('drafts.'))).toEqual(['drafts.create'])
   })
 })
 

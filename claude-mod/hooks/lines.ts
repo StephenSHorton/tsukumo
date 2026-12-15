@@ -4,7 +4,7 @@
 import type { OpResult, RouterToAssistant, RouterToListener } from '../types'
 
 const EVENT_TYPES: ReadonlySet<string> = new Set([
-  'hello', 'wake', 'withdrawn', 'draft', 'feed', 'status', 'warning', 'remind', 'ping', 'detached', 'reply',
+  'hello', 'wake', 'withdrawn', 'feed', 'status', 'warning', 'remind', 'ping', 'detached', 'reply',
 ])
 
 /** Whole lines out of what has arrived so far; `rest` is the unfinished tail to prepend to the next chunk. */

@@ -68,7 +68,7 @@ function attrsOf(s: string): Record<string, string> {
   return out
 }
 
-const TIER = /^tier (auto|draft|notify|ignore)$/
+const TIER = /^tier (auto|notify|ignore)$/
 const COUNT = /^\d+ messages?$/
 const NOTE = /^(missed while Tsukumo was offline|sent just before you were added to this conversation|you deferred this at )/
 

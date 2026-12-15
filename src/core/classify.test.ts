@@ -65,7 +65,7 @@ const rows: Row[] = [
     facts: { agentPosts: { [`${CHAN}/1700000300.000100`]: 'assistant' } }, expect: { author: 'agent', wake: null } },
   { name: '2 self-DM message never wakes', m: msg({ kind: 'self_dm', fromSelf: true, text: 'note to self' }),
     expect: { author: 'person', wake: null } },
-  { name: '2 self-DM thread reply by self is plain feed (no draft surface there, U11)',
+  { name: '2 self-DM thread reply by self is plain feed',
     m: msg({ kind: 'self_dm', fromSelf: true, thread: `${SELF_DM}/1700000000.000100`, text: 'new text' }), expect: { wake: null } },
   { name: '2 self-DM message from someone else never wakes', m: msg({ kind: 'self_dm', text: 'hi' }), expect: { author: 'other', wake: null } },
   { name: '2 a conversation equal to account.selfDm counts even if mislabelled', m: { ...msg({ kind: 'dm' }), conversation: SELF_DM },

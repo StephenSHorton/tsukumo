@@ -7,16 +7,13 @@ import type { RenderChildren } from 'claude-code'
 import type { Link, Platform, RouterStatus } from '../../types'
 import { allUp, waitingCount } from '../health'
 import { SLACK } from '../look'
-import { noticeName, noticesOf } from '../notices'
-import { noticeLink } from './notices'
-import { downPlatforms, hasSlack, leadingPlatform, LOOK, platformMark, platformsOf } from './platform'
+import { downPlatforms, leadingPlatform, LOOK, platformMark, platformsOf } from './platform'
 import type { Ui } from './row'
 
 export type BandModel = {
   status: RouterStatus | null
   link: Link
   isWakeTurn: boolean
-  canOpen: boolean
   /** The band's width: parts that do not fit are left out, the least needed first (8.5 Card). */
   columns: number
 }
@@ -47,7 +44,6 @@ export function fitParts<T>(parts: ReadonlyArray<Part<T>>, room: number): T[] {
 
 export type BandActions = {
   open: () => void
-  openNotice: (id: string) => void
 }
 
 /** Why the assistant's own link is not carrying anything, in a word or two; `connecting` while it only starts. */
@@ -87,46 +83,18 @@ function many(n: number, one: string, more = `${one}s`): string {
 }
 
 /** Pending things, each `· …`, in the order the person would act on them; rank says which go first when the band is narrow. */
-function pending(ui: Ui, model: BandModel, status: RouterStatus, act: BandActions): Array<Part<RenderChildren>> {
-  const { Box, Button, Text } = ui
-  // Drafts are Slack's alone (U17): with no Slack account none of their parts is drawn.
-  const isSlack = hasSlack(status)
-  const notices = isSlack ? noticesOf(status) : []
-  const first = notices[0]
+function pending(ui: Ui, model: BandModel, status: RouterStatus): Array<Part<RenderChildren>> {
+  const { Text } = ui
   const waiting = waitingCount(status)
   const parts: Array<Part<RenderChildren>> = []
   const add = (text: string, rank: number, el: RenderChildren) => parts.push({ width: text.length + 1, rank, el })
-  if (first && notices.length === 1) {
-    const text = `draft for ${noticeName(first)}`
-    add(`· ${text}`, 0, (
-      <Box key="draft">
-        <Text>{'· '}</Text>
-        {noticeLink(ui, first, model.canOpen, text, act.openNotice)}
-      </Box>
-    ))
-  }
-  if (notices.length > 1) {
-    const text = many(notices.length, 'draft')
-    add(`· ${text}`, 0, (
-      <Box key="drafts">
-        <Text>{'· '}</Text>
-        <Button key="drafts-open" plain onPress={act.open}>
-          <Text underline>{text}</Text>
-        </Button>
-      </Box>
-    ))
-  }
-  if (waiting > 0) add(`· ${waiting} waiting`, 1, <Text key="waiting">{`· ${waiting} waiting`}</Text>)
-  if (isSlack && status.pendingDrafts > 0) {
-    const text = `· ${many(status.pendingDrafts, 'draft')} blocked`
-    add(text, 2, <Text key="blocked" color={SLACK.yellow}>{text}</Text>)
-  }
-  if (status.paused) add('· paused', 3, <Text key="paused" color={SLACK.yellow}>· paused</Text>)
+  if (waiting > 0) add(`· ${waiting} waiting`, 0, <Text key="waiting">{`· ${waiting} waiting`}</Text>)
+  if (status.paused) add('· paused', 1, <Text key="paused" color={SLACK.yellow}>· paused</Text>)
   if (status.warnings.length > 0) {
     const text = `· ${many(status.warnings.length, 'warning')}`
-    add(text, 4, <Text key="warnings" color={SLACK.red}>{text}</Text>)
+    add(text, 2, <Text key="warnings" color={SLACK.red}>{text}</Text>)
   }
-  if (model.isWakeTurn) add('· handling ✻', 5, <Text key="handling" color={SLACK.green}>· handling ✻</Text>)
+  if (model.isWakeTurn) add('· handling ✻', 3, <Text key="handling" color={SLACK.green}>· handling ✻</Text>)
   return parts
 }
 
@@ -135,8 +103,8 @@ export function band(ui: Ui, model: BandModel, act: BandActions) {
   const why = cutOff(model.link, model.status)
   const label = labels(ui, model.status, why)
   const room = model.columns - label.width - OPEN_COLUMNS
-  const handling: Part<RenderChildren> = { width: 12, rank: 5, el: <Text key="handling" color={SLACK.green}>· handling ✻</Text> }
-  const parts = why === null && model.status ? pending(ui, model, model.status, act) : model.isWakeTurn ? [handling] : []
+  const handling: Part<RenderChildren> = { width: 12, rank: 3, el: <Text key="handling" color={SLACK.green}>· handling ✻</Text> }
+  const parts = why === null && model.status ? pending(ui, model, model.status) : model.isWakeTurn ? [handling] : []
   return (
     <Box flexGrow={1} justifyContent="space-between">
       <Box gap={1}>

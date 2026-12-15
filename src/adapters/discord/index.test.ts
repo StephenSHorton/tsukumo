@@ -35,7 +35,6 @@ describe('loadDiscord (6.3 Architecture)', () => {
       ['discord', 'discord:@me', 'Direct messages', BOT_ID, false, 2000],
     ])
     for (const x of adapters) {
-      expect(x.placeDraft).toBeUndefined()
       expect(x.changedSince).toBeUndefined()
       expect(x.conversationNames).toBeUndefined()
       expect(x.openSelfDm).toBeUndefined()

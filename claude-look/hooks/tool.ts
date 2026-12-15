@@ -3,7 +3,7 @@
 // No imports, so tests read it as it is.
 //
 // Input and result are what the model sent and what the router answered.
-// Drafts, summaries and notes are text the model wrote; names never appear
+// Posts, summaries and notes are text the model wrote; names never appear
 // here (results carry refs and states only). Shown to the person, never acted on.
 
 import { oneLine } from './card'
@@ -11,15 +11,15 @@ import { oneLine } from './card'
 export const TOOL_RE = /^mcp__tsukumo__/
 
 export type ToolLine = {
-  /** What was done, in a word or two: "Drafted", "Told you", "Skipped". */
+  /** What was done, in a word or two: "Posted", "Told you", "Skipped". */
   verb: string
-  /** The one-line detail: the summary, the note, the draft's first line. */
+  /** The one-line detail: the summary, the note, where a post goes. */
   detail: string
-  /** How it ended, dim: "in your Slack box", "refused: …"; empty while it runs. */
+  /** How it ended, dim: "sent from your account", "refused: …"; empty while it runs. */
   outcome: string
   /** True when it ended in a refusal or error: the outcome draws red. */
   bad: boolean
-  /** The draft or post in full, under the line (send_as_me only). */
+  /** The post in full, under the line (send_as_me only). */
   body?: string
 }
 
@@ -66,15 +66,6 @@ export function placeOf(ref: string, thread: string): string {
   return thread ? (where ? `${where} thread` : 'thread') : where
 }
 
-/** Where a queued draft is, read from the router's why (engine.ts): placed, or waiting and on what. */
-export function draftWhere(why: string): string {
-  if (why.includes('; placed in the person')) return 'in your Slack box'
-  if (why.includes('already has a draft')) return 'waiting: you already have a draft there'
-  if (why.includes('once Slack is connected')) return 'waiting for Slack to connect'
-  if (why.includes('Slack did not take it')) return 'Slack refused it, retrying'
-  return 'waiting to go in your Slack box'
-}
-
 /** send_as_me's verb and outcome from what the router answered, never from what was asked. */
 function sendDone(r: unknown, isDiscord: boolean): Pick<ToolLine, 'verb' | 'outcome' | 'bad'> {
   const res = r as { status?: unknown; why?: unknown }
@@ -82,9 +73,9 @@ function sendDone(r: unknown, isDiscord: boolean): Pick<ToolLine, 'verb' | 'outc
   switch (res?.status) {
     case 'posted':
       return { verb: 'Posted', outcome: isDiscord ? 'sent as your bot' : 'sent from your account', bad: false }
-    case 'queued_draft':
-      return { verb: 'Drafted', outcome: draftWhere(why), bad: false }
     case 'refused':
+      // U22: held for the person is the gate working, not a failure: the model tells them instead.
+      if (why.startsWith('needs_person:')) return { verb: 'Not sent', outcome: 'yours to send', bad: false }
       return { verb: 'Not sent', outcome: why ? `refused · ${oneLine(why, 100)}` : 'refused', bad: true }
     default:
       return { verb: 'Sent?', outcome: 'no answer from the router', bad: true }
@@ -109,10 +100,10 @@ function rowOf(name: string, a: Args, output: unknown, done: boolean, errored: b
   switch (name) {
     case 'send_as_me': {
       const place = placeOf(s(a.conversation) || s(a.reply_to), s(a.thread))
-      // Discord holds nothing (U17): needs_approval drafts nothing there, so it is not shown as asking for you.
+      // Discord holds nothing (U17): needs_approval holds nothing there, so it is not shown as needing you.
       const isDiscord = a.platform === 'discord' || (r as { platform?: unknown } | undefined)?.platform === 'discord'
       const isHeld = a.needs_approval === true && !isDiscord
-      const head = stop ?? (done ? sendDone(r, isDiscord) : { verb: isHeld ? 'Drafting' : 'Sending', outcome: '', bad: false })
+      const head = stop ?? (done ? sendDone(r, isDiscord) : { verb: 'Sending', outcome: '', bad: false })
       return {
         ...head,
         detail: [place, isHeld && s(a.reason) ? `needs you: ${oneLine(s(a.reason), 70)}` : ''].filter(Boolean).join(' · '),
@@ -136,8 +127,6 @@ function rowOf(name: string, a: Args, output: unknown, done: boolean, errored: b
       return { detail: 'one message', ...end('Read', messagesIn(r) > 0 ? '' : 'not found') }
     case 'list_conversations':
       return { detail: oneLine(s(a.query), 60), ...end('Listed conversations', count(r, 'conversation', 'conversations')) }
-    case 'list_drafts':
-      return { detail: s(a.state), ...end('Listed drafts', count(r, 'draft', 'drafts')) }
     case 'list_sessions':
       return { detail: '', ...end('Listed sessions', count(r, 'session', 'sessions')) }
     case 'tsukumo_status':

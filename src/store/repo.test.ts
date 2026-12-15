@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { SETTING_DEFAULTS, type ChatMessage, type Conversation } from '../core/types.ts'
 import { openRepo } from './repo.ts'
 import { SCHEMA_VERSION } from './schema.ts'
-import type { DraftRow, InboxRow, NewAgentPost, ReplyDeliveryRow, ReplyMarkerRow, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
+import type { InboxRow, NewAgentPost, ReplyDeliveryRow, ReplyMarkerRow, Repo, StoreMessageInput, WakeRow } from './repo-api.ts'
 
 const T0 = 1_800_000_000_000
 const WS = 'slack:T0123ABCD'
@@ -45,7 +45,7 @@ function chat(ref: string, over: Partial<ChatMessage> = {}): ChatMessage {
 
 function inboxRow(ref: string, over: Partial<InboxRow> = {}): Omit<InboxRow, 'updatedAt'> {
   return {
-    ref, conversation: ref.slice(0, ref.lastIndexOf('/')), thread: null, reason: 'dm', tier: 'draft', state: 'queued',
+    ref, conversation: ref.slice(0, ref.lastIndexOf('/')), thread: null, reason: 'dm', tier: 'notify', state: 'queued',
     wakeId: null, deferUntil: null, note: null, overdueNotified: false, createdAt: T0, ...over,
   }
 }
@@ -266,7 +266,7 @@ describe('agentPosts (6.1, 7.4)', () => {
   let seq = 0
   const post = (over: Partial<NewAgentPost> = {}): NewAgentPost => ({
     id: `p_${String(++seq).padStart(26, '0')}`, conversation: DM, thread: null, replyTo: m(DM, 1), textHash: 'h1',
-    sessionId: 's1', draftId: null, allowDup: false, partOf: null, startedAt: T0, ...over,
+    sessionId: 's1', allowDup: false, partOf: null, startedAt: T0, ...over,
   })
   const WINDOW = 600_000
 
@@ -458,8 +458,9 @@ describe('inbox (7.2)', () => {
     repo.inbox.insert(inboxRow(m(DM, 2)))
     repo.inbox.insert(inboxRow(m(DM, 3), { state: 'ignored' }))
     const counts = repo.inbox.countByState()
-    expect(Object.keys(counts)).toHaveLength(12)
+    expect(Object.keys(counts)).toHaveLength(11)
     expect(counts).toMatchObject({ queued: 2, ignored: 1, delivered: 0, unanswered: 0 })
+    expect(counts).not.toHaveProperty('drafted')
   })
 })
 
@@ -493,71 +494,13 @@ describe('wakes (7.3)', () => {
   })
 })
 
-describe('drafts (15.4)', () => {
-  const draft = (id: string, over: Partial<DraftRow> = {}): Omit<DraftRow, 'updatedAt'> => ({
-    id, platform: 'slack', conversation: DM, thread: null, replyTo: m(DM, 1), text: 'reply',
-    files: [], state: 'pending', why: 'tier draft for DM', origin: { kind: 'wake', wakeId: 'w_a' },
-    sessionId: 's1', delivery: 'queued', slackDraftId: null, clientMsgId: null, placedAt: null, attempts: 0,
-    maybePlaced: false, nextAttemptAt: null, deliveryError: null, decidedBy: null, createdAt: T0, ...over,
-  })
-
-  test('insert and get round-trip, including files, origin and delivery fields', () => {
-    const d = draft('d_aaaaaaaa', {
-      files: ['/tmp/a.png'], origin: { kind: 'other', detail: 'peer' }, delivery: 'blocked_existing_draft',
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', attempts: 2, maybePlaced: true, nextAttemptAt: T0 + 900_000, deliveryError: 'x',
-    })
-    repo.drafts.insert(d)
-    expect(repo.drafts.get('d_aaaaaaaa')).toEqual({ ...d, updatedAt: T0 })
-  })
-
-  test('cas: delivery fields keep pending, then placed (final); stale token loses', () => {
-    repo.drafts.insert(draft('d_aaaaaaaa'))
-    clock.t = T0 + 1
-    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'pending', { delivery: 'blocked_existing_draft', attempts: 1, nextAttemptAt: T0 + 300_000 })).toBe(true)
-    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0, 'withdrawn')).toBe(false)
-    clock.t = T0 + 2
-    expect(repo.drafts.cas('d_aaaaaaaa', 'pending', T0 + 1, 'placed', {
-      delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 2, attempts: 2, nextAttemptAt: null,
-    })).toBe(true)
-    expect(repo.drafts.get('d_aaaaaaaa')).toMatchObject({
-      state: 'placed', text: 'reply', delivery: 'placed', slackDraftId: 'Dr0FIXTURE01', placedAt: T0 + 2, attempts: 2, nextAttemptAt: null,
-    })
-  })
-
-  test('byReplyTo: every draft answering it, any state, oldest first', () => {
-    expect(repo.drafts.byReplyTo(m(DM, 1))).toEqual([])
-    repo.drafts.insert(draft('d_aaaaaaaa', { state: 'withdrawn' }))
-    repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 5 }))
-    repo.drafts.insert(draft('d_cccccccc', { replyTo: m(DM, 2) }))
-    expect(repo.drafts.byReplyTo(m(DM, 1)).map((d) => [d.id, d.state])).toEqual([['d_aaaaaaaa', 'withdrawn'], ['d_bbbbbbbb', 'pending']])
-  })
-
-  test('list: oldest first, by state', () => {
-    repo.drafts.insert(draft('d_bbbbbbbb', { createdAt: T0 + 2 }))
-    repo.drafts.insert(draft('d_aaaaaaaa', { createdAt: T0 + 1, state: 'placed' }))
-    expect(repo.drafts.list().map((d) => d.id)).toEqual(['d_aaaaaaaa', 'd_bbbbbbbb'])
-    expect(repo.drafts.list('pending').map((d) => d.id)).toEqual(['d_bbbbbbbb'])
-  })
-
-  test('pendingAt (15.7, U11): exactly the destination; top level is only top level', () => {
-    const root = m(CHAN, 1)
-    repo.drafts.insert(draft('d_root0000', { conversation: CHAN, replyTo: root }))
-    repo.drafts.insert(draft('d_inthread', { conversation: CHAN, thread: root, replyTo: m(CHAN, 2) }))
-    repo.drafts.insert(draft('d_other000', { conversation: CHAN, thread: m(CHAN, 5), replyTo: m(CHAN, 6) }))
-    repo.drafts.insert(draft('d_decided0', { conversation: CHAN, thread: root, state: 'placed' }))
-    expect(repo.drafts.pendingAt(CHAN, root).map((d) => d.id)).toEqual(['d_inthread'])
-    expect(repo.drafts.pendingAt(CHAN, null).map((d) => d.id)).toEqual(['d_root0000'])
-    expect(repo.drafts.pendingAt(DM, null)).toEqual([])
-  })
-})
-
 describe('policy (15.2)', () => {
   test('every scope kind round-trips; set replaces; clear reports', () => {
     const rules = [
       { scope: { kind: 'sender', platform: 'slack', workspace: WS, userId: 'U0789XYZ' }, tier: 'auto' },
       { scope: { kind: 'sender', platform: 'slack', workspace: WS2, userId: 'U0789XYZ' }, tier: 'ignore' },
       { scope: { kind: 'conversation', ref: CHAN }, tier: 'notify' },
-      { scope: { kind: 'kind', platform: 'slack', conversationKind: 'group_dm' }, tier: 'draft' },
+      { scope: { kind: 'kind', platform: 'slack', conversationKind: 'group_dm' }, tier: 'notify' },
       { scope: { kind: 'default', platform: 'discord' }, tier: 'auto' },
     ] as const
     for (const r of rules) repo.policy.set({ ...r, setAt: T0, setVia: 'command', label: null })
@@ -565,9 +508,9 @@ describe('policy (15.2)', () => {
     for (const r of rules) {
       expect(repo.policy.list()).toContainEqual({ ...r, setAt: T0, setVia: 'command', label: null })
     }
-    repo.policy.set({ ...rules[0], tier: 'draft', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
+    repo.policy.set({ ...rules[0], tier: 'notify', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
     expect(repo.policy.list()).toHaveLength(5)
-    expect(repo.policy.list()).toContainEqual({ ...rules[0], tier: 'draft', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
+    expect(repo.policy.list()).toContainEqual({ ...rules[0], tier: 'notify', setAt: T0 + 1, setVia: 'pane', label: 'Someone' })
     expect(repo.policy.clear(rules[2].scope)).toBe(true)
     expect(repo.policy.clear(rules[2].scope)).toBe(false)
     expect(repo.policy.list()).toHaveLength(4)
@@ -614,7 +557,7 @@ const deliveryId = (n: number): string => `r_${String(n).padStart(26, '0')}`
 function marker(n: number, over: Partial<ReplyMarkerRow> = {}): ReplyMarkerRow {
   return {
     id: markerId(n), sessionId: 's1', sessionLabel: 'work (main)', platform: 'slack', conversation: CHAN, thread: m(CHAN, n),
-    fromUser: null, note: 'waiting for the numbers', source: 'post', draftId: null, hintOnly: false,
+    fromUser: null, note: 'waiting for the numbers', source: 'post',
     createdAt: T0, expiresAt: T0 + 3 * DAY, ...over,
   }
 }
@@ -622,7 +565,7 @@ function marker(n: number, over: Partial<ReplyMarkerRow> = {}): ReplyMarkerRow {
 function delivery(n: number, over: Partial<ReplyDeliveryRow> = {}): Omit<ReplyDeliveryRow, 'updatedAt'> {
   return {
     id: deliveryId(n), ref: m(CHAN, 100 + n), sessionId: 's1', markerId: markerId(1), sessionLabel: 'work (main)',
-    note: 'waiting for the numbers', hintOnly: false, state: 'waiting', turnId: null, turnOpen: false, createdAt: T0 + n, sentAt: null,
+    note: 'waiting for the numbers', state: 'waiting', turnId: null, turnOpen: false, createdAt: T0 + n, sentAt: null,
     startedAt: null, ...over,
   }
 }
@@ -631,7 +574,7 @@ const ids = (rows: Array<{ id: string }>): string[] => rows.map((r) => r.id)
 
 describe('replyMarkers (7.8)', () => {
   test('upsert stores every column; get, list and listBySession read it back', () => {
-    const a = marker(1, { fromUser: 'U0789XYZ', source: 'draft', draftId: 'd_aaaaaaaa', hintOnly: true, expiresAt: T0 + 2 * DAY })
+    const a = marker(1, { fromUser: 'U0789XYZ', source: 'await_reply', expiresAt: T0 + 2 * DAY })
     expect(repo.replyMarkers.upsert(a)).toEqual(a)
     expect(repo.replyMarkers.get(a.id)).toEqual(a)
     expect(repo.replyMarkers.get(markerId(9))).toBeNull()
@@ -643,9 +586,9 @@ describe('replyMarkers (7.8)', () => {
     expect(repo.replyMarkers.listBySession('s9')).toEqual([])
   })
 
-  test('list and listBySession with a time leave out what has expired: live is expiresAt > now, hint_only ones too', () => {
+  test('list and listBySession with a time leave out what has expired: live is expiresAt > now', () => {
     repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
-    repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + 2 * DAY, hintOnly: true, thread: null }))
+    repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + 2 * DAY, thread: null }))
     repo.replyMarkers.upsert(marker(3, { sessionId: 's2', expiresAt: T0 + 2 * DAY }))
     expect(ids(repo.replyMarkers.list(T0 + DAY - 1))).toEqual([markerId(1), markerId(2), markerId(3)])
     expect(ids(repo.replyMarkers.list(T0 + DAY))).toEqual([markerId(2), markerId(3)])
@@ -655,42 +598,16 @@ describe('replyMarkers (7.8)', () => {
     expect(repo.replyMarkers.listBySession('s9', T0)).toEqual([])
   })
 
-  test('one per session and place: a second one keeps the id and createdAt, and takes the note, expiry, source and draft', () => {
-    repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
+  test('one per session and place: a second one keeps the id and createdAt, and takes the note, label, expiry and source', () => {
+    repo.replyMarkers.upsert(marker(1, { source: 'post' }))
     const again = repo.replyMarkers.upsert(marker(2, {
-      thread: m(CHAN, 1), note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply', draftId: null,
+      thread: m(CHAN, 1), note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply',
       createdAt: T0 + DAY, expiresAt: T0 + 9 * DAY,
     }))
     expect(again).toEqual(marker(1, {
-      note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply', draftId: null, expiresAt: T0 + 9 * DAY,
+      note: 'now for the budget', sessionLabel: 'work (other)', source: 'await_reply', expiresAt: T0 + 9 * DAY,
     }))
     expect(ids(repo.replyMarkers.list())).toEqual([markerId(1)])
-    // The refreshed one no longer belongs to the draft.
-    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
-  })
-
-  test('a live reply marker that stands on a post or an await_reply is not tied to a later draft there: the draft ending does not remove it', () => {
-    repo.replyMarkers.upsert(marker(1, { source: 'await_reply' }))
-    const again = repo.replyMarkers.upsert(marker(2, {
-      thread: m(CHAN, 1), note: 'my answer', source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 5 * DAY,
-    }))
-    expect(again).toEqual(marker(1, { source: 'await_reply', draftId: null, note: 'my answer', expiresAt: T0 + 5 * DAY }))
-    expect(repo.replyMarkers.byDraft('d_aaaaaaaa')).toEqual([])
-    expect(repo.replyMarkers.get(markerId(1))).not.toBeNull()
-    // One draft's reply marker refreshed by a later draft follows the later draft.
-    repo.replyMarkers.upsert(marker(3, { source: 'draft', draftId: 'd_bbbbbbbb' }))
-    repo.replyMarkers.upsert(marker(4, { thread: m(CHAN, 3), source: 'draft', draftId: 'd_cccccccc' }))
-    expect(repo.replyMarkers.byDraft('d_bbbbbbbb')).toEqual([])
-    expect(ids(repo.replyMarkers.byDraft('d_cccccccc'))).toEqual([markerId(3)])
-  })
-
-  test('an expired reply marker refreshed by a draft is that draft\'s: it goes when the draft is withdrawn', () => {
-    repo.replyMarkers.upsert(marker(1, { source: 'post', expiresAt: T0 + DAY }))
-    const again = repo.replyMarkers.upsert(marker(2, {
-      thread: m(CHAN, 1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY, expiresAt: T0 + 4 * DAY,
-    }))
-    expect(again).toMatchObject({ id: markerId(1), source: 'draft', draftId: 'd_aaaaaaaa', createdAt: T0 + DAY })
-    expect(ids(repo.replyMarkers.byDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
   })
 
   test('a refresh of an expired reply marker starts again: createdAt moves, so nothing said in between matches', () => {
@@ -716,12 +633,11 @@ describe('replyMarkers (7.8)', () => {
     expect(repo.replyMarkers.get(markerId(7))).toBeNull()
   })
 
-  test('matchThread: by thread ref, any of the refs given, live and expired apart, never a hint_only one', () => {
+  test('matchThread: by thread ref, any of the refs given, live and expired apart', () => {
     const root = m(CHAN, 1)
     repo.replyMarkers.upsert(marker(1, { thread: root, createdAt: T0 + 2 }))
     repo.replyMarkers.upsert(marker(2, { thread: root, sessionId: 's2', createdAt: T0 + 1 }))
     repo.replyMarkers.upsert(marker(3, { thread: root, sessionId: 's3', expiresAt: T0 + DAY }))
-    repo.replyMarkers.upsert(marker(4, { thread: root, sessionId: 's4', hintOnly: true }))
     repo.replyMarkers.upsert(marker(5, { thread: m(CHAN, 2), sessionId: 's5' }))
     repo.replyMarkers.upsert(marker(6, { thread: null, sessionId: 's6' }))
     const at = repo.replyMarkers.matchThread([root], T0 + DAY)
@@ -741,7 +657,6 @@ describe('replyMarkers (7.8)', () => {
     repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: null, fromUser: null, sessionId: 's4' }))
     repo.replyMarkers.upsert(marker(5, { conversation: DM, thread: m(DM, 1), fromUser: 'U0789XYZ', sessionId: 's5' }))
     repo.replyMarkers.upsert(marker(6, { conversation: CHAN, thread: null, fromUser: 'U0789XYZ', sessionId: 's6' }))
-    repo.replyMarkers.upsert(marker(7, { conversation: DM, thread: null, fromUser: 'U0789XYZ', sessionId: 's7', hintOnly: true }))
     const at = repo.replyMarkers.matchSender(DM, 'U0789XYZ', T0 + 1)
     expect(ids(at.live)).toEqual([markerId(1)])
     expect(ids(at.expired)).toEqual([markerId(2)])
@@ -754,114 +669,17 @@ describe('replyMarkers (7.8)', () => {
     repo.replyMarkers.upsert(marker(3, { conversation: DM, thread: null, fromUser: 'U0789XYZ', sessionId: 's3' }))
     repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: m(DM, 1), sessionId: 's4' }))
     repo.replyMarkers.upsert(marker(5, { conversation: CHAN, thread: null, sessionId: 's5' }))
-    repo.replyMarkers.upsert(marker(6, { conversation: DM, thread: null, sessionId: 's6', hintOnly: true }))
     const at = repo.replyMarkers.matchConversation(DM, T0 + 1)
     expect(ids(at.live)).toEqual([markerId(1)])
     expect(ids(at.expired)).toEqual([markerId(2)])
   })
 
-  test('hintsFor: the live hint_only reply markers of a conversation, and nothing else', () => {
-    repo.replyMarkers.upsert(marker(1, { thread: null, hintOnly: true }))
-    repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, sessionId: 's2', expiresAt: T0 + 1 }))
-    repo.replyMarkers.upsert(marker(3, { thread: null, sessionId: 's3' }))
-    repo.replyMarkers.upsert(marker(4, { conversation: DM, thread: null, hintOnly: true, sessionId: 's4' }))
-    expect(ids(repo.replyMarkers.hintsFor(CHAN, T0))).toEqual([markerId(1), markerId(2)])
-    expect(ids(repo.replyMarkers.hintsFor(CHAN, T0 + 1))).toEqual([markerId(1)])
-  })
-
-  test('remove deletes one; byDraft returns the reply markers of that draft only', () => {
-    repo.replyMarkers.upsert(marker(1, { source: 'draft', draftId: 'd_aaaaaaaa' }))
-    repo.replyMarkers.upsert(marker(2, { source: 'draft', draftId: 'd_bbbbbbbb' }))
-    repo.replyMarkers.upsert(marker(3))
-    expect(ids(repo.replyMarkers.byDraft('d_aaaaaaaa'))).toEqual([markerId(1)])
-    expect(ids(repo.replyMarkers.byDraft('d_bbbbbbbb'))).toEqual([markerId(2)])
-    expect(repo.replyMarkers.byDraft('d_cccccccc')).toEqual([])
-    expect(repo.replyMarkers.remove(markerId(3))).toBe(true)
-    expect(repo.replyMarkers.remove(markerId(3))).toBe(false)
-    expect(ids(repo.replyMarkers.list())).toEqual([markerId(1), markerId(2)])
-  })
-
-  test('deferred refreshes: one per draft, kept by reply marker the oldest asked first; taken out once, dropped by reply marker', () => {
-    const kept = (n: number, draftId: string, at: number) => ({ draftId, markerId: markerId(n), note: `note of ${draftId}`, expiresAt: T0 + 9_000 + at, createdAt: T0 + at })
-    repo.replyMarkers.defer(kept(1, 'd_bbbbbbbb', 2))
-    repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 5))
-    repo.replyMarkers.defer(kept(2, 'd_cccccccc', 1))
-    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_bbbbbbbb', 2), kept(1, 'd_aaaaaaaa', 5)])
-    expect(repo.replyMarkers.deferredFor(markerId(3))).toEqual([])
-    // A draft keeps one: asked again, the later one replaces it.
-    repo.replyMarkers.defer(kept(2, 'd_bbbbbbbb', 7))
-    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_aaaaaaaa', 5)])
-    expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toEqual(kept(2, 'd_bbbbbbbb', 7))
-    expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toBeNull()
-    expect(repo.replyMarkers.deferredFor(markerId(2))).toEqual([kept(2, 'd_cccccccc', 1)])
-    repo.replyMarkers.dropDeferred(markerId(2))
-    expect(repo.replyMarkers.takeDeferred('d_cccccccc')).toBeNull()
-    expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([kept(1, 'd_aaaaaaaa', 5)])
-  })
-
-  describe('handOver (7.8 row d): a reply marker whose life has run out goes to the draft that waits to refresh it', () => {
-    const kept = (n: number, draftId: string, askedAt: number, days: number) =>
-      ({ draftId, markerId: markerId(n), note: `note of ${draftId}`, expiresAt: T0 + askedAt + days * DAY, createdAt: T0 + askedAt })
-
-    test('it takes the kept note and life, source draft and the draft\'s id; its id, place, label, hint and createdAt stay, and the kept row is used up', () => {
-      const stood = repo.replyMarkers.upsert(marker(1, { source: 'await_reply', expiresAt: T0 + DAY, sessionLabel: 'work (main)' }))
-      const hint = repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, source: 'draft', draftId: 'd_zzzzzzzz', expiresAt: T0 + DAY }))
-      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 60, 5))
-      repo.replyMarkers.defer(kept(2, 'd_bbbbbbbb', 60, 5))
-      repo.replyMarkers.handOver(T0 + 2 * DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toEqual({ ...stood, note: 'note of d_aaaaaaaa', source: 'draft', draftId: 'd_aaaaaaaa', expiresAt: T0 + 60 + 5 * DAY })
-      expect(repo.replyMarkers.get(markerId(2))).toEqual({ ...hint, note: 'note of d_bbbbbbbb', draftId: 'd_bbbbbbbb', expiresAt: T0 + 60 + 5 * DAY })
-      expect(repo.replyMarkers.deferredFor(markerId(1))).toEqual([])
-      expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).toBeNull()
-      expect(ids(repo.replyMarkers.list(T0 + 2 * DAY))).toEqual([markerId(1), markerId(2)])
-    })
-
-    test('live is expiresAt > now: nothing at the last millisecond of its life, the hand-over at the next', () => {
-      const stood = repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
-      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 60, 5))
-      repo.replyMarkers.handOver(T0 + DAY - 1)
-      expect(repo.replyMarkers.get(markerId(1))).toEqual(stood)
-      expect(repo.replyMarkers.deferredFor(markerId(1))).toHaveLength(1)
-      repo.replyMarkers.handOver(T0 + DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ draftId: 'd_aaaaaaaa', createdAt: stood.createdAt })
-    })
-
-    test('of several waiting drafts the one asked first whose own life has not run out; the others stay kept, and take it in their turn', () => {
-      repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
-      repo.replyMarkers.defer(kept(1, 'd_cccccccc', 30, 7))
-      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 10, 1))
-      repo.replyMarkers.defer(kept(1, 'd_bbbbbbbb', 20, 3))
-      // d_aaaaaaaa was asked first, and its day is over: its life ends at T0 + 10 + DAY, live is expiresAt > now.
-      repo.replyMarkers.handOver(T0 + 10 + DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ note: 'note of d_bbbbbbbb', draftId: 'd_bbbbbbbb', expiresAt: T0 + 20 + 3 * DAY })
-      expect(repo.replyMarkers.deferredFor(markerId(1)).map((k) => k.draftId)).toEqual(['d_aaaaaaaa', 'd_cccccccc'])
-      // Again at the same time changes nothing: it is live.
-      repo.replyMarkers.handOver(T0 + 10 + DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ draftId: 'd_bbbbbbbb' })
-      repo.replyMarkers.handOver(T0 + 20 + 3 * DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toMatchObject({ note: 'note of d_cccccccc', draftId: 'd_cccccccc', expiresAt: T0 + 30 + 7 * DAY, createdAt: T0 })
-      expect(repo.replyMarkers.deferredFor(markerId(1)).map((k) => k.draftId)).toEqual(['d_aaaaaaaa'])
-    })
-
-    test('with no kept change whose life is left it stays expired; a kept row whose reply marker is gone does nothing', () => {
-      const stood = repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
-      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 10, 1))
-      repo.replyMarkers.defer(kept(9, 'd_bbbbbbbb', 10, 5))
-      repo.replyMarkers.handOver(T0 + 2 * DAY)
-      expect(repo.replyMarkers.get(markerId(1))).toEqual(stood)
-      expect(repo.replyMarkers.list(T0 + 2 * DAY)).toEqual([])
-      expect(repo.replyMarkers.takeDeferred('d_bbbbbbbb')).not.toBeNull()
-    })
-
-    test('prune hands over first: a reply marker 9 days past its own life is kept while a waiting draft\'s 14 days run, and pruned 7 days after those', () => {
-      repo.replyMarkers.upsert(marker(1, { expiresAt: T0 + DAY }))
-      repo.replyMarkers.upsert(marker(2, { expiresAt: T0 + DAY }))
-      repo.replyMarkers.defer(kept(1, 'd_aaaaaaaa', 0, 14))
-      expect(repo.prune(T0 + 9 * DAY).reply_markers).toBe(1)
-      expect(repo.replyMarkers.list()).toEqual([expect.objectContaining({ id: markerId(1), draftId: 'd_aaaaaaaa', expiresAt: T0 + 14 * DAY })])
-      expect(repo.prune(T0 + 21 * DAY).reply_markers).toBe(0)
-      expect(repo.prune(T0 + 21 * DAY + 1).reply_markers).toBe(1)
-    })
+  test('remove deletes one and says whether there was one', () => {
+    repo.replyMarkers.upsert(marker(1))
+    repo.replyMarkers.upsert(marker(2))
+    expect(repo.replyMarkers.remove(markerId(1))).toBe(true)
+    expect(repo.replyMarkers.remove(markerId(1))).toBe(false)
+    expect(ids(repo.replyMarkers.list())).toEqual([markerId(2)])
   })
 
   test('reassign moves a session\'s reply markers to its new id and leaves other sessions alone', () => {
@@ -894,7 +712,7 @@ describe('replyMarkers (7.8)', () => {
 
 describe('replyDeliveries (7.8)', () => {
   test('insert stores every column and is refused for a second row of the same message and session', () => {
-    const a = delivery(1, { hintOnly: true, state: 'expired' })
+    const a = delivery(1, { state: 'expired' })
     expect(repo.replyDeliveries.insert(a)).toBe(true)
     expect(repo.replyDeliveries.get(a.id)).toEqual({ ...a, updatedAt: a.createdAt })
     expect(repo.replyDeliveries.get(deliveryId(9))).toBeNull()
@@ -986,7 +804,7 @@ describe('reply markers survive a restart (7.8 Router restart)', () => {
   test('a reply marker and a delivery written, the file closed and opened again, are read back as written', () => {
     const file = join(dir, 'state.db')
     const kept = repo.replyMarkers.upsert(marker(1, { fromUser: 'U0789XYZ', source: 'await_reply' }))
-    repo.replyMarkers.upsert(marker(2, { thread: null, hintOnly: true, source: 'draft', draftId: 'd_aaaaaaaa' }))
+    repo.replyMarkers.upsert(marker(2, { thread: null, source: 'post' }))
     repo.replyDeliveries.insert(delivery(1))
     const waiting = repo.replyDeliveries.get(deliveryId(1))!
     repo.replyDeliveries.cas(waiting.id, 'waiting', waiting.updatedAt, 'sent', { sentAt: T0 + 5 })
@@ -994,7 +812,7 @@ describe('reply markers survive a restart (7.8 Router restart)', () => {
     repo.close()
     repo = openRepo(file, { now: () => clock.t })
     expect(repo.replyMarkers.get(markerId(1))).toEqual(kept)
-    expect(repo.replyMarkers.get(markerId(2))).toMatchObject({ hintOnly: true, draftId: 'd_aaaaaaaa', thread: null })
+    expect(repo.replyMarkers.get(markerId(2))).toMatchObject({ source: 'post', thread: null })
     expect(repo.replyMarkers.listBySession('s1', T0)).toHaveLength(2)
     expect(ids(repo.replyMarkers.matchThread([m(CHAN, 1)], T0).live)).toEqual([markerId(1)])
     expect(repo.replyDeliveries.get(deliveryId(1))).toEqual(sent)

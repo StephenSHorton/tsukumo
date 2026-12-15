@@ -16,7 +16,7 @@ const LISTENER_ENDS: ReadonlySet<string> = new Set(['no_markers', 'front_desk'])
 
 /**
  * A stream line as a listener may act on it. Only hello (as a listener),
- * reply, withdrawn, ping and detached as a listener is: a wake, a draft or a
+ * reply, withdrawn, ping and detached as a listener is: a wake, a feed line or a
  * status on this stream is dropped, so a listener can never act as the assistant.
  */
 export function listenerEvent(ev: RouterToAssistant | RouterToListener): RouterToListener | null {
@@ -89,7 +89,6 @@ export function markerForModel(m: ReplyMarkerStatus) {
     createdAt: m.createdAt,
     expiresAt: m.expiresAt,
     listening: m.listening,
-    hintOnly: m.hintOnly,
   }
 }
 

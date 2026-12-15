@@ -15,7 +15,7 @@ export const BATCH_MAX = 5
 export const OPEN_STATES: readonly InboxState[] = ['queued', 'delivered', 'appended', 'started']
 
 /**
- * Every non-final state: a delete withdraws from these (7.2), a reply or draft
+ * Every non-final state: a delete withdraws from these (7.2), a reply
  * resolves them (15.6), skip/defer/notify act on them (7.6).
  */
 export const UNRESOLVED_STATES: readonly InboxState[] = [...OPEN_STATES, 'deferred', 'unanswered']
@@ -80,8 +80,8 @@ export class Inbox {
   }
 
   /**
-   * A `sent` wake whose items have all left it (answered, withdrawn, skipped,
-   * drafted) is expired: it holds the one `sent` slot (7.3), and nothing would
+   * A `sent` wake whose items have all left it (answered, withdrawn, skipped)
+   * is expired: it holds the one `sent` slot (7.3), and nothing would
    * ever ack it, since the mod drops a wake left empty without submitting it.
    */
   private expireIfEmpty(wakeId: string): boolean {

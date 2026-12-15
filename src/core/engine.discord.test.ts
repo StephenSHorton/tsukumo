@@ -72,18 +72,14 @@ describe('nothing is held on Discord (U17, 15.6, A32)', () => {
     expect(h.repo.inbox.get(dref(CH, 1))!.state).toBe('answered')
   })
 
-  test('needs_approval, an other turn and tier draft all post: no draft row, no warning, item answered', async () => {
-    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'default', platform: 'discord' }, tier: 'draft' })
+  test('needs_approval and an other turn both post: nothing held, no warning, item answered (U17, never needs_person)', async () => {
     await h.live(dmsg(CH, 1))
     await h.live(dmsg(CH, 2))
     const origin = await h.start_()
     expect((await send({ replyTo: dref(CH, 1), needsApproval: true, turnOrigin: origin })).status).toBe('posted')
     expect((await send({ replyTo: dref(CH, 2), turnOrigin: { kind: 'other' } })).status).toBe('posted')
-    expect(h.repo.drafts.list()).toEqual([])
-    expect(h.adapter.draftCalls).toEqual([])
     const status = await h.data({ op: 'status', sessionId: ASSISTANT })
     expect(status.warnings).toEqual([])
-    expect(status.pendingDrafts).toBe(0)
     for (const n of [1, 2]) expect(h.repo.inbox.get(dref(CH, n))!.state).toBe('answered')
   })
 
@@ -97,7 +93,6 @@ describe('nothing is held on Discord (U17, 15.6, A32)', () => {
     expect(r.why).toContain('use notify_person')
     expect(h.adapter.posts).toEqual([])
     expect(h.repo.inbox.get(dref(CH, 1))!.state).toBe('started')
-    expect(h.repo.drafts.list()).toEqual([])
   })
 
   test('Deliver on an ignored item requeues it at auto (8.5), and its reply posts though the sender rule says ignore', async () => {
@@ -194,11 +189,11 @@ describe('a reply cut by a restart (7.4, 6.3 Unclear posts)', () => {
     await h.live(dmsg(CH, 1))
     h.repo.agentPosts.reserve({
       id: 'p_CUT0001', conversation: CH, thread: null, replyTo: dref(CH, 1), textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+      allowDup: false, partOf: null, startedAt: h.clock.t,
     }, 0)
     h.repo.agentPosts.reserve({
       id: 'p_CUT0002', conversation: CH, thread: null, replyTo: null, textHash: 'y', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: 'p_CUT0001', startedAt: h.clock.t,
+      allowDup: false, partOf: 'p_CUT0001', startedAt: h.clock.t,
     }, 0)
     const adapter = new ByReplyTo(new Map([[dref(CH, 1), dref(CH, 50)]]))
     const prev = h
@@ -288,7 +283,7 @@ describe('working indicator: 👀 at insert, typing from ack_wake started (6.3, 
   const eyesOn = (n: number) => h.adapter.reactions.filter((r) => r.ref === dref(CH, n) && r.emoji === '👀').map((r) => r.on)
 
   test('the bot\'s 👀 goes on at insert whatever the tier; typing waits for an accepted started', async () => {
-    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'default', platform: 'discord' }, tier: 'draft' })
+    await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'default', platform: 'discord' }, tier: 'notify' })
     await h.live(dmsg(CH, 1))
     expect(eyesOn(1)).toEqual([true])
     expect(h.adapter.typingCalls).toEqual([])

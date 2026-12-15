@@ -13,7 +13,7 @@ const ref = (c: string, n: number): string => `${c}/${1_700_000_000 + n}.000100`
 
 function row(n: number, over: Partial<InboxRow> = {}): InboxRow {
   return {
-    ref: ref(CONV, n), conversation: CONV, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null,
+    ref: ref(CONV, n), conversation: CONV, thread: null, reason: 'dm', tier: 'notify', state: 'queued', wakeId: null,
     deferUntil: null, note: null, overdueNotified: false, createdAt: n, updatedAt: n, ...over,
   }
 }

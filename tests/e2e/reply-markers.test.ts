@@ -14,7 +14,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { DraftRequest } from '../../src/adapters/adapter.ts'
+import type { PostRequest } from '../../src/adapters/adapter.ts'
 import type { ChatMessage } from '../../src/core/types.ts'
 import { request } from '../../src/ipc/client.ts'
 import {
@@ -22,7 +22,7 @@ import {
   type OpName, type OpRequestOf, type OpResult, type OpResultMap, type RouterStatus, type RouterToAssistant, type RouterToListener, type TurnOrigin,
 } from '../../src/ipc/protocol.ts'
 import { isolatedHomeEnv, tempHome, waitFor, type TempHome } from '../../src/router/testkit.ts'
-import { ALICE, CHAN, DM, WS } from './harness.ts'
+import { ALICE, CHAN, DM, SELF_DM, WS } from './harness.ts'
 
 // A router process checks its home's ACL first on Windows, and every op is a `bun call.ts` process.
 setDefaultTimeout(180_000)
@@ -257,9 +257,9 @@ async function statusWhen(r: Rig, cond: (st: RouterStatus) => boolean): Promise<
   }
 }
 
-/** What the fake Slack was asked to put in the person's message box. */
-async function drafts(r: Rig): Promise<DraftRequest[]> {
-  return (await ask<{ drafts: DraftRequest[] }>(r, 'posts')).drafts
+/** What the fake Slack was asked to post. */
+async function posted(r: Rig): Promise<PostRequest[]> {
+  return (await ask<{ posts: Array<{ req: PostRequest }> }>(r, 'posts')).posts.map((p) => p.req)
 }
 
 /** What the mod does for a reply: ack_reply started, the turn's work, ack_reply completed. */
@@ -291,9 +291,9 @@ describe('reply markers through a real router process (U21)', () => {
   test('done-when 1: a reply wakes the session that waits for it (thread, DM, await_reply); the front desk gets the FYI only', async () => {
     const { r, front } = await begin()
 
-    // (a) Thread: A answers in a thread from a turn nobody typed, so it is a draft; the reply marker is made with it.
-    const inThread = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: CHAN, thread: THREAD, text: 'Can you review the plan?' })
-    expect(inThread).toMatchObject({ status: 'queued_draft' })
+    // (a) Thread: A posts in a thread from a turn the person typed; the reply marker is made with it.
+    const inThread = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: PERSON, canListen: true, platform: 'slack', conversation: CHAN, thread: THREAD, text: 'Can you review the plan?' })
+    expect(inThread).toMatchObject({ status: 'posted' })
     expect(inThread.marker).toMatch(REPLY_MARKER_ID_RE)
     const la = await listener(r, A)
     expect(la.events[0]).toMatchObject({ type: 'hello', role: 'listener' })
@@ -311,7 +311,7 @@ describe('reply markers through a real router process (U21)', () => {
     let st = await status(r)
     expect(st.heldForOwners).toBe(1)
     expect(st.inbox).toMatchObject({ queued: 1, delivered: 0 })
-    expect(st.replyMarkers).toEqual([expect.objectContaining({ id: inThread.marker!, sessionId: A, sessionLabel: 'work-a', thread: THREAD, listening: true, hintOnly: false })])
+    expect(st.replyMarkers).toEqual([expect.objectContaining({ id: inThread.marker!, sessionId: A, sessionLabel: 'work-a', thread: THREAD, listening: true })])
     await ownerTurn(r, A, first, async () => {
       await data(r, { op: 'skip', sessionId: A, turnOrigin: OTHER, ref: threadReply.ref, note: 'review received, nothing to answer' })
     })
@@ -319,24 +319,26 @@ describe('reply markers through a real router process (U21)', () => {
     expect(st.heldForOwners).toBe(0)
     expect(st.inbox).toMatchObject({ queued: 0, skipped: 1 })
 
-    // (b) Unthreaded DM: A's draft to Alice makes a conversation reply marker; her next DM goes to A.
-    const toDm = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: DM, text: 'Is Thursday fine for the release?' })
-    expect(toDm).toMatchObject({ status: 'queued_draft' })
+    // (b) Unthreaded DM: A's post to Alice makes a conversation reply marker; her next DM goes to A.
+    const toDm = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: PERSON, canListen: true, platform: 'slack', conversation: DM, text: 'Is Thursday fine for the release?' })
+    expect(toDm).toMatchObject({ status: 'posted' })
     expect(toDm.marker).toMatch(REPLY_MARKER_ID_RE)
     const dmReply = fromAlice(r, DM, { text: 'Thursday works.' })
     live(r, dmReply)
     const second = await nextReply(la, 1)
     expect(second).toMatchObject({ markerId: toDm.marker!, conversation: { ref: DM }, items: [{ msg: { ref: dmReply.ref }, reason: 'dm' }] })
     await ownerTurn(r, A, second, async () => {
-      // No reply_to given: it is filled from the delivery, so the draft answers Alice's message.
+      // Chat text started this turn: the answer is not posted (U22); A tells the person instead.
       const answer = await data(r, { op: 'send_as_me', sessionId: A, turnOrigin: OTHER, canListen: true, platform: 'slack', conversation: DM, text: 'Thursday it is.' })
-      expect(answer).toMatchObject({ status: 'queued_draft' })
+      expect(answer).toMatchObject({ status: 'refused' })
+      expect(answer.why).toStartWith('needs_person: turn not started by a wake or the person;')
+      await data(r, { op: 'notify_person', sessionId: A, turnOrigin: OTHER, ref: dmReply.ref, summary: 'Alice: Thursday works. I would confirm.' })
     })
-    expect((await drafts(r)).map((d) => [d.conversation, d.text])).toEqual([
-      [CHAN, 'Can you review the plan?'], [DM, 'Is Thursday fine for the release?'], [DM, 'Thursday it is.'],
+    expect((await posted(r)).filter((p) => p.conversation !== SELF_DM).map((p) => [p.conversation, p.text])).toEqual([
+      [CHAN, 'Can you review the plan?\n\n_Sent from Claude_'], [DM, 'Is Thursday fine for the release?\n\n_Sent from Claude_'],
     ])
-    // A draft answers the item (U12): the front desk has nothing left to do with it.
-    expect((await status(r)).inbox).toMatchObject({ queued: 0, answered: 1 })
+    // The notify closed the item: the front desk has nothing left to do with it.
+    expect((await status(r)).inbox).toMatchObject({ queued: 0, notified: 1 })
 
     // (c) await_reply: B waits for Alice in #general, where a plain message would only be feed.
     const waited = await data(r, { op: 'await_reply', sessionId: B, platform: 'slack', conversation: CHAN, fromUser: ALICE, note: 'Alice said she would post the numbers' })

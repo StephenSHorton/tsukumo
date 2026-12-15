@@ -56,11 +56,6 @@ export function downPlatforms(status: RouterStatus): Platform[] {
   return ORDER.filter(p => down.has(p))
 }
 
-/** Drafts and their notices exist only on Slack (U17): their parts show only with a Slack account. */
-export function hasSlack(status: RouterStatus | null): boolean {
-  return (status?.accounts ?? []).some(a => a.platform === 'slack')
-}
-
 /** Platforms by name: "Discord", "Slack and Discord". */
 export function namesOf(platforms: readonly Platform[]): string {
   return platforms.map(p => LOOK[p].name).join(' and ')

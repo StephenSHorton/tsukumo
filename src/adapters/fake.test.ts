@@ -120,9 +120,8 @@ describe('FakeAdapter', () => {
       return a
     }
 
-    test('no placeDraft, no thread roots, 2,000 chars a post; typing is recorded', async () => {
+    test('no thread roots, 2,000 chars a post; typing is recorded', async () => {
       const a = await started()
-      expect(a.placeDraft).toBeUndefined()
       expect(a.threadRoots).toBe(false)
       expect(a.maxPostChars).toBe(2_000)
       await a.typing!(DDM, true)

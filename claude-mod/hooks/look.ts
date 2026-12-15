@@ -2,7 +2,7 @@
 // previews, as plain data the pane and the band paint. Discord's look and
 // every platform's name are in pane/platform.tsx.
 
-import type { DraftView, Tier } from '../types'
+import type { Tier } from '../types'
 
 /**
  * Slack's logo mark, from Simple Icons 13.21.0 (icons/slack.svg). The mark is
@@ -41,33 +41,11 @@ export function tierColor(tier: Tier): string | undefined {
   switch (tier) {
     case 'auto':
       return SLACK.green
-    case 'draft':
-      return SLACK.blue
     case 'notify':
       return SLACK.yellow
     case 'ignore':
       return undefined
   }
-}
-
-/** A draft's chip: its word and colour. */
-export function draftChip(d: DraftView): { text: string; color: string } {
-  if (d.state === 'failed') return { text: 'failed', color: SLACK.red }
-  if (d.delivery === 'blocked_existing_draft') return { text: 'blocked', color: SLACK.yellow }
-  if (d.stale) return { text: 'stale', color: SLACK.yellow }
-  return { text: 'draft', color: SLACK.blue }
-}
-
-/** Drafts not in the person's message box (pending, or failed), oldest first: the pane's rows and `/tsukumo drafts`. */
-export function notPlaced(drafts: readonly DraftView[]): DraftView[] {
-  return drafts.filter(d => d.state === 'pending' || d.state === 'failed').sort((a, b) => a.createdAt - b.createdAt)
-}
-
-/** Why a draft is not in the person's message box, as the pane says it (U11, U12). */
-export function draftWaits(d: DraftView): string {
-  if (d.state === 'failed') return `not placed: ${d.error ?? 'Slack refused it'}`
-  if (d.delivery === 'blocked_existing_draft') return 'blocked: you have a draft open there'
-  return d.error ? `not in Slack yet (${d.error}): retrying` : 'not in Slack yet'
 }
 
 /** An age as a short word: now, 4m, 3h, 2d. */

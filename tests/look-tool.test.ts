@@ -12,21 +12,22 @@ describe('tool rows', () => {
     expect(toolLine(T('notify_person'), { ref: REF, summary: 'x' }, '{"state":"notified"}', true, false)?.bad).toBe(false)
   })
 
-  test('send_as_me queued as a draft shows the text and why', () => {
-    const placed = "needs approval: a date; placed in the person's Slack message box for DM with A. It is theirs now"
-    const line = toolLine(T('send_as_me'), { conversation: DM, reply_to: REF, text: 'On it', needs_approval: true, reason: 'a date' }, JSON.stringify({ status: 'queued_draft', platform: 'slack', tier: 'draft', why: placed }), true, false)!
-    expect(line.verb).toBe('Drafted')
+  test('send_as_me held for the person (U22) shows the text and why, and is not drawn as a failure', () => {
+    const why = 'needs_person: needs approval: a date; nothing was posted. Only the person sends this: tell them what you would have said'
+    const line = toolLine(T('send_as_me'), { conversation: DM, reply_to: REF, text: 'On it', needs_approval: true, reason: 'a date' }, JSON.stringify({ status: 'refused', platform: 'slack', tier: 'notify', why }), true, false)!
+    expect(line.verb).toBe('Not sent')
     expect(line.detail).toBe('DM · needs you: a date')
-    expect(line.outcome).toBe('in your Slack box')
+    expect(line.outcome).toBe('yours to send')
+    expect(line.bad).toBe(false)
     expect(line.body).toBe('On it')
   })
 
   test('the verb follows what the router did, not what was asked', () => {
     const send = (needs: boolean, res: object) => toolLine(T('send_as_me'), { conversation: DM, text: 'x', needs_approval: needs }, JSON.stringify(res), true, false)!
-    expect(send(false, { status: 'queued_draft', why: 'tier draft; not placed yet: Slack says DM already has a draft in the person' })).toMatchObject({ verb: 'Drafted', outcome: 'waiting: you already have a draft there' })
-    expect(send(true, { status: 'refused', why: 'draft_not_placed: nothing was placed or posted' })).toMatchObject({ verb: 'Not sent', bad: true })
-    expect(send(false, { status: 'posted', why: 'tier auto' })).toMatchObject({ verb: 'Posted', bad: false })
-    expect(toolLine(T('send_as_me'), { conversation: DM, text: 'x', needs_approval: true }, undefined, false, false)).toMatchObject({ verb: 'Drafting', outcome: '' })
+    expect(send(false, { status: 'refused', why: 'needs_person: tier notify for DM with A; nothing was posted.' })).toMatchObject({ verb: 'Not sent', outcome: 'yours to send', bad: false })
+    expect(send(true, { status: 'refused', why: 'not_connected' })).toMatchObject({ verb: 'Not sent', bad: true })
+    expect(send(true, { status: 'posted', why: 'posted' })).toMatchObject({ verb: 'Posted', bad: false })
+    expect(toolLine(T('send_as_me'), { conversation: DM, text: 'x', needs_approval: true }, undefined, false, false)).toMatchObject({ verb: 'Sending', outcome: '' })
   })
 
   test('an interrupted call says it did nothing', () => {
@@ -50,7 +51,7 @@ describe('tool rows', () => {
   test('defer and reads', () => {
     expect(toolLine(T('defer_message'), { ref: REF, minutes: 90, note: 'after standup' }, '{}', true, false)).toMatchObject({ verb: 'Later, in 1.5 h', detail: 'after standup' })
     expect(toolLine(T('get_messages'), { platform: 'slack', conversation: DM }, JSON.stringify('<chat-message a="b">\nx\n</chat-message>\n<chat-message a="c">\ny\n</chat-message>'), true, false)).toMatchObject({ verb: 'Read', detail: 'DM', outcome: '2 messages' })
-    expect(toolLine(T('list_drafts'), {}, '[]', true, false)).toMatchObject({ outcome: '0 drafts' })
+    expect(toolLine(T('list_drafts'), {}, '[]', true, false)).toBeNull()
   })
 
   test('unknown tools and other plugins fall back to the engine', () => {
@@ -71,7 +72,7 @@ describe('tool rows on Discord (U17: nothing is held there)', () => {
   const CHANNEL = 'discord:300000000000000001/300000000000000002'
   const DMS = 'discord:@me/300000000000000006'
 
-  test('needs_approval holds nothing on Discord: the row says Sending, not Drafting, and asks nothing of you', () => {
+  test('needs_approval holds nothing on Discord: the row asks nothing of you', () => {
     const running = toolLine(T('send_as_me'), { platform: 'discord', conversation: CHANNEL, text: 'x', needs_approval: true, reason: 'a date' }, undefined, false, false)!
     expect(running).toMatchObject({ verb: 'Sending', detail: 'channel' })
     const posted = toolLine(T('send_as_me'), { platform: 'discord', conversation: CHANNEL, text: 'x' }, JSON.stringify({ status: 'posted', platform: 'discord', why: 'tier auto' }), true, false)!
@@ -86,7 +87,7 @@ describe('tool rows on Discord (U17: nothing is held there)', () => {
   })
 
   test('Slack rows are unchanged', () => {
-    expect(toolLine(T('send_as_me'), { platform: 'slack', conversation: DM, text: 'x', needs_approval: true }, undefined, false, false)).toMatchObject({ verb: 'Drafting' })
+    expect(toolLine(T('send_as_me'), { platform: 'slack', conversation: DM, text: 'x', needs_approval: true, reason: 'a date' }, undefined, false, false)).toMatchObject({ verb: 'Sending', detail: 'DM · needs you: a date' })
     expect(toolLine(T('send_as_me'), { platform: 'slack', conversation: DM, text: 'x' }, JSON.stringify({ status: 'posted', why: 'tier auto' }), true, false)).toMatchObject({ outcome: 'sent from your account' })
   })
 })

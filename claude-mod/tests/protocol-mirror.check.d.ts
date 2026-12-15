@@ -17,7 +17,6 @@ export type MirrorIsExact = [
   Assert<Same<Mod.PolicyRule, Core.PolicyRule>>,
   Assert<Same<Mod.TurnOrigin, Ipc.TurnOrigin>>,
   Assert<Same<Mod.PersonOp, Ipc.PersonOp>>,
-  Assert<Same<Mod.DraftView, Ipc.DraftView>>,
   Assert<Same<Mod.RouterStatus, Ipc.RouterStatus>>,
   Assert<Same<Mod.WakeItem, Ipc.WakeItem>>,
   Assert<Same<Mod.RouterToAssistant, Ipc.RouterToAssistant>>,

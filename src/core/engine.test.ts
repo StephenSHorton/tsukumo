@@ -19,8 +19,11 @@ beforeEach(async () => {
 afterEach(() => h.cleanup())
 
 const wakeOrigin = (wakeId: string): TurnOrigin => ({ kind: 'wake', wakeId })
-/** A message number whose time is after the test clock starts (T0), so after any draft placed in a test. */
+/** A message number whose time is after the test clock starts (T0). */
 const LATER = 20_000
+/** U22: what only the person may send is refused, and the model is told to tell them. */
+// bun's toMatchObject may write this matcher into the result it was given: read `why` itself before matching.
+const NEEDS_PERSON = { status: 'refused', why: expect.stringContaining('needs_person:') }
 
 async function setPolicyAuto(userId = ALICE): Promise<void> {
   await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'sender', platform: 'slack', workspace: WS, userId }, tier: 'auto' })
@@ -39,7 +42,7 @@ describe('wakes and batching (7.3)', () => {
     expect(wake!.wakeId).toMatch(WAKE_ID_RE)
     expect(wake!.prompt.startsWith(`[tsukumo wake ${wake!.wakeId}]`)).toBe(true)
     expect(wake!.items.map((i) => i.msg.ref)).toEqual([ref(DM, 1)])
-    expect(wake!.tier).toBe('draft')
+    expect(wake!.tier).toBe('notify')
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('delivered')
   })
 
@@ -69,7 +72,7 @@ describe('wakes and batching (7.3)', () => {
     await h.engine.idle()
     await h.start_()
     expect(h.wakes().map((w) => [w.tier, w.items.map((i) => i.msg.ref)])).toEqual([
-      ['draft', [ref(DM, 1), ref(DM, 3)]],
+      ['notify', [ref(DM, 1), ref(DM, 3)]],
       ['auto', [ref(DM, 2)]],
     ])
   })
@@ -198,7 +201,7 @@ describe('undeliverable wakes never hold the slot (7.3)', () => {
       msg: m, author: 'other', via: 'live', dedupeKey: 'dead-1',
       conversation: { ref: DEAD_DM, platform: 'slack', workspace: DEAD_WS, kind: 'dm', name: 'DM with Carol' },
       inbox: {
-        ref: m.ref, conversation: DEAD_DM, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null,
+        ref: m.ref, conversation: DEAD_DM, thread: null, reason: 'dm', tier: 'notify', state: 'queued', wakeId: null,
         deferUntil: null, note: null, overdueNotified: false, createdAt: 0,
       },
     })
@@ -269,15 +272,16 @@ describe('ack_wake (7.3, 8.4)', () => {
     expect(h.wakes()[1]!.items.map((i) => i.msg.ref)).toEqual([ref(DM, 1), ref(DM, 2)])
   })
 
-  test('A12: appended frees the slot; a person-typed post answering a draft-tier appended item becomes a draft', async () => {
+  test('A12: appended frees the slot; a person-typed post answering a notify-tier appended item is refused needs_person (Q14)', async () => {
     const wakeId = h.wakes()[0]!.wakeId
     await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId, state: 'appended' })
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('appended')
     await h.live(msg(DM, 2))
     expect(h.wakes()).toHaveLength(2)
     const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
-    expect(r.status).toBe('queued_draft')
+    expect(r).toMatchObject({ ...NEEDS_PERSON, why: expect.stringContaining('the person has not asked for this reply') })
     expect(h.adapter.posts.filter((p) => p.req.conversation === DM)).toHaveLength(0)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('appended')
   })
 
   test('appended → completed by the next turn: wake completed, item unanswered, a person turn may then answer it', async () => {
@@ -577,7 +581,7 @@ describe('attach, detach and take-over (4.3)', () => {
     expect(() => h.attach('sess-two')).toThrow('assistant_attached')
   })
 
-  test('A15: take-over detaches the old assistant, requeues its items for the new one; the old turn only drafts', async () => {
+  test('A15: take-over detaches the old assistant, requeues its items for the new one; the old turn posts nothing', async () => {
     h.attach()
     await h.live(msg(DM, 1))
     const oldWake = h.wakes()[0]!.wakeId
@@ -595,7 +599,8 @@ describe('attach, detach and take-over (4.3)', () => {
     expect(h.wakes()).toHaveLength(1)
     await setPolicyAuto()
     const posted = await send({ replyTo: ref(DM, 1), turnOrigin: wakeOrigin(oldWake) })
-    expect(posted.status).toBe('queued_draft')
+    expect(posted).toMatchObject(NEEDS_PERSON)
+    expect(h.adapter.posts).toHaveLength(0)
   })
 
   test('a hand-over never posts twice: an answer from the old session, even in a person turn, makes the new one\'s a duplicate', async () => {
@@ -687,142 +692,69 @@ describe('send_as_me through the gate (15.6)', () => {
     expect(h.adapter.posts[0]!.req.thread).toBe(ref(CHAN, 1))
   })
 
-  test('default tier draft (U11, U12): nothing posted; placed in the person\'s DM message box, final; the item answered; a draft event', async () => {
+  test('default tier notify (U22): nothing posted or stored; refused needs_person in plain words; the item still the wake\'s', async () => {
     await h.live(msg(DM, 1))
     const origin = await h.start_()
     const r = await send({ replyTo: ref(DM, 1), turnOrigin: origin })
-    expect(r).toMatchObject({ status: 'queued_draft', tier: 'draft' })
-    expect(r.why).toContain("placed in the person's Slack message box for DM with Alice")
+    expect(r.why).toBe('needs_person: tier notify for DM with Alice; nothing was posted. Only the person sends this: tell them what you would have said with notify_person for the message it answers, and leave the reply to them.')
+    expect(r).toMatchObject({ status: 'refused', tier: 'notify' })
+    expect(r).not.toHaveProperty('marker')
     expect(h.adapter.posts).toHaveLength(0)
-    expect(h.adapter.draftCalls).toEqual([{ conversation: DM, text: 'reply', clientMsgId: expect.stringMatching(/^[0-9a-f-]{36}$/) }])
-    const draft = h.repo.drafts.get(r.draftId!)!
-    expect(draft).toMatchObject({ state: 'placed', delivery: 'placed', slackDraftId: 'Dr0001FAKE', placedAt: h.clock.t, attempts: 1, nextAttemptAt: null })
-    expect(draft.clientMsgId).toBe(h.adapter.draftCalls[0]!.clientMsgId)
+    expect(h.repo.agentPosts.byReplyTo(ref(DM, 1))).toEqual([])
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('started')
+    // The model tells the person instead.
+    expect(await h.data({ op: 'notify_person', sessionId: ASSISTANT, ref: ref(DM, 1), summary: 'asks for notes; would send the link' })).toEqual({ state: 'notified' })
+  })
+
+  test('U22: a turn the person typed posts, needs_approval too: the person is there and asked', async () => {
+    await h.live(msg(DM, 1))
+    await h.start_()
+    const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, needsApproval: true, reason: 'agrees to a date' })
+    expect(r).toMatchObject({ status: 'posted', tier: 'notify' })
+    expect(h.adapter.posts.map((p) => p.req.text)).toEqual(['reply\n\n_Sent from Claude_'])
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-    expect(h.events.filter((e) => e.type === 'draft' && e.draft.id === draft.id).at(-1)).toMatchObject({ draft: { state: 'placed', delivery: 'placed' } })
   })
 
-  describe('15.5 Notices', () => {
-    const notices = async () => (await h.data({ op: 'status', sessionId: ASSISTANT })).draftNotices
-    const place = async (n: number, c = DM): Promise<string> => {
-      await h.live(msg(c, n, c === CHAN ? { mentions: [SELF], text: `<@${SELF}> message ${n}` } : {}))
-      const r = await send({ conversation: c, replyTo: ref(c, n), turnOrigin: { kind: 'other' } })
-      expect(h.repo.drafts.get(r.draftId!)!.state).toBe('placed')
-      return r.draftId!
-    }
-    /** The person types in `c` `after` seconds after now. */
-    const personAt = (c: string, after: number, over: Parameters<typeof msg>[2] = {}) => {
-      const n = (h.clock.t + after * 1000) / 1000 - 1_700_000_000
-      return h.live(msg(c, n, { ...fromSelf, at: h.clock.t + after * 1000, ...over }))
-    }
-
-    test('a placed draft has one, naming who it answers and where, with a link; a draft not placed has none', async () => {
-      const id = await place(1)
-      expect(await notices()).toEqual([{
-        id, person: 'Alice', conversation: 'DM with Alice', url: 'slack://channel?team=T0123ABCD&id=D0456EFGH', at: h.clock.t,
-      }])
-      h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-      await h.live(msg(GDM, 2))
-      const r = await send({ conversation: GDM, replyTo: ref(GDM, 2), turnOrigin: { kind: 'other' } })
-      expect(h.repo.drafts.get(r.draftId!)!.delivery).toBe('blocked_existing_draft')
-      expect((await notices()).map((n) => n.id)).toEqual([id])
-    })
-
-    test('the person posting there clears it; a post elsewhere, in another thread, of ours, or from before the placement does not', async () => {
-      const id = await place(1)
-      const inChannel = await place(2, CHAN)
-      expect(h.repo.drafts.get(inChannel)!.thread).toBe(ref(CHAN, 2))
-      // Placed in the same instant, so their order is by id.
-      const ids = async () => (await notices()).map((n) => n.id).sort((a) => (a === id ? -1 : 1))
-      await personAt(DM, -5)
-      await personAt(CHAN, 5)
-      await personAt(GDM, 6)
-      expect(await ids()).toEqual([id, inChannel])
-      await h.data({ op: 'send_as_me', sessionId: ASSISTANT, platform: 'slack', conversation: DM, text: 'agent post', turnOrigin: { kind: 'person' } })
-      expect(await ids()).toEqual([id, inChannel])
-      await personAt(DM, 7)
-      expect(await ids()).toEqual([inChannel])
-      await personAt(CHAN, 8, { thread: ref(CHAN, 2) })
-      expect(await ids()).toEqual([])
-      expect(h.repo.drafts.get(id)!.state).toBe('placed')
-    })
-
-    test('the person clears one; it changes no draft, item or call, and needs the person', async () => {
-      const id = await place(1)
-      const before = h.repo.drafts.get(id)
-      const inbox = h.repo.inbox.get(ref(DM, 1))
-      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, id })).toMatchObject({ ok: false, error: 'person_only' })
-      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, person: PERSON, id })).toEqual({ ok: true, data: {} })
-      expect(await notices()).toEqual([])
-      expect(h.repo.drafts.get(id)).toEqual(before)
-      expect(h.repo.inbox.get(ref(DM, 1))).toEqual(inbox)
-      expect(h.adapter.draftCalls).toHaveLength(1)
-      expect(await h.op({ op: 'clear_draft_notice', sessionId: ASSISTANT, person: PERSON, id })).toMatchObject({ ok: false, error: 'unknown_notice' })
-    })
-
-    test('a notice that cannot be recorded does not stop the placement', async () => {
-      h.repo.draftNotices.add = () => { throw new Error('disk full') }
-      const id = await place(1)
-      expect(h.repo.drafts.get(id)!.state).toBe('placed')
-      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-      expect(h.logs).toContain('warn draft notice not recorded')
-    })
-
-    test('notices that cannot be read stop neither status nor an attach', async () => {
-      h.repo.draftNotices.list = () => { throw new Error('disk error') }
-      expect(await notices()).toEqual([])
-      h.attach()
-    })
-
-    test('it outlives a router restart and goes after 7 days', async () => {
-      const dir = h.dir
-      const id = await place(1)
-      await h.engine.stop()
-      h.repo.close()
-      h = harness({ dir })
-      await h.start()
-      expect((await notices()).map((n) => n.id)).toEqual([id])
-      h.repo.prune(h.clock.t + 7 * 86_400_000)
-      expect(await notices()).toHaveLength(1)
-      h.repo.prune(h.clock.t + 7 * 86_400_000 + 1)
-      expect(await notices()).toEqual([])
-      // Windows cannot remove a folder whose database is still open (EBUSY).
-      await h.engine.stop()
-      h.cleanup()
-      rmSync(dir, { recursive: true, force: true })
-    })
+  test('U22: needs_approval in an auto wake is refused needs_person, nothing posted', async () => {
+    await setPolicyAuto()
+    await h.live(msg(DM, 1))
+    const origin = await h.start_()
+    const r = await send({ replyTo: ref(DM, 1), turnOrigin: origin, needsApproval: true, reason: 'agrees to a date' })
+    expect(r).toMatchObject({ ...NEEDS_PERSON, why: expect.stringContaining('needs_person: needs approval: agrees to a date; nothing was posted.') })
+    expect(h.adapter.posts).toHaveLength(0)
   })
 
-  test('a turn of origin other only drafts, even in auto scope (U4)', async () => {
+  test('a turn of origin other posts nothing, even in auto scope (U4, U22)', async () => {
     await setPolicyAuto()
     await h.live(msg(DM, 1))
     const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
-    expect(r.status).toBe('queued_draft')
+    expect(r).toMatchObject(NEEDS_PERSON)
+    expect(h.adapter.posts).toHaveLength(0)
   })
 
-  test('Q11: a headless prompt\'s turn drafts until the person sets sdkPostsAsPerson; then it posts', async () => {
+  test('Q11: a headless prompt\'s turn is refused until the person sets sdkPostsAsPerson; then it posts', async () => {
     await h.live(msg(DM, 1))
     const headless: TurnOrigin = { kind: 'person', via: 'sdk' }
-    expect(await send({ replyTo: ref(DM, 1), turnOrigin: headless })).toMatchObject({ status: 'queued_draft' })
+    expect(await send({ replyTo: ref(DM, 1), turnOrigin: headless })).toMatchObject(NEEDS_PERSON)
     await h.live(msg(DM, 2))
     await h.data({ op: 'set_setting', sessionId: ASSISTANT, person: PERSON, key: 'sdkPostsAsPerson', value: true })
     expect(await send({ replyTo: ref(DM, 2), turnOrigin: headless })).toMatchObject({ status: 'posted' })
   })
 
-  test('fail closed: a send with no turn origin only drafts, even in auto scope', async () => {
+  test('fail closed: a send with no turn origin posts nothing, even in auto scope', async () => {
     await setPolicyAuto()
     await h.live(msg(DM, 1))
     const r = await h.data({ op: 'send_as_me', sessionId: ASSISTANT, platform: 'slack', conversation: DM, replyTo: ref(DM, 1), text: 'x' })
-    expect(r.status).toBe('queued_draft')
+    expect(r).toMatchObject(NEEDS_PERSON)
   })
 
-  test('A14: a downgraded wake turn only drafts', async () => {
+  test('A14: a downgraded wake turn posts nothing', async () => {
     await setPolicyAuto()
     await h.live(msg(DM, 1))
     const origin = await h.start_()
     await h.data({ op: 'turn_downgrade', sessionId: ASSISTANT, wakeId: (origin as { wakeId: string }).wakeId, why: 'peer' })
     const r = await send({ replyTo: ref(DM, 1), turnOrigin: origin })
-    expect(r.status).toBe('queued_draft')
+    expect(r).toMatchObject(NEEDS_PERSON)
   })
 
   test('the self-DM is never a target', async () => {
@@ -909,31 +841,17 @@ describe('send_as_me through the gate (15.6)', () => {
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
   })
 
-  test('15.2: a draft with no reply_to is tied to the waking message, drafted until placed and then answered', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await h.live(msg(DM, 1))
-    const origin = await h.start_()
-    const r = await send({ turnOrigin: origin })
-    expect(r.status).toBe('queued_draft')
-    expect(h.repo.drafts.get(r.draftId!)!.replyTo).toBe(ref(DM, 1))
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('drafted')
-    await h.advance(5 * 60_000)
-    expect(h.repo.drafts.get(r.draftId!)!.state).toBe('placed')
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-  })
-
   test('G3: a channel wake cannot hop to an unrelated thread with reply_to = thread = an old message', async () => {
     await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'conversation', ref: CHAN }, tier: 'auto' })
     await h.live(msg(CHAN, 1))
     await h.live(msg(CHAN, 5, { mentions: [SELF] }))
     const origin = await h.start_()
     const hop = await send({ conversation: CHAN, thread: ref(CHAN, 1), replyTo: ref(CHAN, 1), turnOrigin: origin })
-    expect(hop.status).toBe('queued_draft')
-    expect(hop.why).toStartWith("needs approval: not the wake's conversation or thread; placed in the person's Slack message box")
-    // The same thread again, with no reply_to: still not posted; a second draft there is attempted (Slack's one-draft rule decides, U12).
+    expect(hop.why).toStartWith("needs_person: needs approval: not the wake's conversation or thread; nothing was posted.")
+    expect(hop.status).toBe('refused')
+    // The same thread again, with no reply_to: still not posted.
     const bare = await send({ conversation: CHAN, thread: ref(CHAN, 1), turnOrigin: origin, text: 'other' })
-    expect(bare).toMatchObject({ status: 'queued_draft' })
-    expect(h.adapter.draftCalls.map((c) => c.thread)).toEqual([ref(CHAN, 1), ref(CHAN, 1)])
+    expect(bare).toMatchObject(NEEDS_PERSON)
     expect(h.adapter.posts.filter((p) => p.req.conversation === CHAN)).toHaveLength(0)
   })
 
@@ -967,9 +885,7 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
   })
 
   test('A1/G7: our echo arriving before post() returns never wakes and is not a person post', async () => {
-    // A draft not placed yet in the same DM would be withdrawn by a person post.
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
+    // An open item in the same DM would be answered by a person post.
     await h.live(msg(DM, 2))
     h.adapter.scriptPost({ kind: 'hold' })
     const sending = send({ replyTo: ref(DM, 2), turnOrigin: { kind: 'person' } })
@@ -981,12 +897,10 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     await h.engine.idle()
     expect(h.repo.messages.get(held.ref)!.authorKind).toBe('agent')
     expect(h.repo.inbox.get(held.ref)).toBeNull()
-    expect(h.repo.drafts.list('pending')).toHaveLength(1)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('delivered')
   })
 
   test('a self message found by catch-up while its post is in flight waits for the mutex and is labelled agent', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
     await h.live(msg(DM, 2))
     h.adapter.scriptPost({ kind: 'hold' })
     const sending = send({ replyTo: ref(DM, 2), turnOrigin: { kind: 'person' } })
@@ -1000,7 +914,7 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     await sending
     await h.engine.idle()
     expect(h.repo.messages.get(held.ref)!.authorKind).toBe('agent')
-    expect(h.repo.drafts.list('pending')).toHaveLength(1)
+    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('delivered')
   })
 
   test('R20: the post lands but the call fails → findOwnPost finds it, exactly one post', async () => {
@@ -1036,370 +950,6 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
     return again
   }
 
-  test('7.5 step 9: a pending draft never placed (from before U11) is placed once after catch-up', async () => {
-    h.repo.drafts.insert({
-      id: 'd_LEGACY01', platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'old draft', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null, decidedBy: null,
-      createdAt: h.clock.t,
-    })
-    const again = await crashAndRestart()
-    expect(h.adapter.draftCalls.map((c) => c.text)).toEqual(['old draft'])
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'placed', delivery: 'placed', attempts: 1 })
-    again.repo.close()
-    const third = await crashAndRestart()
-    expect(h.adapter.draftCalls).toHaveLength(1)
-    third.repo.close()
-  })
-
-  const legacy = (id: string, createdAt = h.clock.t) => h.repo.drafts.insert({
-    id, platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'old draft', files: [],
-    state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-    clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null, decidedBy: null,
-    createdAt,
-  })
-
-  test('7.5 step 9: the person answered while the router was down: the draft\'s destination check sees it, so the old draft is withdrawn, not placed', async () => {
-    legacy('d_LEGACY01')
-    h.adapter.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }))
-    const again = await crashAndRestart()
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    again.repo.close()
-  })
-
-  test('15.5 Not caught up: an overdue retry at start checks its destination first, so a send made while the router was down withdraws it, not a duplicate', async () => {
-    h.repo.drafts.insert({
-      id: 'd_RETRY001', platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'Sounds good, see you then', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: true,
-      nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout', decidedBy: null, createdAt: h.clock.t - 10,
-    })
-    h.adapter.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'Sounds good, see you then' }))
-    const again = harness({ dir: h.dir, adapter: h.adapter })
-    await again.engine.start()
-    again.engine.runTimers()
-    await again.engine.idle()
-    expect(again.repo.drafts.get('d_RETRY001')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    again.repo.close()
-  })
-
-  /** The fake adapter, with a conversation listing (so the whole catch-up) held until `release()`. */
-  class SlowCatchup extends FakeAdapter {
-    private readonly gate = Promise.withResolvers<void>()
-    release(): void {
-      this.gate.resolve()
-    }
-    override async listConversations() {
-      await this.gate.promise
-      return super.listConversations()
-    }
-  }
-
-  /** Lets background work run until `done()` holds (no timers: the fake adapter answers at once). */
-  async function until(done: () => boolean): Promise<void> {
-    for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(0)
-  }
-
-  test('15.5: a queued draft is placed at start without waiting for a slow catch-up; its check reads only its own conversation', async () => {
-    legacy('d_LEGACY01')
-    const slow = new SlowCatchup(account)
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => slow.draftCalls.length > 0)
-    expect(slow.draftCalls.map((c) => c.text)).toEqual(['old draft'])
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'placed', delivery: 'placed', attempts: 1 })
-    // Catch-up is still held at its listing.
-    expect(slow.calls).toMatchObject({ history: 1, replies: 0, listConversations: 0 })
-    const st = await again.engine.op({ op: 'status', sessionId: ASSISTANT })
-    expect(st.ok && st.data.accounts[0]!.catchup).toBeUndefined()
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5: during a slow catch-up, the person\'s post found by the check withdraws the draft (not placed) and is not stored', async () => {
-    legacy('d_LEGACY01')
-    const slow = new SlowCatchup(account)
-    slow.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }))
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => again.repo.drafts.get('d_LEGACY01')!.state !== 'pending')
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(slow.draftCalls).toHaveLength(0)
-    // The watermark stays behind: catch-up stores it, from the span it has not read yet.
-    expect(again.repo.messages.get(ref(DM, LATER))).toBeNull()
-    slow.release()
-    await again.engine.idle()
-    expect(again.repo.messages.get(ref(DM, LATER))!.via).toBe('catchup')
-    again.repo.close()
-  })
-
-  test('15.5: a thread draft\'s check reads that thread; the person\'s post there withdraws a maybe-placed retry, never a second copy', async () => {
-    h.repo.drafts.insert({
-      id: 'd_THREAD01', platform: 'slack', conversation: CHAN, thread: ref(CHAN, 5), replyTo: ref(CHAN, 5), text: 'On it, will report back', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: true,
-      nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout', decidedBy: null, createdAt: h.clock.t - 10,
-    })
-    const slow = new SlowCatchup(account)
-    slow.seedMessage(msg(CHAN, 5))
-    slow.seedMessage(msg(CHAN, LATER, { ...fromSelf, threadN: 5, text: 'On it, will report back!' }))
-    // At the top level of the channel: not the draft's destination.
-    slow.seedMessage(msg(CHAN, LATER + 1, { ...fromSelf, text: 'unrelated' }))
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => again.repo.drafts.get('d_THREAD01')!.state !== 'pending')
-    expect(again.repo.drafts.get('d_THREAD01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(slow.calls).toMatchObject({ history: 0, replies: 1 })
-    expect(slow.draftCalls).toHaveLength(0)
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5: during a slow catch-up, a blocked draft whose check finds the person\'s older post tries once per backoff, and a transient error then never lets that post withdraw it', async () => {
-    h.repo.drafts.insert({
-      id: 'd_BLOCKED1', platform: 'slack', conversation: DM, thread: null, replyTo: ref(DM, 1), text: 'old draft', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'blocked_existing_draft', slackDraftId: null,
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: false,
-      nextAttemptAt: h.clock.t - 1, deliveryError: null, decidedBy: null, createdAt: h.clock.t - 10,
-    })
-    const slow = new SlowCatchup(account)
-    // The person sent P after the draft was made, and the box is full again (they are typing).
-    slow.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'my own words' }))
-    for (let i = 0; i < 20; i++) slow.scriptDraft({ ok: false, why: 'draft_exists' })
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    again.engine.runTimers()
-    await until(() => slow.draftCalls.length > 0)
-    for (let i = 0; i < 50; i++) await Bun.sleep(0)
-    // One attempt: the check's replay of P is that attempt's own retry, not another one queued behind it.
-    expect(slow.draftCalls).toHaveLength(1)
-    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', attempts: 2 })
-    // The next backoff attempt is rate limited: still blocked, as far as anyone knows.
-    slow.unscriptDrafts()
-    slow.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
-    slow.scriptDraft({ ok: false, why: 'draft_exists' })
-    again.clock.t += 15 * 60_000
-    again.engine.runTimers()
-    await until(() => slow.draftCalls.length > 1)
-    for (let i = 0; i < 50; i++) await Bun.sleep(0)
-    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', deliveryError: 'ratelimited' })
-    // And the replay of P on the attempt after that does not withdraw it: the person never answered it.
-    again.clock.t += 60 * 60_000
-    again.engine.runTimers()
-    await until(() => slow.draftCalls.length > 2)
-    for (let i = 0; i < 50; i++) await Bun.sleep(0)
-    expect(slow.draftCalls).toHaveLength(3)
-    expect(again.repo.drafts.get('d_BLOCKED1')).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft' })
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5: a check that cannot read places nothing; the draft keeps its attempts and waits for the backoff', async () => {
-    legacy('d_LEGACY01')
-    let reads = 0
-    const slow = new (class extends SlowCatchup {
-      override async *history(c: string, o: { oldest?: string; limit: number }) {
-        // The check's read (catch-up is held at its listing); catch-up's own reads succeed.
-        if (++reads === 1) throw new TransientBeforeSend('offline')
-        yield* super.history(c, o)
-      }
-    })(account)
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => again.repo.drafts.get('d_LEGACY01')!.nextAttemptAt !== null)
-    expect(slow.draftCalls).toHaveLength(0)
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'queued', attempts: 0, nextAttemptAt: again.clock.t + 5 * 60_000 })
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5: the person sends in the DM while the check\'s read is slow: their send, parked behind the mutex, withdraws the draft before any placement', async () => {
-    legacy('d_LEGACY01')
-    const read = Promise.withResolvers<void>()
-    let entered = false
-    const slow = new (class extends SlowCatchup {
-      override async *history(c: string, o: { oldest?: string; limit: number }) {
-        entered = true
-        await read.promise
-        yield* super.history(c, o)
-      }
-    })(account)
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => entered)
-    // Live, during the check: a self message waits for the mutex the attempt holds (6.1).
-    slow.emit({ type: 'message', eventId: 'live-send', msg: msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }), via: 'live' })
-    for (let i = 0; i < 20; i++) await Bun.sleep(0)
-    read.resolve()
-    await until(() => again.repo.drafts.get('d_LEGACY01')!.state !== 'pending')
-    expect(slow.draftCalls).toHaveLength(0)
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    slow.release()
-    await again.engine.idle()
-    expect(again.repo.messages.get(ref(DM, LATER))!.authorKind).toBe('person')
-    again.repo.close()
-  })
-
-  test('15.5: our own echo parked during the check is not the person\'s send: the draft is placed', async () => {
-    legacy('d_LEGACY01')
-    h.repo.agentPosts.reserve({
-      id: 'p_OURS0002', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
-    }, 0)
-    h.repo.agentPosts.confirm('p_OURS0002', ref(DM, LATER), h.clock.t)
-    const read = Promise.withResolvers<void>()
-    let entered = false
-    const slow = new (class extends SlowCatchup {
-      override async *history(c: string, o: { oldest?: string; limit: number }) {
-        entered = true
-        await read.promise
-        yield* super.history(c, o)
-      }
-    })(account)
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => entered)
-    slow.emit({ type: 'message', eventId: 'late-echo', msg: msg(DM, LATER, { ...fromSelf, isBot: true, text: 'posted by the assistant' }), via: 'live' })
-    for (let i = 0; i < 20; i++) await Bun.sleep(0)
-    read.resolve()
-    await until(() => slow.draftCalls.length > 0)
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'placed', delivery: 'placed' })
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5: a post of ours found by the check is not the person\'s: the draft is placed', async () => {
-    legacy('d_LEGACY01')
-    const id = 'p_OURS0001'
-    h.repo.agentPosts.reserve({
-      id, conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
-    }, 0)
-    h.repo.agentPosts.confirm(id, ref(DM, LATER), h.clock.t)
-    const slow = new SlowCatchup(account)
-    slow.seedMessage(msg(DM, LATER, { ...fromSelf, isBot: true, text: 'posted by the assistant' }))
-    const again = harness({ dir: h.dir, adapter: slow })
-    await again.engine.start()
-    await until(() => slow.draftCalls.length > 0)
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'placed', delivery: 'placed' })
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5 Not ready: a failed start-up lookup still lets drafts go out, but not where a post of ours is still unclear', async () => {
-    legacy('d_LEGACY01')
-    h.repo.drafts.insert({
-      id: 'd_LEGACY02', platform: 'slack', conversation: GDM, thread: null, replyTo: null, text: 'group draft', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: null, deliveryError: null, decidedBy: null,
-      createdAt: h.clock.t,
-    })
-    // Left `posting` by a crash: `unknown` at start, looked up before any placement (7.4).
-    h.repo.agentPosts.reserve({
-      id: 'p_UNCLEAR1', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
-    }, 0)
-    const slow = new SlowCatchup(account)
-    const again = harness({ dir: h.dir, adapter: slow })
-    // The lookup itself fails: the unknown row stays.
-    const list = again.repo.agentPosts.listByState.bind(again.repo.agentPosts)
-    let failed = false
-    again.repo.agentPosts.listByState = (state) => {
-      if (state === 'unknown' && !failed) {
-        failed = true
-        throw new Error('database is locked')
-      }
-      return list(state)
-    }
-    await again.engine.start()
-    await until(() => slow.draftCalls.length > 0)
-    for (let i = 0; i < 20; i++) await Bun.sleep(0)
-    expect(slow.draftCalls.map((c) => c.conversation)).toEqual([GDM])
-    expect(again.repo.drafts.get('d_LEGACY01')).toMatchObject({ state: 'pending', delivery: 'queued', attempts: 0 })
-    expect(again.repo.drafts.get('d_LEGACY01')!.nextAttemptAt).not.toBeNull()
-    expect(again.logs).toContain('warn lookup of unclear posts failed')
-    slow.release()
-    await again.engine.idle()
-    again.repo.close()
-  })
-
-  test('15.5 Not ready: no placement, not even a due retry, until the start-up lookup of unclear posts is done', async () => {
-    h.repo.drafts.insert({
-      id: 'd_RETRY002', platform: 'slack', conversation: GDM, thread: null, replyTo: null, text: 'group draft', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: null, placedAt: null, attempts: 1, maybePlaced: false, nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout',
-      decidedBy: null, createdAt: h.clock.t - 10,
-    })
-    h.repo.agentPosts.reserve({
-      id: 'p_UNCLEAR2', conversation: DM, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
-    }, 0)
-    const lookup = Promise.withResolvers<void>()
-    let looking = false
-    const adapter = new (class extends FakeAdapter {
-      override async findOwnPost(c: string, t: string | undefined, id: string, since: number) {
-        looking = true
-        await lookup.promise
-        return super.findOwnPost(c, t, id, since)
-      }
-    })(account)
-    const again = harness({ dir: h.dir, adapter })
-    await again.engine.start()
-    await until(() => looking)
-    again.engine.runTimers()
-    for (let i = 0; i < 20; i++) await Bun.sleep(0)
-    expect(adapter.draftCalls).toHaveLength(0)
-    lookup.resolve()
-    await again.engine.idle()
-    expect(adapter.draftCalls.map((c) => c.conversation)).toEqual([GDM])
-    again.repo.close()
-  })
-
-  /** A due retry in the DM queued behind our held post there, with the person's send parked meanwhile. */
-  async function retryBehindHeldPost(unclear: boolean): Promise<void> {
-    h.repo.drafts.insert({
-      id: 'd_RETRY003', platform: 'slack', conversation: DM, thread: null, replyTo: null, text: 'Sounds good', files: [],
-      state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-      clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b', placedAt: null, attempts: 1, maybePlaced: false,
-      nextAttemptAt: h.clock.t - 1, deliveryError: 'timeout', decidedBy: null, createdAt: h.clock.t - 10,
-    })
-    h.adapter.scriptPost({ kind: 'hold' })
-    const sending = send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
-    const held = await h.adapter.nextHeld()
-    h.engine.runTimers()
-    h.adapter.emit({ type: 'message', eventId: 'parked-send', msg: msg(DM, LATER, { ...fromSelf, text: 'call me instead' }), via: 'live' })
-    for (let i = 0; i < 20; i++) await Bun.sleep(0)
-    if (unclear) {
-      h.repo.agentPosts.reserve({
-        id: 'p_UNCLEAR3', conversation: DM, thread: null, replyTo: null, textHash: 'y', sessionId: ASSISTANT,
-        draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
-      }, 0)
-      h.repo.agentPosts.markUnknown('p_UNCLEAR3')
-    }
-    held.release()
-    await sending
-    await h.engine.idle()
-  }
-
-  test('15.5: caught up, a send parked behind another holder of the mutex withdraws a retry queued there before its call', async () => {
-    await retryBehindHeldPost(false)
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    expect(h.repo.drafts.get('d_RETRY003')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-  })
-
-  test('15.5: a parked self message is not taken as the person\'s while a post of ours there is unclear', async () => {
-    await retryBehindHeldPost(true)
-    expect(h.adapter.draftCalls).toHaveLength(1)
-  })
-
   test('7.4: a direct reply cut by a crash answers its message at restart', async () => {
     h.adapter.scriptPost({ kind: 'hold' })
     void send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' } })
@@ -1412,7 +962,7 @@ describe('post mutex and unclear failures (6.1, 7.4)', () => {
   test('router start turns posting rows unknown and looks them up (7.4)', async () => {
     h.repo.agentPosts.reserve({
       id: 'p_TEST', conversation: DM, thread: null, replyTo: ref(DM, 1), textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: h.clock.t,
+      allowDup: false, partOf: null, startedAt: h.clock.t,
     }, 0)
     const again = harness({ dir: h.dir })
     await again.start()
@@ -1427,14 +977,12 @@ describe('the person replied first (15.7)', () => {
     h.attach()
   })
 
-  test('A3: person posts in a thread → items answered, unsent batch drops it; our placed draft there stays placed (U12)', async () => {
+  test('A3: person posts in a thread → items answered, unsent batch drops it', async () => {
     await h.live(msg(CHAN, 2, { threadN: 1, mentions: [SELF] }))
     await h.start_()
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 2), turnOrigin: { kind: 'other' } })
     await h.live(msg(CHAN, 3, { threadN: 1, mentions: [SELF] }))
     expect(h.repo.inbox.get(ref(CHAN, 3))!.state).toBe('delivered')
     await h.live(msg(CHAN, LATER, { threadN: 1, ...fromSelf, text: 'I will handle it myself' }))
-    expect(h.repo.drafts.get(r.draftId!)!).toMatchObject({ state: 'placed', decidedBy: null })
     expect(h.repo.inbox.get(ref(CHAN, 2))!.state).toBe('answered')
     expect(h.repo.inbox.get(ref(CHAN, 3))!.state).toBe('answered')
     expect(h.events).toContainEqual({ type: 'withdrawn', refs: [ref(CHAN, 3)], why: 'person_replied' })
@@ -1442,18 +990,9 @@ describe('the person replied first (15.7)', () => {
 
   test('A4: a top-level channel mention is answered by the person replying in its thread', async () => {
     await h.live(msg(CHAN, 1, { mentions: [SELF] }))
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 1), turnOrigin: { kind: 'other' } })
-    expect(h.repo.drafts.get(r.draftId!)!.thread).toBe(ref(CHAN, 1))
-    expect(h.adapter.draftCalls[0]).toMatchObject({ conversation: CHAN, thread: ref(CHAN, 1) })
-    expect(h.repo.drafts.get(r.draftId!)!.state).toBe('placed')
+    expect(h.repo.inbox.get(ref(CHAN, 1))!.state).toBe('delivered')
+    await h.live(msg(CHAN, LATER, { threadN: 1, ...fromSelf, text: 'reply' }))
     expect(h.repo.inbox.get(ref(CHAN, 1))!.state).toBe('answered')
-    // Not placed yet (Slack down for a moment), the person's reply in the thread withdraws it.
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await h.live(msg(CHAN, 2, { mentions: [SELF] }))
-    const q = await send({ conversation: CHAN, replyTo: ref(CHAN, 2), turnOrigin: { kind: 'other' } })
-    await h.live(msg(CHAN, LATER, { threadN: 2, ...fromSelf, text: 'reply' }))
-    expect(h.repo.drafts.get(q.draftId!)!).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(h.repo.inbox.get(ref(CHAN, 2))!.state).toBe('answered')
   })
 
   test('a top-level person post in a channel answers nothing', async () => {
@@ -1498,405 +1037,6 @@ describe('the person replied first (15.7)', () => {
   })
 })
 
-describe('drafts in the person\'s Slack message box (U11, U12, 15.4, 15.5, 15.7)', () => {
-  let draftId: string
-  const MIN = 60_000
-  const first = async (): Promise<void> => {
-    await h.live(msg(DM, 1))
-    draftId = (await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: 'Sounds good, see you then' })).draftId!
-  }
-  const draft = () => h.repo.drafts.get(draftId)!
-  const personPost = (n: number, text: string) => h.live(msg(DM, n, { ...fromSelf, text }))
-  /** A pending row as an earlier attempt left it, never retried by the timer during the test. */
-  const stored = (id: string, over: Partial<Parameters<typeof h.repo.drafts.insert>[0]>) => h.repo.drafts.insert({
-    id, platform: 'slack', conversation: DM, thread: null, replyTo: null, text: 'Sounds good, see you then', files: [],
-    state: 'pending', why: 'tier draft', origin: { kind: 'other' }, sessionId: ASSISTANT, delivery: 'queued', slackDraftId: null,
-    clientMsgId: null, placedAt: null, attempts: 0, maybePlaced: false, nextAttemptAt: h.clock.t + 365 * 24 * 60 * MIN,
-    deliveryError: null, decidedBy: null, createdAt: h.clock.t, ...over,
-  })
-
-  beforeEach(async () => {
-    await h.register(ASSISTANT)
-    h.attach()
-  })
-
-  test('U12: placed is final: the item is answered, no wake again, and a later post there changes nothing', async () => {
-    await first()
-    const placed = draft()
-    expect(placed).toMatchObject({ state: 'placed', delivery: 'placed', slackDraftId: 'Dr0001FAKE', nextAttemptAt: null })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-    expect(h.adapter.posts).toHaveLength(0)
-    await personPost(LATER, 'Sounds good, see you then')
-    await personPost(LATER + 1, 'Can we move it to Friday?')
-    expect(draft()).toEqual(placed)
-    await h.advance(24 * 60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(1)
-    expect(h.wakes().flatMap((w) => w.items.map((i) => i.msg.ref))).toEqual([ref(DM, 1)])
-  })
-
-  test('U12: the person deleted the draft in Slack (no event): a new draft to the same destination is attempted and placed', async () => {
-    await first()
-    await h.live(msg(DM, 2))
-    const again = await send({ replyTo: ref(DM, 2), turnOrigin: { kind: 'other' }, text: 'Also, 3pm works' })
-    expect(again).toMatchObject({ status: 'queued_draft' })
-    expect(again.why).toContain("placed in the person's Slack message box for DM with Alice. It is theirs now")
-    expect(h.adapter.draftCalls.map((c) => c.text)).toEqual(['Sounds good, see you then', 'Also, 3pm works'])
-    expect(h.repo.drafts.get(again.draftId!)).toMatchObject({ state: 'placed', slackDraftId: 'Dr0002FAKE' })
-    expect(h.repo.inbox.get(ref(DM, 2))!.state).toBe('answered')
-    // Also from a person-typed turn with needs_approval: no local one-per-destination rule.
-    await h.live(msg(DM, 3))
-    expect((await send({ replyTo: ref(DM, 3), turnOrigin: { kind: 'person' }, needsApproval: true, reason: 'a date' })).status).toBe('queued_draft')
-    expect(h.adapter.draftCalls).toHaveLength(3)
-  })
-
-  test('15.6 rule 2: a second send_as_me for a message a placed (or pending) draft answers is refused duplicate; never placed after the person sends the first', async () => {
-    await first()
-    const again = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: 'Sounds good!' })
-    expect(again).toMatchObject({ status: 'refused', why: 'duplicate' })
-    await personPost(LATER, 'Sounds good, see you then')
-    await h.advance(24 * 60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(1)
-    // A blocked (pending) one counts too.
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await h.live(msg(DM, LATER + 1))
-    expect((await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'other' } })).status).toBe('queued_draft')
-    expect((await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'other' } })).why).toBe('duplicate')
-    expect(h.adapter.draftCalls).toHaveLength(2)
-    // The person may ask for a second one: it is attempted like any draft.
-    const asked = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, needsApproval: true, reason: 'a second answer', text: 'One more thing' })
-    expect(asked.status).toBe('queued_draft')
-    expect(h.adapter.draftCalls).toHaveLength(3)
-  })
-
-  test('U12: a post where a placed draft is likely still in the box says so; not once the person sent there, nor past draftStaleHours', async () => {
-    await first()
-    const copy = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, text: 'Sounds good, see you then' })
-    expect(copy.status).toBe('posted')
-    expect(copy.why).toStartWith('posted; heads up: a draft of yours placed here earlier')
-    expect(copy.why).toContain(draftId)
-    expect(copy.why).toContain('press Send on it')
-    // The person sent there since: the box no longer holds it, so no warning.
-    await personPost(LATER, 'Sounds good, see you then')
-    await h.live(msg(DM, LATER + 1))
-    const after = await send({ replyTo: ref(DM, LATER + 1), turnOrigin: { kind: 'person' }, text: 'Friday works' })
-    expect(after).toMatchObject({ status: 'posted', why: 'posted' })
-  })
-
-  test('U12: an old placed draft, past draftStaleHours, gives no warning', async () => {
-    await first()
-    await h.advance(25 * 60 * MIN)
-    const copy = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'person' }, allowDuplicate: true, text: 'Sounds good' })
-    expect(copy).toMatchObject({ status: 'posted', why: 'posted' })
-  })
-
-  test('U12: the first draft still in the box: Slack answers attached_draft_exists, the second is blocked and goes in on the person\'s next post there', async () => {
-    await first()
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await h.live(msg(DM, 2))
-    const second = await send({ replyTo: ref(DM, 2), turnOrigin: { kind: 'other' }, text: 'Also, 3pm works' })
-    expect(second).toMatchObject({ status: 'queued_draft' })
-    expect(second.why).toContain('Slack keeps one draft per conversation and thread, so this one waits')
-    expect(h.repo.drafts.get(second.draftId!)).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', maybePlaced: false })
-    expect(h.repo.inbox.get(ref(DM, 2))!.state).toBe('drafted')
-    await personPost(LATER, 'Sounds good, see you then')
-    expect(h.adapter.draftCalls).toHaveLength(3)
-    expect(h.repo.drafts.get(second.draftId!)).toMatchObject({ state: 'placed', attempts: 2 })
-    expect(h.repo.inbox.get(ref(DM, 2))!.state).toBe('answered')
-  })
-
-  test('15.5 blocked: attached_draft_exists → blocked, retried on 5, 15, 60 min then hourly, and on the person\'s next post there', async () => {
-    for (let i = 0; i < 5; i++) h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await h.live(msg(DM, 1))
-    const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, text: 'Sounds good, see you then' })
-    draftId = r.draftId!
-    expect(r).toMatchObject({ status: 'queued_draft' })
-    expect(r.why).toContain('not placed yet: Slack says DM with Alice already has a draft in the person\'s message box')
-    const placedAt = h.clock.t
-    expect(draft()).toMatchObject({ delivery: 'blocked_existing_draft', attempts: 1, nextAttemptAt: placedAt + 5 * MIN })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('drafted')
-    const gaps: number[] = []
-    for (const wait of [5, 15, 60, 60]) {
-      const before = h.adapter.draftCalls.length
-      await h.advance(wait * MIN - 1)
-      expect(h.adapter.draftCalls).toHaveLength(before)
-      await h.advance(1)
-      expect(h.adapter.draftCalls).toHaveLength(before + 1)
-      gaps.push(draft().nextAttemptAt! - h.clock.t)
-    }
-    expect(gaps).toEqual([15 * MIN, 60 * MIN, 60 * MIN, 60 * MIN])
-    // Their own message went out: the box is free, so the draft goes in now (the sixth call, unscripted, is placed).
-    await personPost(LATER * 10, 'my own half-typed thought')
-    expect(h.adapter.draftCalls).toHaveLength(6)
-    expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
-    expect(new Set(h.adapter.draftCalls.map((c) => c.clientMsgId)).size).toBe(1)
-  })
-
-  test('15.5 blocked, then a retry error: surely not placed stays blocked; an unclear one is queued and maybe placed', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'timeout', unclear: true })
-    await first()
-    expect(draft()).toMatchObject({ delivery: 'blocked_existing_draft', maybePlaced: false })
-    await h.advance(5 * MIN)
-    expect(draft()).toMatchObject({ state: 'pending', delivery: 'blocked_existing_draft', maybePlaced: false, deliveryError: 'ratelimited' })
-    await h.advance(15 * MIN)
-    expect(draft()).toMatchObject({ state: 'pending', delivery: 'queued', maybePlaced: true, deliveryError: 'timeout' })
-  })
-
-  test('15.5 refused: not_allowed_token_type → failed, a status warning, the tool says it was not placed, item unanswered', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'drafts.create: not_allowed_token_type' })
-    await h.live(msg(DM, 1))
-    const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
-    expect(r.status).toBe('refused')
-    expect(r.draftId).toMatch(/^d_/)
-    expect(r.why).toBe('draft_not_placed: the draft could not be placed (drafts.create: not_allowed_token_type); nothing was placed or posted')
-    expect(h.repo.drafts.get(r.draftId!)).toMatchObject({ state: 'failed', delivery: 'failed', decidedBy: 'slack', deliveryError: 'drafts.create: not_allowed_token_type' })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('unanswered')
-    const status = await h.data({ op: 'status', sessionId: ASSISTANT })
-    expect(status.warnings.some((w) => w.includes('not_allowed_token_type') && w.includes('DM with Alice'))).toBe(true)
-    expect(h.events.some((e) => e.type === 'warning' && e.text.includes('not_allowed_token_type'))).toBe(true)
-    await h.advance(24 * 60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(1)
-    expect((await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })).status).toBe('queued_draft')
-  })
-
-  test('15.5: a draft with files is refused plainly, never placed without them', async () => {
-    await h.live(msg(DM, 1))
-    const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' }, files: ['/tmp/report.pdf'] })
-    expect(r.status).toBe('refused')
-    expect(r.why).toStartWith('draft_not_placed: the draft could not be placed (files cannot be put in a Slack draft)')
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    expect(h.adapter.posts).toHaveLength(0)
-  })
-
-  test('15.5 transient: a network failure or a throw stays queued and is retried with the same client id', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    h.adapter.scriptDraft({ throw: new Error('adapter bug') })
-    await h.live(msg(DM, 1))
-    const r = await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })
-    draftId = r.draftId!
-    expect(r).toMatchObject({ status: 'queued_draft' })
-    expect(r.why).toContain('not placed yet: Slack did not take it (network); retrying')
-    expect(draft()).toMatchObject({ delivery: 'queued', deliveryError: 'network' })
-    await h.advance(5 * MIN)
-    expect(draft()).toMatchObject({ delivery: 'queued', deliveryError: 'adapter bug', attempts: 2 })
-    await h.advance(15 * MIN)
-    expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed', deliveryError: null, attempts: 3 })
-    expect(new Set(h.adapter.draftCalls.map((c) => c.clientMsgId)).size).toBe(1)
-  })
-
-  test('15.5: a lost answer, then attached_draft_exists on the retry (maybe our own): taken as placed, the item answered, no further call', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'timeout', unclear: true })
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await first()
-    expect(draft()).toMatchObject({ state: 'pending', delivery: 'queued', maybePlaced: true })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('drafted')
-    await h.advance(5 * MIN)
-    expect(draft()).toMatchObject({
-      state: 'placed', delivery: 'placed', slackDraftId: null, placedAt: h.clock.t, attempts: 2, nextAttemptAt: null,
-      deliveryError: expect.stringContaining('taken as placed'),
-    })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-    await personPost(LATER * 10, 'my own half-typed thought')
-    await h.advance(24 * 60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(2)
-    expect(draft().state).toBe('placed')
-  })
-
-  test('15.7: the person answered there before it was placed (after a placement error): withdrawn, item answered, never placed', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'http 503', unclear: true })
-    await first()
-    expect(draft()).toMatchObject({ delivery: 'queued', attempts: 1, maybePlaced: true })
-    // Even their own words for it: Tsukumo does not compare texts.
-    await personPost(LATER, 'Sounds good, see you then')
-    expect(draft()).toMatchObject({ state: 'withdrawn', decidedBy: 'person', nextAttemptAt: null })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-    await h.advance(60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(1)
-  })
-
-  test('15.7: blocked with maybe_placed set (a crash mid-call): the person\'s post withdraws it, no retry', async () => {
-    stored('d_CRASHED1', { delivery: 'blocked_existing_draft', attempts: 1, maybePlaced: true, clientMsgId: '3f2b8c1e-0a4d-4c8e-9b7a-2d6e5f1a0c9b' })
-    await personPost(LATER, 'my own words')
-    expect(h.repo.drafts.get('d_CRASHED1')).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    await h.engine.idle()
-    expect(h.adapter.draftCalls).toHaveLength(0)
-  })
-
-  test('15.4: source deleted: a placed draft stays placed; one not yet placed is withdrawn', async () => {
-    await first()
-    h.adapter.emit({ type: 'delete', eventId: 'del-1', ref: ref(DM, 1) })
-    await h.engine.idle()
-    expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
-
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await h.live(msg(CHAN, 2, { mentions: [SELF] }))
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 2), turnOrigin: { kind: 'other' } })
-    h.adapter.emit({ type: 'delete', eventId: 'del-2', ref: ref(CHAN, 2) })
-    await h.engine.idle()
-    expect(h.repo.drafts.get(r.draftId!)).toMatchObject({ state: 'withdrawn', decidedBy: 'source_deleted' })
-    await h.advance(60 * MIN)
-    expect(h.adapter.draftCalls).toHaveLength(2)
-  })
-
-  test('15.4: source deleted withdraws every draft answering it that is not placed yet, not just the newest', async () => {
-    await h.live(msg(DM, 1))
-    stored('d_OLDER001', { replyTo: ref(DM, 1), delivery: 'blocked_existing_draft', attempts: 1 })
-    stored('d_NEWER001', { replyTo: ref(DM, 1), delivery: 'blocked_existing_draft', attempts: 1, createdAt: h.clock.t + 1 })
-    h.adapter.emit({ type: 'delete', eventId: 'del-1', ref: ref(DM, 1) })
-    await h.engine.idle()
-    for (const id of ['d_OLDER001', 'd_NEWER001']) expect(h.repo.drafts.get(id)).toMatchObject({ state: 'withdrawn', decidedBy: 'source_deleted' })
-  })
-
-  test('7.5: the person\'s answer found by catch-up after downtime withdraws a draft not placed yet', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await first()
-    h.adapter.seedMessage(msg(DM, LATER, { ...fromSelf, text: 'sorted it on a call' }))
-    h.adapter.emit({ type: 'gap', workspace: WS, since: 0, why: 'reconnect' })
-    await h.engine.idle()
-    expect(draft()).toMatchObject({ state: 'withdrawn', decidedBy: 'person' })
-    expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('answered')
-    expect(h.adapter.draftCalls).toHaveLength(1)
-  })
-
-  test('15.5: the destination stored is where the draft goes: a channel reply drafts in the thread under it', async () => {
-    await h.live(msg(CHAN, 1, { mentions: [SELF] }))
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 1), turnOrigin: { kind: 'other' }, text: 'On it today' })
-    expect(h.repo.drafts.get(r.draftId!)).toMatchObject({ thread: ref(CHAN, 1), state: 'placed' })
-    expect(h.adapter.draftCalls.at(-1)).toMatchObject({ conversation: CHAN, thread: ref(CHAN, 1) })
-  })
-
-  test('15.7: a post elsewhere (top level of the channel, another thread, older, someone else) leaves a draft not placed yet alone', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'network', unclear: false })
-    await h.live(msg(CHAN, 1, { mentions: [SELF] }))
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 1), turnOrigin: { kind: 'other' }, text: 'On it today' })
-    await h.live(msg(CHAN, LATER, { ...fromSelf, text: 'lunch anyone?' }))
-    await h.live(msg(CHAN, LATER + 1, { ...fromSelf, text: 'other thread', threadN: 7 }))
-    await h.live(msg(CHAN, 5, { ...fromSelf, text: 'older', threadN: 1 }))
-    await h.live(msg(CHAN, LATER + 2, { text: 'someone else', threadN: 1 }))
-    expect(h.repo.drafts.get(r.draftId!)).toMatchObject({ state: 'pending', delivery: 'queued' })
-  })
-
-  test('15.5: the replied-to message cannot be read → refused plainly; no draft row, nothing placed', async () => {
-    h.adapter.getMessageError = new Unknown('timeout')
-    const r = await send({ conversation: CHAN, replyTo: ref(CHAN, 7), turnOrigin: { kind: 'other' } })
-    expect(r.status).toBe('refused')
-    expect(r.why).toStartWith('draft_not_placed: the message being answered could not be read')
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    expect(h.repo.drafts.list('pending')).toHaveLength(0)
-  })
-
-  test('15.5: a refused-before-send error then a block is surely the person\'s draft: their send places ours', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'rate limited', unclear: false })
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await first()
-    await h.advance(5 * MIN)
-    expect(draft()).toMatchObject({ delivery: 'blocked_existing_draft', maybePlaced: false })
-    await personPost(LATER * 10, 'my own half-typed thought')
-    expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
-    expect(h.adapter.draftCalls).toHaveLength(3)
-  })
-
-  test('15.5: a blocked draft keeps its retry while the account is down, and is tried once it is back and caught up', async () => {
-    h.adapter.scriptDraft({ ok: false, why: 'draft_exists' })
-    await first()
-    const due = draft().nextAttemptAt!
-    h.adapter.emit({ type: 'connection', state: 'down' })
-    await h.engine.idle()
-    await h.advance(5 * MIN)
-    expect(draft()).toMatchObject({ delivery: 'blocked_existing_draft', nextAttemptAt: due })
-    expect(h.adapter.draftCalls).toHaveLength(1)
-    // An overdue retry in a workspace that is down never keeps the timer firing.
-    expect(h.timer === null || h.timer.at > h.clock.t).toBe(true)
-    h.adapter.emit({ type: 'connection', state: 'up' })
-    h.adapter.emit({ type: 'gap', workspace: WS, since: 0, why: 'reconnect' })
-    await h.engine.idle()
-    expect(h.adapter.draftCalls).toHaveLength(2)
-    expect(draft()).toMatchObject({ state: 'placed', delivery: 'placed' })
-  })
-
-  describe('a failed draft is dismissed by the person (15.4)', () => {
-    const dismiss = (id: string) => h.op({ op: 'dismiss_draft', sessionId: ASSISTANT, person: PERSON, id })
-    const refusedWarnings = async () => (await h.data({ op: 'status', sessionId: ASSISTANT })).warnings.filter((w) => w.startsWith('Slack refused a draft'))
-    /** A draft Slack refuses, answering message n of `c`. */
-    async function failed(c: string, n: number): Promise<string> {
-      h.adapter.scriptDraft({ ok: false, why: 'refused', detail: 'drafts.create: invalid_blocks' })
-      await h.live(msg(c, n, { mentions: [SELF] }))
-      return (await send({ conversation: c, replyTo: ref(c, n), turnOrigin: { kind: 'other' } })).draftId!
-    }
-
-    test('it becomes withdrawn by the person, its warning goes, the assistant hears of it, and its item is no longer waiting', async () => {
-      h.attach()
-      const id = await failed(DM, 1)
-      expect(h.repo.drafts.get(id)).toMatchObject({ state: 'failed' })
-      expect(await refusedWarnings()).toHaveLength(1)
-      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('unanswered')
-      expect(await dismiss(id)).toMatchObject({ ok: true, data: { id, state: 'withdrawn' } })
-      expect(h.repo.drafts.get(id)).toMatchObject({ state: 'withdrawn', decidedBy: 'person', deliveryError: 'drafts.create: invalid_blocks' })
-      expect(h.events.filter((e) => e.type === 'draft').at(-1)).toMatchObject({ draft: { id, state: 'withdrawn' } })
-      expect(await refusedWarnings()).toEqual([])
-      expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('skipped')
-      expect(await dismiss(id)).toMatchObject({ ok: false, error: 'not_failed' })
-    })
-
-    test('an item another draft of ours answers, or that has moved on, is left alone', async () => {
-      const others = [...(['failed', 'pending', 'placed'] as const).entries()]
-      for (const [n, state] of others) {
-        const id = await failed(DM, n + 1)
-        stored(`d_OTHER${n}`, { state, replyTo: ref(DM, n + 1) })
-        await dismiss(id)
-        expect(h.repo.inbox.get(ref(DM, n + 1))!.state).toBe('unanswered')
-      }
-      const gone = await failed(DM, 8)
-      stored('d_OTHER8', { state: 'withdrawn', replyTo: ref(DM, 8) })
-      await dismiss(gone)
-      expect(h.repo.inbox.get(ref(DM, 8))!.state).toBe('skipped')
-      const moved = await failed(CHAN, 9)
-      const item = h.repo.inbox.get(ref(CHAN, 9))!
-      h.repo.inbox.cas(item.ref, item.state, item.updatedAt, 'answered')
-      await dismiss(moved)
-      expect(h.repo.inbox.get(ref(CHAN, 9))!.state).toBe('answered')
-    })
-
-    test('a warning another failed draft shares stays until that one is dismissed too', async () => {
-      const a = await failed(DM, 1)
-      const b = await failed(DM, 2)
-      expect(await refusedWarnings()).toHaveLength(1)
-      await dismiss(a)
-      expect(await refusedWarnings()).toHaveLength(1)
-      await dismiss(b)
-      expect(await refusedWarnings()).toEqual([])
-    })
-
-    test('only failed drafts, only by the person', async () => {
-      await first()
-      expect(draft().state).toBe('placed')
-      expect(await dismiss(draftId)).toMatchObject({ ok: false, error: 'not_failed' })
-      expect(draft().state).toBe('placed')
-      stored('d_WAITING1', { delivery: 'blocked_existing_draft', attempts: 1 })
-      expect(await dismiss('d_WAITING1')).toMatchObject({ ok: false, error: 'not_failed' })
-      expect(h.repo.drafts.get('d_WAITING1')!.state).toBe('pending')
-      expect(await dismiss('d_NOPE0001')).toMatchObject({ ok: false, error: 'unknown_draft' })
-      const id = await failed(CHAN, 3)
-      expect(await h.op({ op: 'dismiss_draft', sessionId: ASSISTANT, turnOrigin: { kind: 'person' }, id })).toMatchObject({ ok: false, error: 'person_only' })
-      expect(h.repo.drafts.get(id)!.state).toBe('failed')
-    })
-  })
-
-  test('U6: a draft not placed yet never expires, stale after 24 h; list_drafts keeps placed ones as history, pending first', async () => {
-    await first()
-    stored('d_WAITING1', { delivery: 'blocked_existing_draft', attempts: 1, createdAt: h.clock.t + 1 })
-    let views = await h.data({ op: 'list_drafts', sessionId: ASSISTANT })
-    expect(views.map((v) => [v.id, v.state, v.stale])).toEqual([['d_WAITING1', 'pending', false], [draftId, 'placed', false]])
-    await h.advance(30 * 24 * 3_600_000)
-    views = await h.data({ op: 'list_drafts', sessionId: ASSISTANT })
-    expect(views.map((v) => [v.id, v.state, v.stale])).toEqual([['d_WAITING1', 'pending', true], [draftId, 'placed', false]])
-    expect(await h.data({ op: 'list_drafts', sessionId: ASSISTANT, state: 'placed' })).toHaveLength(1)
-    const st = await h.data({ op: 'status', sessionId: ASSISTANT })
-    expect(st).toMatchObject({ pendingDrafts: 1, staleDrafts: 1 })
-  })
-})
-
 describe('inbox ops (7.6, 8.5)', () => {
   beforeEach(async () => {
     await h.register(ASSISTANT)
@@ -1930,13 +1070,13 @@ describe('inbox ops (7.6, 8.5)', () => {
     expect(await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: ref(DM, 1), action: 'dismiss' })).toEqual({ state: 'skipped' })
   })
 
-  test('A17: Deliver an ignored item → wakes once at tier draft; the rule still holds', async () => {
+  test('A17: Deliver an ignored item → wakes once at tier notify (the Slack default); the rule still holds', async () => {
     await h.data({ op: 'set_policy', sessionId: ASSISTANT, person: PERSON, scope: { kind: 'sender', platform: 'slack', workspace: WS, userId: ALICE }, tier: 'ignore' })
     await h.live(msg(DM, 1))
     expect(h.repo.inbox.get(ref(DM, 1))!.state).toBe('ignored')
     expect(h.wakes()).toHaveLength(0)
     await h.data({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: ref(DM, 1), action: 'deliver' })
-    expect(h.wakes().map((w) => w.tier)).toEqual(['draft'])
+    expect(h.wakes().map((w) => w.tier)).toEqual(['notify'])
     expect(await h.op({ op: 'inbox_action', sessionId: ASSISTANT, person: PERSON, ref: ref(DM, 1), action: 'deliver' })).toMatchObject({ ok: false })
     await h.live(msg(DM, 2))
     expect(h.repo.inbox.get(ref(DM, 2))!.state).toBe('ignored')
@@ -1967,24 +1107,15 @@ describe('inbox ops (7.6, 8.5)', () => {
     expect(h.repo.ourReactions.has(ref(DM, 2), '👀')).toBe(false)
   })
 
-  test('R17/U12: a placed draft answers its item as a post would: our 👀 goes, also when a retry places it', async () => {
+  test('R17/U22: a send refused needs_person leaves the item and our 👀 as they were', async () => {
     await setPolicyAuto(BOB)
     await h.live(msg(DM, 2, { authorId: BOB, authorName: 'Bob' }))
-    await h.live(msg(DM, 3, { authorId: BOB, authorName: 'Bob' }))
-    expect(h.adapter.reactions.filter((r) => r.on).map((r) => r.ref)).toEqual([ref(DM, 2), ref(DM, 3)])
+    expect(h.adapter.reactions.filter((r) => r.on).map((r) => r.ref)).toEqual([ref(DM, 2)])
     const origin = await h.start_()
-    const now = await send({ replyTo: ref(DM, 2), turnOrigin: origin, needsApproval: true, reason: 'a date' })
-    expect(h.repo.drafts.get(now.draftId!)!.state).toBe('placed')
+    expect(await send({ replyTo: ref(DM, 2), turnOrigin: origin, needsApproval: true, reason: 'a date' })).toMatchObject(NEEDS_PERSON)
     await h.engine.idle()
-    expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 2), emoji: '👀', on: false })
-    h.adapter.scriptDraft({ ok: false, why: 'transient', detail: 'ratelimited', unclear: false })
-    const later = await send({ replyTo: ref(DM, 3), turnOrigin: origin, needsApproval: true, reason: 'a date' })
-    await h.engine.idle()
-    expect(h.adapter.reactions.filter((r) => r.ref === ref(DM, 3) && !r.on)).toEqual([])
-    await h.advance(5 * 60_000)
-    expect(h.repo.drafts.get(later.draftId!)!.state).toBe('placed')
-    expect(h.adapter.reactions.at(-1)).toEqual({ ref: ref(DM, 3), emoji: '👀', on: false })
-    expect(h.repo.ourReactions.listAddedBefore(Number.MAX_SAFE_INTEGER)).toEqual([])
+    expect(h.adapter.reactions.filter((r) => !r.on)).toEqual([])
+    expect(h.repo.inbox.get(ref(DM, 2))!.state).toBe('started')
   })
 
   test('R17/6.2: a 👀 the person already put on the message is not recorded, so a reply, skip or the hard stop never removes it', async () => {
@@ -2195,11 +1326,11 @@ describe('catch-up (7.5)', () => {
     expect(st.accounts[0]!.catchup).toEqual({ done: 3, total: 3 })
   })
 
-  test('7.5 step 3: a conversation with an open inbox item or a pending draft is read although search does not name it', async () => {
+  test('7.5 step 3: a conversation with an open inbox item is read although search does not name it', async () => {
     const { x, adapter } = searchSetup()
     adapter.scriptSearch(() => new Map([[GDM, ts(5_000)]]))
     x.repo.inbox.insert({
-      ref: ref(DM, 1), conversation: DM, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null, deferUntil: null,
+      ref: ref(DM, 1), conversation: DM, thread: null, reason: 'dm', tier: 'notify', state: 'queued', wakeId: null, deferUntil: null,
       note: null, overdueNotified: false, createdAt: T0 - 1,
     })
     await x.start()
@@ -2549,7 +1680,7 @@ describe('catch-up (7.5)', () => {
     x.repo.meta.set(`catchup.owed:${WS}`, JSON.stringify([OPEN]))
     x.repo.meta.set(`catchup.pending:${WS}`, JSON.stringify({ [OPEN]: ts(1) }))
     x.repo.inbox.insert({
-      ref: ref(OPEN, 8_000), conversation: OPEN, thread: null, reason: 'mention', tier: 'draft', state: 'queued', wakeId: null,
+      ref: ref(OPEN, 8_000), conversation: OPEN, thread: null, reason: 'mention', tier: 'notify', state: 'queued', wakeId: null,
       deferUntil: null, note: null, overdueNotified: false, createdAt: T0 - 1,
     })
     // Search names the unjoined one, as a search of public channels could.
@@ -2831,7 +1962,7 @@ describe('catch-up (7.5)', () => {
     const { x, adapter } = searchSetup()
     stored(x, CHAN, 5_500, { mentions: [SELF] })
     x.repo.inbox.insert({
-      ref: ref(CHAN, 5_500), conversation: CHAN, thread: null, reason: 'mention', tier: 'draft', state: 'queued', wakeId: null,
+      ref: ref(CHAN, 5_500), conversation: CHAN, thread: null, reason: 'mention', tier: 'notify', state: 'queued', wakeId: null,
       deferUntil: null, note: null, overdueNotified: false, createdAt: T0 - 1,
     })
     adapter.seedMessage(msg(GDM, 5_000))
@@ -2923,7 +2054,7 @@ describe('catch-up (7.5)', () => {
     x.repo.messages.upsertWithWatermark({ msg: msg(GDM, 5_000), author: 'other', via: 'live', conversation: conv(GDM), dedupeKey: 'g5000' })
     x.repo.agentPosts.reserve({
       id: 'p_UNCLEAR1', conversation: CHAN, thread: null, replyTo: null, textHash: 'x', sessionId: ASSISTANT,
-      draftId: null, allowDup: false, partOf: null, startedAt: T0 - 1,
+      allowDup: false, partOf: null, startedAt: T0 - 1,
     }, 0)
     await x.engine.start()
     await lookup

@@ -44,36 +44,6 @@ export interface PostRequest {
   postId: string
 }
 
-/** A draft for the person's own message box (U11, 15.5). */
-export interface DraftRequest {
-  /** Conversation ref. */
-  conversation: string
-  /**
-   * Thread root ref, as the core resolved it (6.2 thread rule); none = the top
-   * level. Never re-derived by the adapter, so the stored destination is where
-   * the draft goes.
-   */
-  thread?: string
-  text: string
-  /** Lowercase uuid v4, the same on every retry of one draft. */
-  clientMsgId: string
-}
-
-/** How a placement went. Never thrown: the core keeps the draft and retries or fails it. */
-export type DraftPlacement =
-  /** `at`: the platform's time for the draft (epoch ms). */
-  | { ok: true; draftId: string; at: number }
-  /** A draft is already in that message box: the person's own, or one of ours (placed earlier, or whose answer was lost). */
-  | { ok: false; why: 'draft_exists' }
-  /**
-   * Try again later. `unclear`: the call may have reached the platform (a
-   * timeout, a lost answer), so the draft may be in the message box after all;
-   * false when it surely was not sent (rate limited, refused before sending).
-   */
-  | { ok: false; why: 'transient'; detail: string; unclear: boolean }
-  /** Permanent: `detail` names the platform's reason. */
-  | { ok: false; why: 'refused'; detail: string }
-
 /** What search shows changed (7.5 steps 3 and 4). */
 export interface Changed {
   /** Conversation ref → newest message id. */
@@ -121,12 +91,6 @@ export interface Adapter {
   post(req: PostRequest): Promise<{ ref: string; duplicate?: true }>
   /** Edit one of our own messages. Throws `Invalid` without a platform call unless `ctx.isOwnPost(ref)`. */
   update(ref: string, text: string): Promise<void>
-  /**
-   * Slack: puts a draft in the person's own message box for that conversation
-   * and thread (`drafts.create`, U11). Create only: a placed draft can never be
-   * changed, removed or read. Platforms without it fail drafts as refused.
-   */
-  placeDraft?(req: DraftRequest): Promise<DraftPlacement>
   /**
    * Adds or removes a reaction. Slack: resolves true when the platform changed
    * something; false when it was already there or already gone (the person's

@@ -21,57 +21,15 @@ export type TurnOrigin =
 export interface PersonOp { secret: string; via: 'command' | 'pane' }
 
 /** Inbox item states (7.2). */
-export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
+export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered'
   | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
 /** Wake (batch) states (7.3). */
 export type WakeState = 'sent' | 'started' | 'completed' | 'dropped' | 'appended' | 'expired' | 'revoked'
 
-/** How a reply marker was made (7.8): by a post, by a draft, or by `await_reply`. */
-export type ReplyMarkerSource = 'post' | 'draft' | 'await_reply'
+/** How a reply marker was made (7.8): by a post, or by `await_reply`. */
+export type ReplyMarkerSource = 'post' | 'await_reply'
 /** Delivery states (7.8). waiting, sent and started are live; the rest are ended. */
 export type ReplyDeliveryState = 'waiting' | 'sent' | 'started' | 'done' | 'dropped' | 'expired' | 'withdrawn'
-
-/**
- * Draft states (15.4). pending: not in the person's message box yet (queued or
- * blocked). placed: Slack took it; final, the person's from then on (U12).
- */
-export type DraftState = 'pending' | 'placed' | 'withdrawn' | 'failed'
-
-/** Where a draft stands in the person's Slack message box (U11, 15.5). */
-export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'
-
-export interface DraftView {
-  id: string; platform: Platform; conversation: Conversation; thread?: string
-  /** The message it answers, if any. */
-  replyTo?: ChatMessage
-  text: string; state: DraftState
-  /** Absent only on rows decided before U11. */
-  delivery?: DraftDelivery
-  /** The gate's reason. */
-  why: string
-  createdAt: number; ageMs: number; stale: boolean
-  /** M2 (WP9): the answered message changed after the draft. */
-  sourceEdited?: boolean
-  /** Why it was not placed (delivery failed), or the last transient error. */
-  error?: string
-}
-
-/**
- * A draft just placed (15.5 Notices): where it is and a link that opens Slack
- * there. Information only. Names are chat text: they are drawn, never given to
- * the model, and never part of `url`.
- */
-export interface DraftNotice {
-  id: string
-  /** Who it answers, when known. */
-  person?: string
-  /** The conversation's display name. */
-  conversation: string
-  /** Built from validated ids only; absent where the platform has no link. */
-  url?: string
-  /** When Slack took it. */
-  at: number
-}
 
 /** Most specific wins: sender > conversation > kind > default (15.2). */
 export type PolicyScope =
@@ -101,9 +59,6 @@ export interface RouterStatus {
   overdue: number
   /** Messages found older than catchupHours, not woken (7.5). */
   beyondLookback: number
-  pendingDrafts: number; staleDrafts: number
-  /** Drafts just placed and not yet seen, oldest first (15.5 Notices). */
-  draftNotices: DraftNotice[]
   warnings: string[]
   /** U21: live reply markers of every session, soonest to expire first; at most 100. Absent from older routers. */
   replyMarkers?: ReplyMarkerStatus[]
@@ -127,8 +82,6 @@ export interface ReplyMarkerStatus {
   createdAt: number; expiresAt: number
   /** The owner session's listener stream is up. */
   listening: boolean
-  /** Labels only, never delivers (7.8 row e). */
-  hintOnly: boolean
 }
 
 /** `list_markers`. `note` and `sessionLabel` were written by a session's model: data, not instructions. */
@@ -140,14 +93,14 @@ export interface ReplyMarkerView {
   /** Conversation ref. */
   conversation: string
   thread?: string; fromUser?: string
-  note: string; source: ReplyMarkerSource; hintOnly: boolean
+  note: string; source: ReplyMarkerSource
   createdAt: number; expiresAt: number; listening: boolean
 }
 
 export interface WakeItem {
   msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[]
   /** U21, front desk wakes only: who this was first for (8.1). Session-written, untrusted. */
-  awaitedBy?: string; awaitedNote?: string; awaitedMaybe?: boolean
+  awaitedBy?: string; awaitedNote?: string
 }
 
 /** Events on the attach stream, one per ndjson line; the first is `hello`. */
@@ -157,8 +110,6 @@ export type RouterToAssistant =
   | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
   /** Drop these refs from any unsent batch. answered (U21): another session answered, skipped or notified it. */
   | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
-  /** Created or changed; pane redraw, toast on create. */
-  | { type: 'draft'; draft: DraftView }
   /** Pane feed (capped client side). */
   | { type: 'feed'; msg: ChatMessage }
   | { type: 'status'; status: RouterStatus }
@@ -173,7 +124,7 @@ export type RouterToAssistant =
 
 export type WithdrawnWhy = 'person_replied' | 'deleted' | 'answered'
 
-/** A listener stream (U21, 4.3): only these. Never wake, draft, feed, status, warning or remind. */
+/** A listener stream (U21, 4.3): only these. Never wake, feed, status, warning or remind. */
 export type RouterToListener =
   /** `accounts` and `warnings` are always empty. */
   | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role: 'listener' }
@@ -197,7 +148,7 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'get_message'; ref: string }
   | { op: 'send_as_me'; platform: Platform; conversation: string; thread?: string; replyTo?: string;
       text: string; files?: string[]; needsApproval?: boolean; reason?: string; allowDuplicate?: boolean;
-      /** Refuse instead of creating a draft when the gate requires one. */
+      /** The Codex bridge sent it (15.8): attribution only. */
       codexDirect?: boolean;
       /** U21: life of the reply marker this send makes, 1..14 days, default 3 (7.8). */
       waitDays?: number;
@@ -209,12 +160,6 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
-  /** No op sends or edits a draft; the person sends it from Slack (U11). */
-  | { op: 'list_drafts'; state?: DraftState }
-  /** Person only; a failed draft leaves the list (15.4). Any other state is refused. */
-  | { op: 'dismiss_draft'; id: string }
-  /** Person only; takes a notice of a placed draft off, and changes nothing else (15.5 Notices). */
-  | { op: 'clear_draft_notice'; id: string }
   /** Person only. */
   | { op: 'designate_assistant'; takeOver?: boolean }
   /** Person only. */
@@ -258,7 +203,7 @@ export type OpRequestOf<K extends OpName> = Extract<OpRequest, { op: K }>
 
 /** Ops refused without a valid PersonOp (9.3). */
 export const PERSON_OPS: ReadonlySet<OpName> = new Set<OpName>([
-  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'dismiss_draft', 'clear_draft_notice', 'set_policy', 'set_setting',
+  'designate_assistant', 'release_assistant', 'set_paused', 'inbox_action', 'set_policy', 'set_setting',
   'dismiss_marker',
 ])
 
@@ -276,9 +221,6 @@ export interface OpResultMap {
   skip: { state: InboxState }
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
-  list_drafts: DraftView[]
-  dismiss_draft: DraftView
-  clear_draft_notice: Record<string, never>
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }
@@ -312,19 +254,18 @@ export type OpResultMapIsComplete = Assert<
 >
 
 export interface SendResult {
-  status: 'posted' | 'queued_draft' | 'refused'
+  status: 'posted' | 'refused'
   platform: Platform
   /** The posted message's ref. */
   ref?: string
-  draftId?: string
   tier: Tier
   /**
-   * Plain words, e.g. "tier draft for DM with Alice; placed in the person's Slack message box…",
-   * "duplicate", "timeout: the post may still land; check list_drafts before retrying". A draft Slack refused for good
-   * is `refused` with `draftId` and a why starting `draft_not_placed:` (15.6).
+   * Plain words, e.g. "needs_person: tier notify for DM with Alice; nothing was posted. …", "duplicate",
+   * "timeout: the post may still land; check get_messages before retrying". What only the person may send
+   * is `refused` with a why starting `needs_person:` (15.5, 15.6).
    */
   why: string
-  /** U21: id of the reply marker this send made or refreshed, or that its draft, still waiting to be placed, refreshes once placed (7.8 row d); the mod then starts its listener (8.4). */
+  /** U21: id of the reply marker this send made or refreshed (7.8); the mod then starts its listener (8.4). */
   marker?: string
 }
 

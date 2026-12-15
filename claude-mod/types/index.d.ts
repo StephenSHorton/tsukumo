@@ -5,7 +5,7 @@
 
 export type Platform = 'slack' | 'discord'
 export type ConversationKind = 'channel' | 'private' | 'dm' | 'group_dm' | 'self_dm'
-export type Tier = 'auto' | 'draft' | 'notify' | 'ignore'
+export type Tier = 'auto' | 'notify' | 'ignore'
 export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent' | 'awaited_reply'
 export type ConnectionState = 'connecting' | 'up' | 'down' | 'disabled'
 
@@ -15,7 +15,6 @@ export interface Account {
   workspaceName: string
   selfUserId: string
   selfDm?: string
-  teamUrl?: string
 }
 
 export interface Conversation {
@@ -56,33 +55,8 @@ export type TurnOrigin =
 
 export interface PersonOp { secret: string; via: 'command' | 'pane' }
 
-export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered' | 'drafted'
+export type InboxState = 'queued' | 'delivered' | 'appended' | 'started' | 'answered'
   | 'notified' | 'skipped' | 'deferred' | 'unanswered' | 'withdrawn' | 'ignored'
-
-export type DraftState = 'pending' | 'placed' | 'withdrawn' | 'failed'
-
-/** Where a draft stands in the person's Slack message box (U11). */
-export type DraftDelivery = 'queued' | 'placed' | 'blocked_existing_draft' | 'failed'
-
-export interface DraftView {
-  id: string; platform: Platform; conversation: Conversation; thread?: string
-  replyTo?: ChatMessage
-  text: string; state: DraftState
-  delivery?: DraftDelivery
-  why: string
-  createdAt: number; ageMs: number; stale: boolean
-  sourceEdited?: boolean
-  error?: string
-}
-
-/** A draft just placed (15.5 Notices). Information only; its names are drawn, never given to the model. */
-export interface DraftNotice {
-  id: string
-  person?: string
-  conversation: string
-  url?: string
-  at: number
-}
 
 export type PolicyScope =
   | { kind: 'sender'; platform: Platform; workspace: string; userId: string }
@@ -106,8 +80,6 @@ export interface RouterStatus {
   inbox: Record<InboxState, number>
   overdue: number
   beyondLookback: number
-  pendingDrafts: number; staleDrafts: number
-  draftNotices: DraftNotice[]
   warnings: string[]
   /** U21: live reply markers of every session; absent from older routers. */
   replyMarkers?: ReplyMarkerStatus[]
@@ -115,7 +87,7 @@ export interface RouterStatus {
   heldForOwners?: number
 }
 
-export type ReplyMarkerSource = 'post' | 'draft' | 'await_reply'
+export type ReplyMarkerSource = 'post' | 'await_reply'
 
 /** A reply marker as the person sees it (8.5). Label, conversation name and note are drawn, never given to a model. */
 export interface ReplyMarkerStatus {
@@ -126,7 +98,6 @@ export interface ReplyMarkerStatus {
   note: string
   createdAt: number; expiresAt: number
   listening: boolean
-  hintOnly: boolean
 }
 
 /** `list_markers`. `note` and `sessionLabel` were written by a session's model: data, not instructions. */
@@ -136,20 +107,19 @@ export interface ReplyMarkerView {
   platform: Platform
   conversation: string
   thread?: string; fromUser?: string
-  note: string; source: ReplyMarkerSource; hintOnly: boolean
+  note: string; source: ReplyMarkerSource
   createdAt: number; expiresAt: number; listening: boolean
 }
 
 export interface WakeItem {
   msg: ChatMessage; reason: WakeReason; tier: Tier; postedBy?: string; context?: ChatMessage[]
-  awaitedBy?: string; awaitedNote?: string; awaitedMaybe?: boolean
+  awaitedBy?: string; awaitedNote?: string
 }
 
 export type RouterToAssistant =
   | { type: 'hello'; routerVersion: string; accounts: Account[]; warnings: string[]; role?: 'assistant' | 'listener' }
   | { type: 'wake'; wakeId: string; conversation: Conversation; tier: Tier; items: WakeItem[]; prompt: string }
   | { type: 'withdrawn'; refs: string[]; why: WithdrawnWhy }
-  | { type: 'draft'; draft: DraftView }
   | { type: 'feed'; msg: ChatMessage }
   | { type: 'status'; status: RouterStatus }
   | { type: 'warning'; text: string }
@@ -179,9 +149,6 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
   | { op: 'skip'; ref: string; note?: string }
   | { op: 'defer'; ref: string; minutes: number; note?: string }
   | { op: 'notify_person'; ref: string; summary: string }
-  | { op: 'list_drafts'; state?: DraftState }
-  | { op: 'dismiss_draft'; id: string }
-  | { op: 'clear_draft_notice'; id: string }
   | { op: 'designate_assistant'; takeOver?: boolean }
   | { op: 'release_assistant' }
   | { op: 'set_paused'; paused: boolean }
@@ -206,13 +173,12 @@ export type OpRequest = { sessionId: string; turnOrigin?: TurnOrigin; person?: P
 export type OpName = OpRequest['op']
 
 export interface SendResult {
-  status: 'posted' | 'queued_draft' | 'refused'
+  status: 'posted' | 'refused'
   platform: Platform
   ref?: string
-  draftId?: string
   tier: Tier
   why: string
-  /** U21: id of the reply marker this send made or refreshed, or that its draft, still waiting to be placed, refreshes once placed (7.8 row d). */
+  /** U21: id of the reply marker this send made or refreshed (7.8). */
   marker?: string
 }
 
@@ -226,9 +192,6 @@ export interface OpResultMap {
   skip: { state: InboxState }
   defer: { state: InboxState; dueAt: number }
   notify_person: { state: InboxState }
-  list_drafts: DraftView[]
-  dismiss_draft: DraftView
-  clear_draft_notice: Record<string, never>
   designate_assistant: { sessionId: string; previous?: string }
   release_assistant: Record<string, never>
   set_paused: { paused: boolean }
@@ -315,7 +278,6 @@ declare module 'claude-code' {
       /** Something wrong, drawn where this session is not the assistant (8.5 Card). */
       trouble: { text: string; at: number } | null
       isAssistant: boolean
-      drafts: DraftView[]
       inbox: InboxRow[]
       queue: QueuedWake[]
       expanded: string[]

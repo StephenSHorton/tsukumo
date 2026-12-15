@@ -6,8 +6,8 @@ import type { PolicyScope, TurnOrigin, WakeState } from '../ipc/protocol.ts'
 
 export type Platform = 'slack' | 'discord'
 export type ConversationKind = 'channel' | 'private' | 'dm' | 'group_dm' | 'self_dm'
-/** The speak-for-me gate's answer for a message (15.1). */
-export type Tier = 'auto' | 'draft' | 'notify' | 'ignore'
+/** The speak-for-me gate's answer for a message (15.1). `draft` was removed by U22. */
+export type Tier = 'auto' | 'notify' | 'ignore'
 /** awaited_reply (U21): feed by classify's rules, but a live reply marker matches it (5.2 rule 11). */
 export type WakeReason = 'dm' | 'group_dm' | 'mention' | 'thread_reply' | 'reply_to_agent' | 'awaited_reply'
 /** person = self typed it; agent = Tsukumo posted it; bot = another app; other = anyone else. */
@@ -24,8 +24,6 @@ export interface Account {
   selfUserId: string
   /** Conversation ref of the person's self-DM (Slack only). */
   selfDm?: string
-  /** The workspace's own address (Slack's auth.test), for permalinks; not stored. */
-  teamUrl?: string
 }
 
 export interface Conversation {
@@ -132,10 +130,10 @@ export interface GateInput {
     needsApproval: boolean; reason?: string; allowDuplicate: boolean
   }
   accountUp: boolean
-  /** The adapter has placeDraft (Slack). False on Discord: nothing is held there, 15.6's Discord column (U17). */
-  canDraft: boolean
+  /** Sends go out from the person's own account (Slack): 15.6's Slack column. False on Discord, where the bot posts (U17). */
+  speaksAsPerson: boolean
   isSelfDm: boolean
-  /** For replyTo, an agent_posts row posting|posted|unknown, or a draft placed or pending (rule 2). */
+  /** For replyTo, an agent_posts row posting|posted|unknown (rule 2). */
   hasAgentReply: boolean
   /** The person posted in the source message's 15.7 scope after it (rule 3). */
   personRepliedAfter: boolean
@@ -158,9 +156,10 @@ export interface GateInput {
 
 export type GateDecision =
   | { result: 'posted' }
-  | { result: 'queued_draft'; why: string }
+  /** U22: what only the person may send, on Slack (15.6 rows 4, 4a, 6-10). `detail` names the rule. */
+  | { result: 'refused'; why: 'needs_person'; detail: string }
   /**
-   * no_reply_tier: a send at tier notify or ignore where nothing can be held (15.6 row 5a).
+   * no_reply_tier: Discord, a send at tier notify or ignore (15.6 row 5a).
    * post_failed / timeout / files_not_supported come later, from the post path.
    * private_file (a file inside the home, one with more than one hard link, or on Windows one not on a drive letter; 6.1 Files) comes before the gate, from send_as_me itself.
    */
@@ -177,8 +176,6 @@ export interface Settings {
   'slack.workingReaction': 'auto-only' | 'always' | 'never'
   /** Q4: catch-up lookback after downtime. */
   catchupHours: number
-  /** Q7: a pending draft older than this is shown stale. */
-  draftStaleHours: number
   /** Q8: messages from bots/apps wake. */
   'wake.bots': boolean
   /** Q9: notify-tier items also go to the self-DM as a one-line summary. */
@@ -199,7 +196,6 @@ export const SETTING_DEFAULTS: Readonly<Settings> = {
   'wake.groupDm': true,
   'slack.workingReaction': 'auto-only',
   catchupHours: 24,
-  draftStaleHours: 24,
   'wake.bots': false,
   notifyToSelfDm: true,
   sdkPostsAsPerson: false,

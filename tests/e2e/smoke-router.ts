@@ -8,7 +8,7 @@
 // stdin, one JSON line each: a NormalizedEvent to inject as if Slack sent it,
 // `{"advance": <ms>}` to move the engine's clock ahead (the next op runs what
 // came due: a grace, an expiry; answered with one `{"ahead": <ms>}` line), or
-// the string "posts" to print every post, update and draft the fake adapter
+// the string "posts" to print every post and update the fake adapter
 // received.
 // Then attach and call with src/cli/attach.ts and src/cli/call.ts as usual, and
 // stop it with POST /stop on the socket.
@@ -48,7 +48,7 @@ void (async () => {
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim()
       buf = buf.slice(nl + 1)
-      if (line === 'posts') process.stdout.write(JSON.stringify({ posts: slack.posts, updates: slack.updates, drafts: slack.draftCalls }) + '\n')
+      if (line === 'posts') process.stdout.write(JSON.stringify({ posts: slack.posts, updates: slack.updates }) + '\n')
       else if (line) {
         const cmd = JSON.parse(line) as NormalizedEvent | { advance: number }
         if ('advance' in cmd) {

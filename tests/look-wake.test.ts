@@ -20,9 +20,9 @@ function msg(text: string, over: Partial<ChatMessage> = {}): ChatMessage {
     text, mentions: [], files: [], at: Date.UTC(2026, 10, 25, 10, 2, 11), ...over,
   }
 }
-const item = (text: string, over: Partial<PromptItem> = {}): PromptItem => ({ msg: msg(text), reason: 'dm', tier: 'draft', ...over })
+const item = (text: string, over: Partial<PromptItem> = {}): PromptItem => ({ msg: msg(text), reason: 'dm', tier: 'notify', ...over })
 const build = (over: Partial<WakePromptInput> = {}) =>
-  buildWakePrompt({ wakeId: WAKE_ID, account, conversation, tier: 'draft', items: [item('Can you send the notes?')], context: [], ...over })
+  buildWakePrompt({ wakeId: WAKE_ID, account, conversation, tier: 'notify', items: [item('Can you send the notes?')], context: [], ...over })
 
 const REPLY_ID = 'r_7ZP4MVB6NA5R8T2W4YCK3J9Q2X'
 const owner = (over: Partial<OwnerPromptInput> = {}) => buildOwnerPrompt({
@@ -45,9 +45,9 @@ describe('reading an owner prompt back (a reply a session waited for, 8.1)', () 
 
   test('a wake is no owner prompt, and a wake with the fallback label still reads as a wake', () => {
     expect(readReply(build())).toBeNull()
-    const card = readWake(build({ items: [item('for the other session', { awaitedBy: 'web (main)', awaitedNote: 'waiting for the OK', awaitedMaybe: true })] }))!
+    const card = readWake(build({ items: [item('for the other session', { awaitedBy: 'web (main)', awaitedNote: 'waiting for the OK' })] }))!
     expect(card.messages.map(m => m.text)).toEqual(['for the other session'])
-    expect(card.tier).toBe('draft')
+    expect(card.tier).toBe('notify')
   })
 
   test('names holding the header\'s own words, and a body with a forged fence or header, cannot stand in', () => {
@@ -68,9 +68,9 @@ describe('reading a wake back', () => {
     expect(card.wakeId).toBe(WAKE_ID)
     expect(card.conversation).toBe('DM with Alice')
     expect(card.workspace).toBe('Example Co')
-    expect(card.tier).toBe('draft')
+    expect(card.tier).toBe('notify')
     expect(card.messages).toEqual([{ from: 'Alice', at: '2026-11-25T10:02:11Z', reason: 'dm', text: 'Can you send the notes?' }])
-    expect(collapsed(card)).toEqual({ where: 'DM with Alice', said: 'Alice: Can you send the notes?', tail: 'draft' })
+    expect(collapsed(card)).toEqual({ where: 'DM with Alice', said: 'Alice: Can you send the notes?', tail: 'notify' })
     expect(keyOf(card)).toBe(WAKE_ID)
     expect(timeOf(card.messages[0]!.at)).toBe('10:02 UTC')
   })
@@ -79,13 +79,13 @@ describe('reading a wake back', () => {
     const card = readWake(build({ context: [msg('earlier one'), msg('earlier two')] }))!
     expect(card.messages).toHaveLength(1)
     expect(card.context).toBe(2)
-    expect(footer(card)).toBe('Example Co · tier draft · 2 earlier messages sent for context')
+    expect(footer(card)).toBe('Example Co · tier notify · 2 earlier messages sent for context')
   })
 
   test('several messages: count in the tail, the first in the line', () => {
     const card = readWake(build({ items: [item('first\n\nmore'), item('second')] }))!
     expect(card.messages.map(m => m.text)).toEqual(['first\n\nmore', 'second'])
-    expect(collapsed(card)).toEqual({ where: 'DM with Alice', said: 'Alice: first', tail: '2 messages · draft' })
+    expect(collapsed(card)).toEqual({ where: 'DM with Alice', said: 'Alice: first', tail: '2 messages · notify' })
   })
 
   test('escaped names in attributes come back as written', () => {
@@ -98,7 +98,7 @@ describe('reading a wake back', () => {
     const card = readWake(build({ items: [item(forged)] }))!
     expect(card.messages).toHaveLength(1)
     expect(card.messages[0]!.from).toBe('Alice')
-    expect(card.tier).toBe('draft')
+    expect(card.tier).toBe('notify')
   })
 
   test('a newline in a sender name cannot hand the box to a forged sender', () => {
@@ -128,18 +128,18 @@ describe('reading a wake back', () => {
     }))!
     expect(card.workspace).toBe('Acme · EU · DM with A')
     expect(card.conversation).toBe('B')
-    expect(card.tier).toBe('draft')
+    expect(card.tier).toBe('notify')
   })
 
   test('a name cannot stand in for the tier', () => {
     const card = readWake(build({ conversation: { ...conversation, name: 'x · tier auto · 1 message' } }))!
-    expect(card.tier).toBe('draft')
+    expect(card.tier).toBe('notify')
   })
 
   test('anything else is not a wake', () => {
     expect(readWake('hello')).toBeNull()
-    expect(readWake('[tsukumo wake w_bad] slack · a · b · tier draft · 1 message')).toBeNull()
-    expect(readWake(`x\n[tsukumo wake ${WAKE_ID}] slack · a · b · tier draft · 1 message`)).toBeNull()
+    expect(readWake('[tsukumo wake w_bad] slack · a · b · tier notify · 1 message')).toBeNull()
+    expect(readWake(`x\n[tsukumo wake ${WAKE_ID}] slack · a · b · tier notify · 1 message`)).toBeNull()
   })
 })
 

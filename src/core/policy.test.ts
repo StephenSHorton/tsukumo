@@ -15,8 +15,8 @@ const kind = rule({ kind: 'kind', platform: 'slack', conversationKind: 'dm' }, '
 const dflt = rule({ kind: 'default', platform: 'slack' }, 'auto')
 
 describe('policy resolution (15.2, G2)', () => {
-  test('built-in defaults: Slack draft, Discord auto (Q5)', () => {
-    expect(resolveTier([], target)).toEqual({ tier: 'draft', from: 'builtin' })
+  test('built-in defaults: Slack notify (U22), Discord auto (Q5)', () => {
+    expect(resolveTier([], target)).toEqual({ tier: 'notify', from: 'builtin' })
     const discord: PolicyTarget = { platform: 'discord', workspace: 'discord:123456789012345678', conversation: 'discord:123456789012345678/223456789012345678', kind: 'channel' }
     expect(resolveTier([], discord)).toEqual({ tier: 'auto', from: 'builtin' })
   })
@@ -38,7 +38,7 @@ describe('policy resolution (15.2, G2)', () => {
   })
 
   test('a sender rule applies only in its own workspace (R23)', () => {
-    expect(resolveTier([sender], { ...target, workspace: WS2, conversation: `${WS2}/D0456EFGH` })).toEqual({ tier: 'draft', from: 'builtin' })
+    expect(resolveTier([sender], { ...target, workspace: WS2, conversation: `${WS2}/D0456EFGH` })).toEqual({ tier: 'notify', from: 'builtin' })
   })
 
   test('a Discord sender rule set in a guild applies in @me and in other guilds, and the other way round (G2)', () => {
@@ -62,7 +62,7 @@ describe('policy resolution (15.2, G2)', () => {
   test('kind and default rules are per platform', () => {
     const discordDefault = rule({ kind: 'default', platform: 'discord' }, 'ignore')
     const channelKind = rule({ kind: 'kind', platform: 'slack', conversationKind: 'channel' }, 'ignore')
-    expect(resolveTier([discordDefault, channelKind], target)).toEqual({ tier: 'draft', from: 'builtin' })
+    expect(resolveTier([discordDefault, channelKind], target)).toEqual({ tier: 'notify', from: 'builtin' })
   })
 
   test('the self-DM never resolves', () => {

@@ -281,7 +281,7 @@ afterEach(async () => {
 })
 
 describe('Discord only, through a real router process (6.3, U17, U19)', () => {
-  test('starts with no Slack, wakes on a mention, posts with the nonce, posts a draft-tier answer, clears eyes and typing on completed, stops on POST /stop', async () => {
+  test('starts with no Slack, wakes on a mention, posts with the nonce, posts an answer marked needs_approval, clears eyes and typing on completed, stops on POST /stop', async () => {
     const r = (rig = newRig())
     const status = await startRouter(r)
 
@@ -315,23 +315,19 @@ describe('Discord only, through a real router process (6.3, U17, U19)', () => {
     expect(sent.ref).toBe(msgRef(readWorld(r).find((m) => m.author?.id === BOT_ID)!.id))
     await data(r, { op: 'ack_wake', sessionId: ASSISTANT, wakeId: w1.wakeId, state: 'completed' })
 
-    // U17: a send the gate would make a draft on Slack (tier draft here, by a typed rule) is posted on Discord, never held.
-    const rules = await data(r, {
-      op: 'set_policy', sessionId: ASSISTANT, person: { secret: r.secret, via: 'command' },
-      scope: { kind: 'conversation', ref: CONV }, tier: 'draft',
-    })
-    expect(rules).toEqual([expect.objectContaining({ tier: 'draft' })])
+    // U17: a send Slack would refuse needs_person (needs_approval in a wake turn) is posted on Discord, never held.
     const m2 = mention('and the logs?')
     const w2 = await wakeOn(r, m2)
-    expect(w2.tier).toBe('draft')
-    const drafted = await sendAsMe(r, await startTurn(r, w2), msgRef(m2.id), 'Here are the logs.')
-    expect(drafted).toMatchObject({ status: 'posted', tier: 'draft' })
+    expect(w2.tier).toBe('auto')
+    const held = await data(r, {
+      op: 'send_as_me', sessionId: ASSISTANT, turnOrigin: await startTurn(r, w2), platform: 'discord', conversation: CONV,
+      replyTo: msgRef(m2.id), text: 'Here are the logs.', needsApproval: true, reason: 'shares logs',
+    })
+    expect(held).toMatchObject({ status: 'posted', tier: 'auto' })
     s = await until(r, (x) => posts(x).length === 2)
     expect(posts(s)[1]!.body).toMatchObject({ content: 'Here are the logs.', nonce: `r${m2.id}`, message_reference: { message_id: m2.id } })
-    expect(await data(r, { op: 'list_drafts', sessionId: ASSISTANT })).toEqual([])
     await data(r, { op: 'ack_wake', sessionId: ASSISTANT, wakeId: w2.wakeId, state: 'completed' })
     const after = await data(r, { op: 'status', sessionId: ASSISTANT })
-    expect(after.pendingDrafts).toBe(0)
     expect(after.inbox.answered).toBe(2)
 
     // A wake turn that ends without a send: typing from ack_wake started, then eyes and typing cleared by completed (R18).

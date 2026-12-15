@@ -1,7 +1,7 @@
 {
   "name": "tsukumo",
   "version": "2.0.0-dev",
-  "description": "Tsukumo in Claude Code: your Slack assistant session, its drafts and inbox, and the tools any session uses to read Slack and answer as you through the speak-for-me gate.",
+  "description": "Tsukumo in Claude Code: your Slack assistant session, its inbox, and the tools any session uses to read Slack and answer as you through the speak-for-me gate.",
   "author": {
     "name": "Stephen Horton"
   },

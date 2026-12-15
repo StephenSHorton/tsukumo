@@ -105,7 +105,7 @@ describe('router wiring (WP5 last step)', () => {
     await waitFor(() => events.some((e) => e.type === 'wake'), 3_000)
     const wake = events.find((e) => e.type === 'wake') as Extract<RouterToAssistant, { type: 'wake' }>
     expect(wake.conversation.ref).toBe(DM)
-    expect(wake.tier).toBe('draft')
+    expect(wake.tier).toBe('notify')
     expect(wake.items.map((i) => [i.msg.ref, i.reason])).toEqual([[msg.ref, 'dm']])
     expect(wake.prompt).toContain(wake.wakeId)
 

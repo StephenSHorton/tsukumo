@@ -8,18 +8,17 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, PromptContextInput, PromptContextResult, PromptSubmitInput, Register, RenderElement, RenderInput, Timer } from 'claude-code'
 
 import type {
-  DraftView, InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedReply, QueuedWake, RouterStatus, RouterToAssistant, RouterToListener,
+  InboxRow, OpName, OpResult, PersonOp, PolicyScope, PreviousSession, QueuedReply, QueuedWake, RouterStatus, RouterToAssistant, RouterToListener,
   TurnOrigin, TurnRecord,
 } from '../types'
 import {
-  ARGUMENT_HINT, type Command, draftsText, markersText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
+  ARGUMENT_HINT, type Command, markersText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE,
 } from './commands'
 import { pointedCopy } from './copy'
 import { BAD_ANSWERS, CHECK_EVERY_MS, readStatus, TROUBLE_MAX_AGE_MS, troubleOf, UNREACHABLE } from './health'
 import { assistantFiles, expandHome, holdsFile, roleFile, samePlace, withOneDoor } from './instructions'
 import { parseEvent, parseOpResult, takeLines } from './lines'
 import { oneLine } from './look'
-import { isSlackLink, noticesOf, openArgv } from './notices'
 import { isCommandOrigin, isPersonPromptOrigin, isTypedInput, originAtStart, rememberPrompt, replyIdIn, toolCallOrigin, wakeIdIn } from './origin'
 import { band, troubleBand } from './pane/band'
 import { pane, PANE_ID, PANE_TITLE } from './pane/index'
@@ -58,7 +57,6 @@ const linkAtom = atom({ plugin: 'tsukumo', key: 'link' } as const, { state: 'off
 const statusAtom = atom({ plugin: 'tsukumo', key: 'status' } as const, null)
 const troubleAtom = atom({ plugin: 'tsukumo', key: 'trouble' } as const, null)
 const isAssistantAtom = atom({ plugin: 'tsukumo', key: 'isAssistant' } as const, false)
-const draftsAtom = atom({ plugin: 'tsukumo', key: 'drafts' } as const, [])
 const inboxAtom = atom({ plugin: 'tsukumo', key: 'inbox' } as const, [])
 const queueAtom = atom({ plugin: 'tsukumo', key: 'queue' } as const, [])
 const expandedAtom = atom({ plugin: 'tsukumo', key: 'expanded' } as const, [])
@@ -126,8 +124,6 @@ let badAnswers = 0
 let badText: string | null = null
 let lastCheckAt = Number.NEGATIVE_INFINITY
 let checking = false
-/** The pane was opened here, so it follows the status. */
-let paneOpened = false
 /** The session a /clear or /resume left behind held the role (8.4). */
 let previousHeldRole = false
 /** It had reply markers: it re-registers idle too, so replies keep coming to it (8.4 listener). */
@@ -461,9 +457,6 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
       await update($, inboxAtom, list => list.filter(r => r.state === 'notified' || !gone.has(r.ref)))
       return
     }
-    case 'draft':
-      await onDraft($, ev.draft)
-      return
     case 'status':
       await update($, statusAtom, () => ev.status)
       return
@@ -485,30 +478,6 @@ async function onEvent($: EngineInterface, ev: RouterToAssistant) {
       // The M1 pane has no feed; a ping only proves the link is alive (lastLineAt).
       return
   }
-}
-
-/**
- * A draft was created or changed: the pane updates; one newly placed in the
- * person's Slack message box notifies them once (15.5). Slack itself does not
- * notify, and Tsukumo does not follow it after that (U12).
- */
-async function onDraft($: EngineInterface, draft: DraftView) {
-  const before = (await read($, draftsAtom)).find(d => d.id === draft.id)
-  await update($, draftsAtom, list => [...list.filter(d => d.id !== draft.id), draft])
-  if (draft.state !== 'placed' || before?.state === 'placed') return
-  const who = draft.replyTo ? `reply to ${draft.replyTo.authorName}` : 'new post'
-  await tellPerson($, `Draft ${who} in ${draft.conversation.name}, in your Slack message box: ${oneLine(draft.text, 80)}`)
-}
-
-/** A notification, or a toast where there is no surface for one (15.5). */
-async function tellPerson($: EngineInterface, text: string) {
-  try {
-    const sent = await $.ui.notify(text, { title: 'Tsukumo' })
-    if (sent.isSent) return
-  } catch {
-    // falls back to the toast
-  }
-  $.ui.toast(text)
 }
 
 // ---- The listener child (U21, 8.4) ----
@@ -990,6 +959,17 @@ async function onNotified($: EngineInterface, row: InboxRow | undefined, summary
   await tellPerson($, notifyText(row, summary))
 }
 
+/** A notification, or a toast where there is no surface for one (8.3 notify_person). */
+async function tellPerson($: EngineInterface, text: string) {
+  try {
+    const sent = await $.ui.notify(text, { title: 'Tsukumo' })
+    if (sent.isSent) return
+  } catch {
+    // falls back to the toast
+  }
+  $.ui.toast(text)
+}
+
 // ---- /tsukumo (8.5) ----
 
 async function resolveScope($: EngineInterface, scope: Extract<Command, { verb: 'policy-set' }>): Promise<PolicyScope | string> {
@@ -1026,10 +1006,6 @@ async function runCommand($: EngineInterface, args: string, originKind: string):
     case 'policy': {
       const r = await op($, { op: 'get_policy' })
       return r.ok ? policyText(r.data) : `Could not read the rules: ${r.error}`
-    }
-    case 'drafts': {
-      const r = await op($, { op: 'list_drafts' })
-      return r.ok ? draftsText(r.data) : `Could not list drafts: ${r.error}`
     }
     case 'markers': {
       const r = await op($, { op: 'status' })
@@ -1077,10 +1053,6 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
       const r = await op($, { op: 'set_policy', scope, tier: cmd.tier }, { person })
       return r.ok ? policyText(r.data) : `Not changed: ${r.error}`
     }
-    case 'drafts-dismiss': {
-      const why = await dismissDraft($, cmd.id, person)
-      return why === null ? `Dismissed ${cmd.id}.` : `Not dismissed: ${why}`
-    }
     case 'markers-clear': {
       const why = await dismissMarker($, cmd.id, person)
       if (why === null) return `Cleared ${cmd.id}: later replies there go to the front desk only.`
@@ -1093,44 +1065,6 @@ async function runPersonCommand($: EngineInterface, cmd: Command): Promise<strin
     default:
       return USAGE
   }
-}
-
-// ---- Drafts just placed (15.5 Notices) ----
-
-/** A link opens on the person's own Mac only: not from a hosted or remote session, nor for the phone app. */
-async function canOpenLinks($: EngineInterface, surface: string): Promise<boolean> {
-  if (surface === 'mobile') return false
-  try {
-    const info = await $.session.info()
-    return info.platform === 'macos' && !info.isHosted && !info.isWorkspaceRemote
-  } catch {
-    return false
-  }
-}
-
-/** Opens Slack where the draft is; that was the notice's purpose, so it goes. */
-async function openNotice($: EngineInterface, id: string) {
-  const url = noticesOf(await read($, statusAtom)).find(n => n.id === id)?.url
-  if (!isSlackLink(url)) return
-  try {
-    const ran = await $.process.run(openArgv(url), { timeoutMs: 5_000 })
-    if (ran.exitCode !== 0) throw new Error(`open exited ${ran.exitCode}`)
-  } catch (err) {
-    $.ui.toast(`Could not open Slack: ${oneLine(errText(err), 80)}`)
-    return
-  }
-  await clearNotice($, id)
-}
-
-async function clearNotice($: EngineInterface, id: string) {
-  const person = await personOp($, 'pane')
-  if (!person) return
-  const r = await op($, { op: 'clear_draft_notice', id }, { person })
-  if (!r.ok && r.error !== 'unknown_notice') {
-    $.ui.toast(`Not dismissed: ${r.error}`)
-    return
-  }
-  await update($, statusAtom, s => (s ? { ...s, draftNotices: noticesOf(s).filter(n => n.id !== id) } : s))
 }
 
 // ---- What other sessions show (8.5 Card) ----
@@ -1198,9 +1132,6 @@ async function onAnswer($: EngineInterface, answer: RouterStatus | 'down') {
   const isNew = JSON.stringify(await read($, statusAtom)) !== JSON.stringify(answer)
   if (!isNew) return
   await update($, statusAtom, () => answer)
-  if (!paneOpened) return
-  const drafts = await op($, { op: 'list_drafts' })
-  if (drafts.ok) await update($, draftsAtom, () => drafts.data)
 }
 
 // ---- The role's instructions (8.4) ----
@@ -1242,18 +1173,16 @@ async function readOrNull($: EngineInterface, path: string): Promise<string | nu
 // ---- The pane and the band (8.5) ----
 
 async function openPane($: EngineInterface) {
-  paneOpened = true
   await $.ui.open({ id: PANE_ID, title: PANE_TITLE })
   await refreshPane($)
 }
 
-/** Fresh status and drafts from the router (the assistant also gets them live). */
+/** Fresh status from the router (the assistant also gets it live). */
 async function refreshPane($: EngineInterface) {
-  const [status, drafts] = await Promise.all([op($, { op: 'status' }), op($, { op: 'list_drafts' })])
+  const status = await op($, { op: 'status' })
   if (status.ok) await update($, statusAtom, () => status.data)
   // With no live link, a router that did not answer leaves no old status behind it.
   else if (!wantAttach) await update($, statusAtom, () => null)
-  if (drafts.ok) await update($, draftsAtom, () => drafts.data)
 }
 
 async function paneDismiss($: EngineInterface, ref: string) {
@@ -1265,22 +1194,6 @@ async function paneDismiss($: EngineInterface, ref: string) {
   if (r.ok || isOver) await update($, inboxAtom, list => list.filter(row => row.ref !== ref || (isOver && row.state !== 'notified')))
   if (r.ok) return
   if (!isOver || (await read($, inboxAtom)).some(row => row.ref === ref)) $.ui.toast(`Not dismissed: ${r.error}`)
-}
-
-/** Dismisses a failed draft (15.4); null, or why not. The refresh drops its warning too. */
-async function dismissDraft($: EngineInterface, id: string, person: PersonOp): Promise<string | null> {
-  const r = await op($, { op: 'dismiss_draft', id }, { person })
-  if (!r.ok) return r.error === 'not_failed' ? 'only a draft Slack refused can be dismissed' : r.error
-  await update($, draftsAtom, list => list.filter(d => d.id !== id))
-  await refreshPane($)
-  return null
-}
-
-async function paneDismissDraft($: EngineInterface, id: string) {
-  const person = await personOp($, 'pane')
-  if (!person) return
-  const why = await dismissDraft($, id, person)
-  if (why !== null) $.ui.toast(`Not dismissed: ${why}`)
 }
 
 /** Clears a reply marker as the person (8.5); null, or why not. One that is gone leaves the list either way. */
@@ -1314,18 +1227,14 @@ function uiOf($: EngineInterface, e: RenderInput<'Pane'> | RenderInput<'AbovePro
 }
 
 async function drawPane($: EngineInterface, e: RenderInput<'Pane'>): Promise<RenderElement> {
-  const [status, link, isAssistant, drafts, rows, expanded, now, sessionId] = await Promise.all([
-    read($, statusAtom), read($, linkAtom), read($, isAssistantAtom), read($, draftsAtom), read($, inboxAtom),
+  const [status, link, isAssistant, rows, expanded, now, sessionId] = await Promise.all([
+    read($, statusAtom), read($, linkAtom), read($, isAssistantAtom), read($, inboxAtom),
     read($, expandedAtom), $.clock.now(), $.session.id(),
   ])
-  const canOpen = await canOpenLinks($, e.surface)
-  const model = { status, link, isAssistant, drafts, rows, expanded, now, sessionId, canOpen, columns: Math.max(30, e.props.bodyColumns - 2) }
+  const model = { status, link, isAssistant, rows, expanded, now, sessionId, columns: Math.max(30, e.props.bodyColumns - 2) }
   return pane(uiOf($, e), model, {
     toggle: key => void toggleKey($, key),
     dismiss: ref => void paneDismiss($, ref),
-    dismissDraft: id => void paneDismissDraft($, id),
-    openNotice: id => void openNotice($, id),
-    clearNotice: id => void clearNotice($, id),
     clearMarker: id => void paneClearMarker($, id),
     refresh: () => void refreshPane($),
   })
@@ -1337,10 +1246,8 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
     read($, statusAtom), read($, linkAtom), read($, turnAtom), read($, isAssistantAtom), read($, troubleAtom), $.clock.now(),
   ])
   if (isAssistant || link.state === 'up' || link.state === 'starting' || link.state === 'down') {
-    const canOpen = await canOpenLinks($, e.surface)
-    return band(uiOf($, e), { status, link, isWakeTurn: turn?.origin.kind === 'wake', canOpen, columns: e.props.bodyColumns }, {
+    return band(uiOf($, e), { status, link, isWakeTurn: turn?.origin.kind === 'wake', columns: e.props.bodyColumns }, {
       open: () => void openPane($),
-      openNotice: id => void openNotice($, id),
     })
   }
   if (!trouble || now - trouble.at > TROUBLE_MAX_AGE_MS) return next(e)
@@ -1351,7 +1258,7 @@ async function drawBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, next:
 
 async function begin($: EngineInterface, cwd: string) {
   sessionCwd = cwd
-  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your chat assistant for Slack and Discord, its inbox and Slack drafts', argumentHint: ARGUMENT_HINT })
+  await $.command.register({ name: 'tsukumo', description: 'Tsukumo: your chat assistant for Slack and Discord, and its inbox', argumentHint: ARGUMENT_HINT })
   for (const spec of TOOLS) await $.tool.register({ ...spec, isDeferred: false })
   $.clock.every(WATCHDOG_EVERY_MS, () => void watch($))
   const isAssistant = await registerSession($)

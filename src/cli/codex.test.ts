@@ -50,12 +50,11 @@ test('real engine returns fenced messages and posts a signed Slack reply once', 
     const send = call('send_as_me', { ...message, reply_to: ref(DM, 1) })
     expect(JSON.stringify(await handle(send))).toContain('posted')
     expect(JSON.stringify(await handle(send))).toContain('duplicate')
-    expect(h.adapter.draftCalls).toHaveLength(0)
     expect(h.adapter.posts.map(p => p.req.text)).toEqual(['See you soon\n\n_Sent from Codex_'])
   } finally { h.cleanup() }
 })
 
-test('a protected appended reply is refused without placing a draft, automatic handling still drafts', async () => {
+test('a protected appended reply is refused needs_person, and so is automatic handling: nothing is posted (Q14, U22)', async () => {
   const h = harness()
   try {
     await h.start()
@@ -65,10 +64,9 @@ test('a protected appended reply is refused without placing a draft, automatic h
     await h.data({ op: 'ack_wake', sessionId: ASSISTANT, wakeId: h.wakes()[0]!.wakeId, state: 'appended' })
     const handle = server(req => h.op(req), true)
     const replyTo = ref(DM, 1)
-    expect(JSON.stringify(await handle(call('send_as_me', { ...message, reply_to: replyTo })))).toContain('draft_required')
-    expect(h.adapter.draftCalls).toHaveLength(0)
-    await h.data({ op: 'send_as_me', ...message, platform: 'slack', replyTo, sessionId: ASSISTANT, turnOrigin: { kind: 'other' } })
-    expect(h.adapter.draftCalls[0]?.text).toBe(message.text)
+    expect(JSON.stringify(await handle(call('send_as_me', { ...message, reply_to: replyTo })))).toContain('needs_person: tier notify: appended item')
+    const auto = await h.data({ op: 'send_as_me', ...message, platform: 'slack', replyTo, sessionId: ASSISTANT, turnOrigin: { kind: 'other' } })
+    expect(auto).toMatchObject({ status: 'refused', why: expect.stringContaining('needs_person: tier notify: appended item') })
     expect(h.adapter.posts).toHaveLength(0)
   } finally { h.cleanup() }
 })

@@ -2,12 +2,11 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 
-import { ARGUMENT_HINT, DEFAULTS_LINE, draftsText, markersText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
+import { ARGUMENT_HINT, DEFAULTS_LINE, markersText, parseCommand, policyText, scopeFor, SETUP_TEXT, statusText, USAGE } from '../hooks/commands'
 import { pointedCopy } from '../hooks/copy'
 import { holdsFile, ONE_DOOR_ID } from '../hooks/instructions'
 import { parseEvent, parseOpResult, takeLines } from '../hooks/lines'
 import { oneLine, plainSlack, slackMarkSvg } from '../hooks/look'
-import { isSlackLink } from '../hooks/notices'
 import { fitParts } from '../hooks/pane/band'
 import { leadingPlatform, platformOf, plainDiscord, plainText } from '../hooks/pane/platform'
 import { originAtStart, replyIdIn, toolCallOrigin, wakeIdIn } from '../hooks/origin'
@@ -15,7 +14,7 @@ import { expiresIn, markerPlace } from '../hooks/pane/markers'
 import { assistantEvent, enqueueReply, listenerEvent, queuedReply, withdrawReplies } from '../hooks/replies'
 import { enqueueWake, notifyText, rowsFrom, rowsNotified, withdrawFrom } from '../hooks/submit'
 import { buildOp, ONE_DOOR, resultText, TOOLS } from '../hooks/tools'
-import type { DraftNotice, DraftView, OpResult, ReplyMarkerStatus, RouterStatus, RouterToAssistant, RouterToListener } from '../types'
+import type { OpResult, ReplyMarkerStatus, RouterStatus, RouterToAssistant, RouterToListener } from '../types'
 
 // Made-up ids only.
 const T = 'T0123ABCD'
@@ -38,12 +37,9 @@ const STATUS: RouterStatus = {
   accounts: [{ platform: 'slack', workspace: `slack:${T}`, workspaceName: 'Example Co', selfUserId: 'U0789XYZ', state: 'up' }],
   assistant: { sessionId: SESSION, attachedAt: 0 },
   paused: false,
-  inbox: { queued: 0, delivered: 1, appended: 0, started: 0, answered: 0, drafted: 0, notified: 0, skipped: 0, deferred: 0, unanswered: 0, withdrawn: 0, ignored: 0 },
+  inbox: { queued: 0, delivered: 1, appended: 0, started: 0, answered: 0, notified: 0, skipped: 0, deferred: 0, unanswered: 0, withdrawn: 0, ignored: 0 },
   overdue: 0,
   beyondLookback: 0,
-  pendingDrafts: 1,
-  staleDrafts: 0,
-  draftNotices: [],
   warnings: [],
 }
 
@@ -56,19 +52,11 @@ function message(ref: string, text: string) {
   }
 }
 
-const DRAFT: DraftView = {
-  id: 'd_ab12cd34', platform: 'slack', conversation, replyTo: message(MSG, 'Can you send the deploy notes?'),
-  text: 'Sure, sending them after lunch.', state: 'placed', delivery: 'placed', why: 'tier draft for DM with Alex',
-  createdAt: 0, ageMs: 3 * 60_000, stale: false,
-}
-/** The same draft before Slack took it. */
-const WAITING: DraftView = { ...DRAFT, id: 'd_waiting1', state: 'pending', delivery: 'queued', error: 'rate limited' }
-
 function wakeEvent(wakeId = WAKE, refs = [MSG]): RouterToAssistant {
   return {
-    type: 'wake', wakeId, conversation, tier: 'draft',
-    items: refs.map(r => ({ msg: message(r, 'Can you send the deploy notes?'), reason: 'dm' as const, tier: 'draft' as const })),
-    prompt: `[tsukumo wake ${wakeId}] slack · Example Co · DM with Alex · tier draft · ${refs.length} messages\n...`,
+    type: 'wake', wakeId, conversation, tier: 'notify',
+    items: refs.map(r => ({ msg: message(r, 'Can you send the deploy notes?'), reason: 'dm' as const, tier: 'notify' as const })),
+    prompt: `[tsukumo wake ${wakeId}] slack · Example Co · DM with Alex · tier notify · ${refs.length} messages\n...`,
   }
 }
 
@@ -203,9 +191,7 @@ function defaultAnswer(req: Request): OpResult {
     case 'ack_reply':
       return { ok: true, data: { accepted: true } }
     case 'send_as_me':
-      return { ok: true, data: { status: 'queued_draft', platform: 'slack', draftId: 'd_1', tier: 'draft', why: 'tier draft' } }
-    case 'list_drafts':
-      return { ok: true, data: [DRAFT] }
+      return { ok: true, data: { status: 'refused', platform: 'slack', tier: 'notify', why: 'needs_person: tier notify for DM with Alex; nothing was posted.' } }
     case 'status':
       return { ok: true, data: STATUS }
     case 'set_policy':
@@ -303,16 +289,6 @@ describe('pure parts', () => {
     expect(buildOp('set_policy', {}).ok).toBe(false)
   })
 
-  test('message text reaches the model only fenced; drafts carry refs, not chat text', () => {
-    const fenced = '<chat-message ref="x">hi</chat-message>'
-    expect(resultText('get_messages', { ok: true, data: { messages: [message(MSG, 'raw text')], fenced } })).toBe(JSON.stringify(fenced))
-    const drafts = resultText('list_drafts', { ok: true, data: [DRAFT] })
-    expect(drafts).not.toContain('deploy notes')
-    expect(drafts).not.toContain('authorName')
-    expect(drafts).toContain(MSG)
-    expect(JSON.parse(drafts)[0]).toMatchObject({ delivery: 'placed', state: 'placed' })
-  })
-
   test('the typeahead hint names only subcommands that parse', () => {
     const words = ARGUMENT_HINT.replace(/^\[|\]$/g, '').split('|').map(w => w.trim())
     for (const w of words) {
@@ -322,15 +298,13 @@ describe('pure parts', () => {
     for (const sub of ['status', 'assistant here', 'policy', 'setup']) expect(ARGUMENT_HINT).toContain(sub)
   })
 
-  test('commands parse; send and discard are gone and say drafts are sent from Slack (U11)', () => {
-    for (const args of ['send d_1  Sure,\nafter lunch', 'discard d_1']) {
-      expect(parseCommand(args)).toEqual({ verb: 'usage', why: expect.stringContaining('in your Slack message box') })
-    }
-    expect(USAGE).not.toMatch(/send <draft-id>|discard/)
-    expect(parseCommand('drafts')).toEqual({ verb: 'drafts' })
-    expect(parseCommand('drafts dismiss d_1')).toEqual({ verb: 'drafts-dismiss', id: 'd_1' })
-    for (const args of ['drafts dismiss', 'drafts dismiss d_1 d_2', 'drafts send d_1']) expect(parseCommand(args).verb).toBe('usage')
-    for (const tool of ['dismiss_draft', 'drafts_dismiss']) {
+  test('commands parse; there are no draft commands or tools (U22), and tier draft is not a tier', () => {
+    for (const args of ['send d_1  Sure,\nafter lunch', 'discard d_1', 'drafts', 'drafts dismiss d_1']) expect(parseCommand(args).verb).toBe('usage')
+    expect(USAGE.toLowerCase()).not.toContain('draft')
+    expect(ARGUMENT_HINT).not.toContain('draft')
+    expect(parseCommand('policy sender U0789XYZ draft')).toEqual({ verb: 'usage', why: '"draft" is not a tier.' })
+    expect(parseCommand('set draftStaleHours 24').verb).toBe('usage')
+    for (const tool of ['list_drafts', 'dismiss_draft', 'drafts_dismiss']) {
       expect(buildOp(tool, { id: 'd_1' }).ok).toBe(false)
       expect(TOOLS.map(t => t.name)).not.toContain(tool)
     }
@@ -893,112 +867,10 @@ describe('/tsukumo', () => {
     expect(w.argvs.flat().join(' ')).not.toContain(SECRET)
   })
 
-  test('/tsukumo drafts dismiss sends the person op, only when the person typed it', async ($, on) => {
-    const w = world(on, { answer: req => (req.op === 'dismiss_draft' && req.id === 'd_waiting1' ? { ok: false, error: 'not_failed' } : undefined) })
-    await start($)
-    expect((await commandAs($, 'drafts dismiss d_failed01', 'plugin')).text).toBe('Tsukumo commands run only when you type them.')
-    expect(w.ops('dismiss_draft')).toEqual([])
-    expect((await commandAs($, 'drafts dismiss d_failed01', 'composer')).text).toBe('Dismissed d_failed01.')
-    expect(w.ops('dismiss_draft')).toEqual([expect.objectContaining({ id: 'd_failed01', person: { secret: SECRET, via: 'command' } })])
-    expect((await commandAs($, 'drafts dismiss d_waiting1', 'composer')).text).toBe('Not dismissed: only a draft Slack refused can be dismissed')
-  })
-
-  test('/tsukumo drafts lists what the pane shows: pending and failed, not placed', async ($, on) => {
-    const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
-    const w = world(on, { answer: req => (req.op === 'list_drafts' ? { ok: true, data: [DRAFT, WAITING, FAILED] } : undefined) })
-    await start($)
-    const ran = await commandAs($, 'drafts', 'composer')
-    expect(w.ops('list_drafts').map(r => r.state)).toEqual([undefined])
-    expect(ran.text).toContain(WAITING.id)
-    expect(ran.text).toContain(FAILED.id)
-    expect(ran.text).not.toContain(DRAFT.id)
-    expect(draftsText([DRAFT])).toBe('No drafts outside your Slack message box.')
-  })
 })
 
 describe('the pane and the band', () => {
   for (const surface of ['terminal', 'desktop'] as const) {
-    test(`each draft not placed yet is one collapsed row saying why; placed ones are the person's and not shown; opening shows the text and why, no actions (${surface})`, async ($, on) => {
-      const w = world(on, {
-        answer: req => (req.op === 'list_drafts'
-          ? {
-              ok: true,
-              data: [
-                DRAFT, WAITING,
-                { ...WAITING, id: 'd_blocked1', delivery: 'blocked_existing_draft', error: undefined, conversation: { ...conversation, name: '#general' } },
-                { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks', conversation: { ...conversation, name: '#ops' } },
-              ],
-            }
-          : undefined),
-      })
-      await start($)
-      await commandAs($, '', 'composer')
-      const ui = await $.ui.mount({ ...PANE, surface } as never)
-      expect(await ui.find({ type: 'Button', key: `row-d-${DRAFT.id}` })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: 'DM with Alex' })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: / · not in Slack yet \(rate limited\): retrying / })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: / · blocked: you have a draft open there / })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: / · not placed: invalid_blocks / })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /waiting for you to send/ })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: /deploy notes/ })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeUndefined()
-      await ui.press({ key: `row-d-${WAITING.id}` })
-      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: `held: ${WAITING.why}` })).toBeDefined()
-      for (const key of [`send-${WAITING.id}`, `edit-${WAITING.id}`, `discard-${WAITING.id}`, `withdraw-${WAITING.id}`]) {
-        expect(await ui.find({ type: 'Button', key })).toBeUndefined()
-      }
-      await ui.press({ key: `row-d-${WAITING.id}` })
-      expect(await ui.find({ type: 'Text', text: `│ ${WAITING.text}` })).toBeUndefined()
-      expect(w.ops('decide_draft')).toEqual([])
-      await ui.unmount()
-    })
-
-    test(`an open failed draft has Dismiss, as the person; it leaves the list and the warnings refresh (${surface})`, async ($, on) => {
-      const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
-      let isDismissed = false
-      const w = world(on, {
-        answer: req => {
-          if (req.op === 'dismiss_draft') isDismissed = true
-          if (req.op === 'list_drafts') return { ok: true, data: isDismissed ? [WAITING] : [WAITING, FAILED] }
-          if (req.op === 'status') return { ok: true, data: { ...STATUS, warnings: isDismissed ? [] : ['Slack refused a draft for #ops'] } }
-          return undefined
-        },
-      })
-      await start($)
-      await commandAs($, '', 'composer')
-      const ui = await $.ui.mount({ ...PANE, surface } as never)
-      expect(await ui.find({ type: 'Text', text: 'Slack refused a draft for #ops' })).toBeDefined()
-      expect(await ui.find({ type: 'Button', key: `dismiss-draft-${FAILED.id}` })).toBeUndefined()
-      await ui.press({ key: `row-d-${WAITING.id}` })
-      expect(await ui.find({ type: 'Button', key: `dismiss-draft-${WAITING.id}` })).toBeUndefined()
-      await ui.press({ key: `row-d-${FAILED.id}` })
-      await ui.press({ key: `dismiss-draft-${FAILED.id}` })
-      expect(w.ops('dismiss_draft')).toEqual([expect.objectContaining({ id: FAILED.id, person: { secret: SECRET, via: 'pane' } })])
-      await w.clock.settle()
-      expect(await ui.find({ type: 'Button', key: `row-d-${FAILED.id}` })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: 'Slack refused a draft for #ops' })).toBeUndefined()
-      await ui.unmount()
-    })
-
-    test(`a dismissal the router refuses says why and keeps the row (${surface})`, async ($, on) => {
-      const FAILED: DraftView = { ...WAITING, id: 'd_failed01', state: 'failed', delivery: 'failed', error: 'invalid_blocks' }
-      const w = world(on, {
-        answer: req => {
-          if (req.op === 'dismiss_draft') return { ok: false, error: 'unknown_draft' }
-          return req.op === 'list_drafts' ? { ok: true, data: [FAILED] } : undefined
-        },
-      })
-      await start($)
-      await commandAs($, '', 'composer')
-      const ui = await $.ui.mount({ ...PANE, surface } as never)
-      await ui.press({ key: `row-d-${FAILED.id}` })
-      await ui.press({ key: `dismiss-draft-${FAILED.id}` })
-      await w.clock.settle()
-      expect(w.toasts).toContain('Not dismissed: unknown_draft')
-      expect(await ui.find({ type: 'Button', key: `row-d-${FAILED.id}` })).toBeDefined()
-      await ui.unmount()
-    })
 
     test(`the assistant's inbox: one collapsed row per message, opened on demand, Dismiss as the person (${surface})`, async ($, on) => {
       const w = world(on, { attach: { chunks: [line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] }), line(wakeEvent())], hold: new Promise(() => {}) } })
@@ -1090,22 +962,6 @@ describe('the pane and the band', () => {
     expect(notifyText(undefined, 'one\nline')).toBe('one line')
   })
 
-  test('a new draft notifies; with no notification surface it toasts instead (15.5)', async ($, on) => {
-    const w = world(on, { attach: { chunks: [line({ type: 'draft', draft: DRAFT })], hold: new Promise(() => {}) } })
-    on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    expect(w.toasts.some(t => t.startsWith('Draft reply to Alex in DM with Alex, in your Slack message box'))).toBe(true)
-  })
-
-  test('a draft not yet in Slack does not notify; it does once it is placed, and only once', async ($, on) => {
-    const queued = { ...DRAFT, state: 'pending' as const, delivery: 'blocked_existing_draft' as const }
-    const w = world(on, { attach: { chunks: [line({ type: 'draft', draft: queued }), line({ type: 'draft', draft: DRAFT }), line({ type: 'draft', draft: DRAFT })], hold: new Promise(() => {}) } })
-    on('ui.notify', () => ({ value: { isSent: false, reason: 'no-surface' } }))
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    expect(w.toasts.filter(t => t.startsWith('Draft reply to Alex'))).toHaveLength(1)
-  })
 })
 
 /** Every text the band draws on the terminal; [] when it draws nothing of its own. */
@@ -1120,16 +976,13 @@ async function bandTexts($: Engine, surface = 'terminal'): Promise<string[]> {
 const HELLO = line({ type: 'hello', routerVersion: '2', accounts: [], warnings: [] })
 const NEVER = new Promise<void>(() => {})
 const pushed = (over: Partial<RouterStatus>) => line({ type: 'status', status: { ...QUIET, ...over } })
-const QUIET: RouterStatus = { ...STATUS, inbox: { ...STATUS.inbox, delivered: 0 }, pendingDrafts: 0 }
+const QUIET: RouterStatus = { ...STATUS, inbox: { ...STATUS.inbox, delivered: 0 } }
 const DOWN: RouterStatus = { ...QUIET, accounts: [{ ...STATUS.accounts[0]!, state: 'down' }] }
-const NOTICE: DraftNotice = { id: 'd_placed01', person: 'Alex', conversation: 'DM with Alex', url: `slack://channel?team=${T}&id=D0456EFGH`, at: 0 }
-const THREAD_NOTICE: DraftNotice = { id: 'd_placed02', person: 'Sam', conversation: '#general', url: 'https://example-co.slack.com/archives/C0456EFGH/p1700000000000100', at: 0 }
 
 describe('the band of the assistant session (U14)', () => {
   const cases: Array<[string, Partial<RouterStatus>, string[]]> = [
     ['nothing pending', {}, []],
     ['messages waiting', { inbox: { ...QUIET.inbox, queued: 1, delivered: 1 } }, ['· 2 waiting']],
-    ['a draft not placed', { pendingDrafts: 1 }, ['· 1 draft blocked']],
     ['paused', { paused: true }, ['· paused']],
     ['warnings', { warnings: ['one', 'two'] }, ['· 2 warnings']],
   ]
@@ -1143,7 +996,7 @@ describe('the band of the assistant session (U14)', () => {
   }
 
   test('Slack disconnected: mark and word grey, a short red message, no counts', async ($, on) => {
-    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...DOWN, pendingDrafts: 2, draftNotices: [NOTICE] })], hold: NEVER } })
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...DOWN, inbox: { ...QUIET.inbox, queued: 2 } })], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
@@ -1161,10 +1014,7 @@ describe('the band of the assistant session (U14)', () => {
   })
 
   test('a narrow band leaves out what is least needed, whole, and never runs past its width', async ($, on) => {
-    const busy: Partial<RouterStatus> = {
-      draftNotices: [{ ...NOTICE, person: 'A rather long display name xx' }], inbox: { ...QUIET.inbox, queued: 3 },
-      pendingDrafts: 2, paused: true, warnings: ['w'],
-    }
+    const busy: Partial<RouterStatus> = { inbox: { ...QUIET.inbox, queued: 3 }, paused: true, warnings: ['w'] }
     const w = world(on, { attach: { chunks: [HELLO, pushed(busy)], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
@@ -1175,18 +1025,16 @@ describe('the band of the assistant session (U14)', () => {
       return texts
     }
     const wide = await at(200)
-    expect(wide).toEqual(expect.arrayContaining(['· 3 waiting', '· 2 drafts blocked', '· paused', '· 1 warning']))
-    const narrow = await at(70)
-    expect(narrow.join(' ')).toContain('draft for A rather long')
-    expect(narrow).toContain('· 3 waiting')
+    expect(wide).toEqual(expect.arrayContaining(['· 3 waiting', '· paused', '· 1 warning']))
+    const narrow = await at(32)
+    expect(narrow).toEqual(expect.arrayContaining(['· 3 waiting', '· paused']))
     expect(narrow).not.toContain('· 1 warning')
     // Too narrow for the waiting count: nothing less needed shows in its place.
-    const narrower = await at(60)
-    expect(narrower.join(' ')).toContain('draft for A rather long')
+    const narrower = await at(21)
     expect(narrower).not.toContain('· 3 waiting')
     expect(narrower).not.toContain('· paused')
     // ❖ Slack, the parts with their gaps, and ☰.
-    expect(narrow.join(' ').length + 4).toBeLessThanOrEqual(70)
+    expect(narrow.join(' ').length + 4).toBeLessThanOrEqual(32)
   })
 
   test('parts fit by need, and keep their order', () => {
@@ -1201,17 +1049,18 @@ describe('the band of the assistant session (U14)', () => {
   test('it follows the pushed status, and ☰ opens the pane', async ($, on) => {
     let more!: (s: string) => void
     const later = new Promise<string>(r => (more = r))
-    const w = world(on, { attach: { chunks: [HELLO, pushed({ pendingDrafts: 1 }), later], hold: NEVER } })
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ paused: true }), later], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
-    expect(await bandTexts($)).toContain('· 1 draft blocked')
+    expect(await bandTexts($)).toContain('· paused')
     more(pushed({}))
     await w.clock.settle()
     expect(await bandTexts($)).toEqual(['❖', 'Slack'])
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+    const asked = w.ops('status').length
     await ui.press({ key: 'open' })
     await ui.unmount()
-    expect(w.ops('list_drafts')).toHaveLength(1)
+    expect(w.ops('status')).toHaveLength(asked + 1)
   })
 
   test('off the terminal it keeps the real mark', async ($, on) => {
@@ -1229,7 +1078,7 @@ describe('the band of every other session (U14)', () => {
   const WAITING_NONE: RouterStatus = { ...QUIET, assistant: null, inbox: { ...QUIET.inbox, queued: 2 } }
 
   test('nothing at all while all is well, whatever is pending elsewhere', async ($, on) => {
-    const w = world(on, { socket: () => ({ ...STATUS, draftNotices: [NOTICE], warnings: ['x'] }) })
+    const w = world(on, { socket: () => ({ ...STATUS, inbox: { ...STATUS.inbox, queued: 4 }, warnings: ['x'] }) })
     await start($)
     await w.clock.advance(120_000)
     expect(await bandTexts($)).toEqual([])
@@ -1322,7 +1171,7 @@ describe('the band of every other session (U14)', () => {
 
   test('a refresh the router does not answer leaves no old status in the pane', async ($, on) => {
     let up = true
-    const w = world(on, { socket: () => QUIET, answer: r => (!up && (r.op === 'status' || r.op === 'list_drafts') ? { ok: false, error: 'router_unavailable' } : undefined) })
+    const w = world(on, { socket: () => QUIET, answer: r => (!up && r.op === 'status' ? { ok: false, error: 'router_unavailable' } : undefined) })
     await start($)
     await commandAs($, '', 'composer')
     up = false
@@ -1340,9 +1189,10 @@ describe('the band of every other session (U14)', () => {
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
     expect((await ui.find({ type: 'Text', text: '❖' }))?.props).toMatchObject({ color: '#E01E5A' })
     expect((await ui.find({ type: 'Text', text: 'Slack disconnected' }))?.props).toMatchObject({ color: '#E01E5A' })
+    const asked = w.ops('status').length
     await ui.press({ key: 'open' })
     await ui.unmount()
-    expect(w.ops('list_drafts').length).toBeGreaterThan(0)
+    expect(w.ops('status').length).toBeGreaterThan(asked)
   })
 
   test('paused, or a router still starting, is no trouble', async ($, on) => {
@@ -1406,7 +1256,7 @@ describe('the band of every other session (U14)', () => {
   test('the assistant, with its live link, does not poll; once the role moves away it does, and shows nothing when all is well', async ($, on) => {
     let go!: (s: string) => void
     const moved = new Promise<string>(r => (go = r))
-    const w = world(on, { attach: { chunks: [HELLO, pushed({ pendingDrafts: 1 }), moved], code: 4 }, socket: () => QUIET })
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ paused: true }), moved], code: 4 }, socket: () => QUIET })
     await start($, ASSISTANT_DIR)
     await w.clock.advance(60_000)
     expect(w.argvs.filter(a => a[0] === '/usr/bin/curl')).toEqual([])
@@ -1422,127 +1272,11 @@ describe('the band of every other session (U14)', () => {
     const w = world(on, { socket: () => answer })
     await start($)
     await commandAs($, '', 'composer')
-    const before = w.ops('list_drafts').length
     answer = DOWN
     await w.clock.advance(30_000)
-    expect(w.ops('list_drafts').length).toBeGreaterThan(before)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
     expect(await ui.find({ type: 'Text', text: /Example Co down/ })).toBeDefined()
     await ui.unmount()
-  })
-})
-
-describe('drafts just placed (U15)', () => {
-  const withNotices = (on: On, draftNotices: DraftNotice[], setup: Setup = {}) =>
-    world(on, { attach: { chunks: [HELLO, pushed({ draftNotices })], hold: NEVER }, ...setup })
-  const opens = (w: { argvs: string[][] }) => w.argvs.filter(a => a[0] === '/usr/bin/open')
-
-  for (const [notice, label] of [[NOTICE, 'draft for Alex'], [THREAD_NOTICE, 'draft for Sam']] as const) {
-    test(`one notice: "${label}" opens its link with an argument list, then goes`, async ($, on) => {
-      const w = withNotices(on, [notice])
-      await start($, ASSISTANT_DIR)
-      await w.clock.settle()
-      expect(await bandTexts($)).toContain(label)
-      const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-      await ui.press({ key: `notice-${notice.id}` })
-      await ui.unmount()
-      await w.clock.settle()
-      expect(opens(w)).toEqual([['/usr/bin/open', notice.url!]])
-      expect(w.ops('clear_draft_notice')).toEqual([expect.objectContaining({ id: notice.id, person: { secret: SECRET, via: 'pane' } })])
-      expect(await bandTexts($)).toEqual(['❖', 'Slack'])
-    })
-  }
-
-  test('a draft in no reply is named by its conversation', async ($, on) => {
-    const w = withNotices(on, [{ ...NOTICE, person: undefined }])
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    expect(await bandTexts($)).toContain('draft for Alex')
-  })
-
-  test('several: "2 drafts" opens the pane, which has a row each, its link and ✕', async ($, on) => {
-    const w = withNotices(on, [NOTICE, THREAD_NOTICE], { answer: r => (r.op === 'status' ? { ok: true, data: { ...QUIET, draftNotices: [NOTICE, THREAD_NOTICE] } } : undefined) })
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    const b = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    expect(await b.find({ type: 'Text', text: '2 drafts' })).toBeDefined()
-    const listed = w.ops('list_drafts').length
-    await b.press({ key: 'drafts-open' })
-    await b.unmount()
-    await w.clock.settle()
-    expect(w.ops('list_drafts')).toHaveLength(listed + 1)
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
-    expect(await ui.find({ type: 'Text', text: 'Draft for Alex' })).toBeDefined()
-    await ui.press({ key: `notice-${THREAD_NOTICE.id}` })
-    await w.clock.settle()
-    expect(opens(w)).toEqual([['/usr/bin/open', THREAD_NOTICE.url!]])
-    await ui.press({ key: `clear-${NOTICE.id}` })
-    await w.clock.settle()
-    expect(opens(w)).toHaveLength(1)
-    expect(w.ops('clear_draft_notice').map(r => r.id)).toEqual([THREAD_NOTICE.id, NOTICE.id])
-    expect(await ui.find({ type: 'Text', text: /Draft for/ })).toBeUndefined()
-    await ui.unmount()
-  })
-
-  test('when Slack does not open, the notice stays and the person is told', async ($, on) => {
-    const w = withNotices(on, [NOTICE], { openExit: 1 })
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    await ui.press({ key: `notice-${NOTICE.id}` })
-    await ui.unmount()
-    await w.clock.settle()
-    expect(w.ops('clear_draft_notice')).toEqual([])
-    expect(w.toasts.some(t => t.startsWith('Could not open Slack'))).toBe(true)
-  })
-
-  const bad = [
-    'https://example.com/', 'slack://channel?team=T0123ABCD&id=C0456EFGH&x=1', 'slack://open', 'file:///Applications/Calculator.app',
-    'https://slack.com.example.com/archives/C0456EFGH/p1700000000000100', 'https://example-co.slack.com/archives/C0456EFGH/p1700000000000100?x=$(id)',
-    'slack://channel?team=T0123ABCD&id=C0456EFGH\n-a Calculator', '-a Calculator',
-  ]
-  test('a link in any other form is plain text and never opened', async ($, on) => {
-    for (const url of bad) expect(isSlackLink(url)).toBe(false)
-    expect(isSlackLink(NOTICE.url)).toBe(true)
-    expect(isSlackLink(THREAD_NOTICE.url)).toBe(true)
-    const w = withNotices(on, [{ ...NOTICE, url: bad[0] }])
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-    expect(await ui.find({ type: 'Text', text: 'draft for Alex' })).toBeDefined()
-    expect(await ui.find({ key: `notice-${NOTICE.id}` })).toBeUndefined()
-    await ui.unmount()
-    expect(opens(w)).toEqual([])
-  })
-
-  for (const [where, setup, surface] of [['off macOS', { platform: 'linux' }, 'terminal'], ['on the phone', {}, 'mobile']] as const) {
-    test(`${where} the name is plain text`, async ($, on) => {
-      const w = withNotices(on, [NOTICE], setup)
-      await start($, ASSISTANT_DIR)
-      await w.clock.settle()
-      const ui = await $.ui.mount({ ...BAND, surface } as never)
-      expect(await ui.find({ type: 'Text', text: 'draft for Alex' })).toBeDefined()
-      expect(await ui.find({ key: `notice-${NOTICE.id}` })).toBeUndefined()
-      await ui.unmount()
-    })
-  }
-
-  test('the model is given a count, never the names or the links', () => {
-    const text = resultText('status', { ok: true, data: { ...QUIET, draftNotices: [NOTICE] } })
-    expect(JSON.parse(text).draftNotices).toBe(1)
-    expect(text).not.toContain('Alex')
-    expect(text).not.toContain('slack://')
-    expect(statusText({ ...QUIET, draftNotices: [NOTICE] }, SESSION)).not.toContain('Alex')
-    const tool = TOOLS.map(t => t.name)
-    expect(tool.some(n => n.includes('notice'))).toBe(false)
-  })
-
-  test('a status from a router older than notices still draws', async ($, on) => {
-    const { draftNotices: _, ...old } = QUIET
-    const w = world(on, { attach: { chunks: [HELLO, line({ type: 'status', status: old })], hold: NEVER } })
-    await start($, ASSISTANT_DIR)
-    await w.clock.settle()
-    expect(await bandTexts($)).toEqual(['❖', 'Slack'])
   })
 })
 
@@ -1881,8 +1615,8 @@ const G = '300000000000000001'
 const DCH = `discord:${G}/300000000000000002`
 const DMSG = `${DCH}/300000000000000003`
 const DISCORD_ACCOUNT = { platform: 'discord' as const, workspace: `discord:${G}`, workspaceName: 'Example Guild', selfUserId: '300000000000000009', state: 'up' as const }
-/** Discord only, with Slack-shaped leftovers that must not show: drafts and a notice. */
-const DISCORD_ONLY: RouterStatus = { ...QUIET, accounts: [DISCORD_ACCOUNT], pendingDrafts: 2, draftNotices: [NOTICE] }
+/** Discord only. */
+const DISCORD_ONLY: RouterStatus = { ...QUIET, accounts: [DISCORD_ACCOUNT] }
 const DISCORD_DOWN: RouterStatus = { ...DISCORD_ONLY, accounts: [{ ...DISCORD_ACCOUNT, state: 'down' }] }
 const BOTH_DISCORD_DOWN: RouterStatus = { ...QUIET, accounts: [STATUS.accounts[0]!, { ...DISCORD_ACCOUNT, state: 'down' }] }
 
@@ -1926,7 +1660,7 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
     })
   }
 
-  test('the assistant band: Discord mark and name, waiting counts, and no draft parts', async ($, on) => {
+  test('the assistant band: Discord mark and name, and waiting counts', async ($, on) => {
     const w = world(on, { attach: { chunks: [HELLO, pushed({ ...DISCORD_ONLY, inbox: { ...QUIET.inbox, queued: 2 } })], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
@@ -1943,11 +1677,11 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
     await ui.unmount()
   })
 
-  test('both platforms: each is named; only the one down is grey, and Slack keeps its drafts', async ($, on) => {
-    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], pendingDrafts: 1 })], hold: NEVER } })
+  test('both platforms: each is named, with what is pending', async ($, on) => {
+    const w = world(on, { attach: { chunks: [HELLO, pushed({ ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT], paused: true })], hold: NEVER } })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
-    expect(await bandTexts($)).toEqual(['❖', 'Slack', '◈', 'Discord', '· 1 draft blocked'])
+    expect(await bandTexts($)).toEqual(['❖', 'Slack', '◈', 'Discord', '· paused'])
   })
 
   test('both platforms, Discord down: Slack stays coloured', async ($, on) => {
@@ -1995,11 +1729,11 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
     })
   }
 
-  test('the pane: a Discord row has its badge and plain Discord text; no drafts or notices, and no "Slack" anywhere', async ($, on) => {
+  test('the pane: a Discord row has its badge and plain Discord text, and no "Slack" anywhere', async ($, on) => {
     const w = world(on, {
       attach: { chunks: [HELLO, pushed(DISCORD_ONLY), line(discordWake())], hold: NEVER },
       answer: r => (r.op === 'register_session' ? { ok: true, data: { secret: SECRET, isAssistant: true, status: DISCORD_ONLY, markers: 0 } }
-        : r.op === 'status' ? { ok: true, data: DISCORD_ONLY } : r.op === 'list_drafts' ? { ok: true, data: [] } : undefined),
+        : r.op === 'status' ? { ok: true, data: DISCORD_ONLY } : undefined),
     })
     await start($, ASSISTANT_DIR)
     await w.clock.settle()
@@ -2007,7 +1741,6 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
     await w.clock.settle()
     const texts = await paneTexts($)
     expect(texts.join(' ')).not.toContain('Slack')
-    expect(texts).not.toContain('Drafts')
     expect(texts).toContain('◈ ')
     expect(texts).toContain('◈')
     expect(texts.join(' ')).toContain('Example Guild up')
@@ -2018,17 +1751,6 @@ describe('Discord in the band and the pane (8.5 Per platform)', () => {
     await ui.unmount()
   })
 
-  test('the pane with both platforms keeps the Slack drafts section', async ($, on) => {
-    const both = { ...QUIET, accounts: [STATUS.accounts[0]!, DISCORD_ACCOUNT] }
-    const w = world(on, { socket: () => both, answer: r => (r.op === 'status' ? { ok: true, data: both } : undefined) })
-    await start($)
-    await commandAs($, '', 'composer')
-    await w.clock.settle()
-    const texts = await paneTexts($)
-    expect(texts).toContain('Drafts')
-    expect(texts).toContain('❖')
-    expect(texts).toContain('◈')
-  })
 })
 
 describe('Discord words (8.3, 8.5, 15.2)', () => {
@@ -2061,23 +1783,21 @@ describe('Discord words (8.3, 8.5, 15.2)', () => {
     expect(send.description).toContain('On Discord it posts at once as the bot')
     expect(send.description).toContain('needs_approval does not hold it')
     expect(props.needs_approval?.description).toContain('Discord: holds nothing')
-    expect(TOOLS.find(t => t.name === 'list_drafts')!.description).toContain('Slack only (Discord has no drafts)')
     expect(buildOp('send_as_me', { platform: 'discord', conversation: DCH, reply_to: DMSG, text: 'hi' })).toEqual({
       ok: true, body: { op: 'send_as_me', platform: 'discord', conversation: DCH, replyTo: DMSG, text: 'hi' },
     })
   })
 
-  test('commands: setup names bun run setup discord; policy shows both defaults; status has no drafts line without Slack', () => {
+  test('commands: setup names bun run setup discord; policy shows both defaults', () => {
     expect(SETUP_TEXT).toContain('bun run setup discord < token-file')
     expect(SETUP_TEXT).toContain('Get-Content token-file | bun run setup discord')
     expect(SETUP_TEXT).toContain('\\Tsukumo\\Router')
     expect(USAGE).toContain('how to connect Slack or Discord')
     expect(policyText([])).toBe(`No rules.\n${DEFAULTS_LINE}`)
-    expect(DEFAULTS_LINE).toContain('Slack draft, Discord auto')
+    expect(DEFAULTS_LINE).toContain('Slack notify, Discord auto')
     const rule = { scope: { kind: 'sender' as const, platform: 'discord' as const, workspace: 'discord:@me', userId: '300000000000000004' }, tier: 'ignore' as const, setAt: 0, setVia: 'command' as const }
     expect(policyText([rule]).split('\n')[0]).toBe('sender discord 300000000000000004 → ignore (set 1970-01-01T00:00:00.000Z by command)')
-    expect(statusText(DISCORD_ONLY, SESSION)).not.toContain('Drafts:')
-    expect(statusText(STATUS, SESSION)).toContain('Drafts: 1 pending')
+    expect(statusText(STATUS, SESSION).toLowerCase()).not.toContain('draft')
   })
 
   test('policy targets on Discord (15.2): a sender is global, a kind names its platform when both are there', () => {
@@ -2122,7 +1842,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
   function replyEvent(deliveryId = REPLY, ref = MSG): Extract<RouterToListener, { type: 'reply' }> {
     return {
       type: 'reply', deliveryId, markerId: MARKER, conversation,
-      items: [{ msg: message(ref, 'Looks good, ship it.'), reason: 'awaited_reply', tier: 'draft' }],
+      items: [{ msg: message(ref, 'Looks good, ship it.'), reason: 'awaited_reply', tier: 'notify' }],
       prompt: `[tsukumo reply ${deliveryId}] slack · Example Co · DM with Alex · a reply this session was waiting for\n...`,
     }
   }
@@ -2132,16 +1852,16 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
   const registered = (markers: number, isAssistant = false) => (r: Request): OpResult | undefined =>
     r.op === 'register_session' ? { ok: true, data: { secret: SECRET, isAssistant, status: STATUS, markers } } : undefined
   const marked = (r: Request): OpResult | undefined =>
-    r.op === 'send_as_me' ? { ok: true, data: { status: 'queued_draft', platform: 'slack', draftId: 'd_1', tier: 'draft', why: 'tier draft', marker: MARKER } } : undefined
+    r.op === 'send_as_me' ? { ok: true, data: { status: 'posted', platform: 'slack', ref: MSG2, tier: 'auto', why: 'posted', marker: MARKER } } : undefined
   const listeners = (w: ReturnType<typeof world>) => w.spawns.filter(sp => sp.argv.includes('--role'))
 
   const OTHER_MARKER: ReplyMarkerStatus = {
     id: MARKER, sessionId: 'sess-0009', sessionLabel: 'web (main)', conversation: '#deploys', thread: `slack:${T}/C0456EFGH/1700000100.000100`,
-    note: 'deploy notes sent, waiting for the OK', createdAt: 0, expiresAt: 1_000_000 + 3 * 3_600_000, listening: false, hintOnly: false,
+    note: 'deploy notes sent, waiting for the OK', createdAt: 0, expiresAt: 1_000_000 + 3 * 3_600_000, listening: false,
   }
   const OWN_MARKER: ReplyMarkerStatus = {
     id: 'm_BYCK3J9Q2X7ZP4MVB6NA5R8T2W', sessionId: SESSION, sessionLabel: 'repo (main)', conversation: 'DM with Alex', fromUser: 'U0789XYZ',
-    note: 'asked Alex about Thursday', createdAt: 0, expiresAt: 1_000_000 + 72 * 3_600_000, listening: true, hintOnly: false,
+    note: 'asked Alex about Thursday', createdAt: 0, expiresAt: 1_000_000 + 72 * 3_600_000, listening: true,
   }
   const WAITING_STATUS: RouterStatus = { ...STATUS, replyMarkers: [OTHER_MARKER, OWN_MARKER], heldForOwners: 1 }
 
@@ -2165,7 +1885,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
   test('the tools: thirteen, with await_reply, list_markers and clear_marker; no tool clears as the person', () => {
     expect(TOOLS.map(t => t.name)).toEqual([
       'list_conversations', 'get_messages', 'get_message', 'send_as_me', 'await_reply', 'list_markers', 'clear_marker',
-      'skip_message', 'defer_message', 'notify_person', 'list_drafts', 'list_sessions', 'tsukumo_status',
+      'skip_message', 'defer_message', 'notify_person', 'list_sessions', 'tsukumo_status',
     ])
     expect(buildOp('dismiss_marker', { id: MARKER }).ok).toBe(false)
     expect(buildOp('ack_reply', { deliveryId: REPLY, state: 'started' }).ok).toBe(false)
@@ -2226,8 +1946,8 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     const text = resultText('status', { ok: true, data: { ...WAITING_STATUS, replyMarkers: [{ ...OTHER_MARKER, somethingNew: 'a later field' } as ReplyMarkerStatus, OWN_MARKER] } })
     for (const hidden of ['web (main)', 'repo (main)', '#deploys', 'DM with Alex', 'deploy notes sent', 'asked Alex', 'a later field']) expect(text).not.toContain(hidden)
     expect(JSON.parse(text).replyMarkers).toEqual([
-      { id: MARKER, sessionId: 'sess-0009', thread: OTHER_MARKER.thread, createdAt: 0, expiresAt: OTHER_MARKER.expiresAt, listening: false, hintOnly: false },
-      { id: OWN_MARKER.id, sessionId: SESSION, fromUser: 'U0789XYZ', createdAt: 0, expiresAt: OWN_MARKER.expiresAt, listening: true, hintOnly: false },
+      { id: MARKER, sessionId: 'sess-0009', thread: OTHER_MARKER.thread, createdAt: 0, expiresAt: OTHER_MARKER.expiresAt, listening: false },
+      { id: OWN_MARKER.id, sessionId: SESSION, fromUser: 'U0789XYZ', createdAt: 0, expiresAt: OWN_MARKER.expiresAt, listening: true },
     ])
     expect(JSON.parse(text).heldForOwners).toBe(1)
     // A router older than reply markers: nothing is added.
@@ -2243,7 +1963,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     expect(listenerEvent(replyEvent())).toEqual(replyEvent())
     expect(listenerEvent({ type: 'detached', why: 'no_markers' })).toEqual({ type: 'detached', why: 'no_markers' })
     expect(listenerEvent({ type: 'detached', why: 'front_desk' })).toEqual({ type: 'detached', why: 'front_desk' })
-    for (const ev of [JSON.parse(HELLO), wakeEvent(), { type: 'status', status: STATUS }, { type: 'draft', draft: DRAFT }, { type: 'detached', why: 'taken_over' }] as RouterToAssistant[]) {
+    for (const ev of [JSON.parse(HELLO), wakeEvent(), { type: 'status', status: STATUS }, { type: 'feed', msg: message(MSG, 'x') }, { type: 'detached', why: 'taken_over' }] as RouterToAssistant[]) {
       expect([ev.type, listenerEvent(ev)]).toEqual([ev.type, null])
     }
     for (const ev of [replyEvent(), hello, { type: 'detached', why: 'no_markers' }, { type: 'detached', why: 'front_desk' }] as RouterToListener[]) expect([ev.type, assistantEvent(ev)]).toEqual([ev.type, null])
@@ -2330,7 +2050,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
       answer: r => registered(0)(r) ?? (r.op === 'send_as_me' && 'canListen' in r ? { ok: false, error: 'invalid_request', detail: "(body): Unrecognized key(s) in object: 'canListen'" } : undefined),
     })
     await start($)
-    expect(JSON.parse(String((await $.tool.run(send as never)).result))).toMatchObject({ status: 'queued_draft' })
+    expect(JSON.parse(String((await $.tool.run(send as never)).result))).toMatchObject({ status: 'refused', why: expect.stringContaining('needs_person') })
     await $.tool.run(send as never)
     expect(w.ops('send_as_me').map(r => 'canListen' in r)).toEqual([true, false, false])
   })
@@ -3085,7 +2805,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     expect(await bandTexts($)).toEqual([])
     expect(expiresIn(0)).toBe('expiring')
     expect(expiresIn(47 * 3_600_000)).toBe('47 h left')
-    expect(markerPlace({ ...OTHER_MARKER, thread: undefined, hintOnly: true })).toBe('#deploys · hint only')
+    expect(markerPlace({ ...OTHER_MARKER, thread: undefined })).toBe('#deploys')
   })
 
   test('/tsukumo markers lists every session\'s reply markers as ids: no label, no conversation name, no note of another session', async ($, on) => {
@@ -3101,7 +2821,7 @@ describe('replies a session waits for (U21, 7.8, 8.4)', () => {
     expect(text).toContain('1 message is held for these sessions.')
     for (const hidden of ['web (main)', 'repo (main)', '#deploys', 'DM with Alex', 'deploy notes sent']) expect(text).not.toContain(hidden)
     expect(markersText([], SESSION, 0)).toBe('No session is waiting for a reply.')
-    expect(markersText([{ ...OTHER_MARKER, thread: undefined, hintOnly: true }], SESSION, 0)).toContain('a whole DM')
+    expect(markersText([{ ...OTHER_MARKER, thread: undefined }], SESSION, 0)).toContain('a whole DM')
     expect(USAGE).toContain('/tsukumo markers clear <id>')
     expect(ARGUMENT_HINT).toContain('markers')
   })

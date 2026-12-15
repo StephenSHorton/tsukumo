@@ -89,7 +89,7 @@ async function drawWake($: EngineInterface, e: RenderInput<'UserMessage'>, next:
   )
 }
 
-/** A Tsukumo tool call as one line (and a draft's words under it); ctrl+o shows the call as it was. */
+/** A Tsukumo tool call as one line (and a post's words under it); ctrl+o shows the call as it was. */
 async function drawTool($: EngineInterface, e: RenderInput<'ToolUse'>, next: (e: RenderInput<'ToolUse'>) => Promise<RenderElement>): Promise<RenderElement> {
   if (e.props.isExpanded) return next(e)
   const done = !e.props.isRunning

@@ -1,8 +1,8 @@
 // The speak-for-me gate's decision for one send_as_me (design v2, section
 // 15.6). Pure: the router gathers every fact into GateInput first. Rows are
-// checked in order and the first match wins. Where the adapter can draft
-// (Slack) the Slack column applies; where it cannot (Discord) nothing is held:
-// a send is posted, or refused (U17).
+// checked in order and the first match wins. Nothing is held anywhere (U22):
+// a send is posted or refused. Where sends go out from the person's own
+// account (Slack) the Slack column applies; on Discord the bot posts (U17).
 
 import { conversationOf, parseRef, workspaceOf } from './refs.ts'
 import type { GateDecision, GateInput, Settings, Tier } from './types.ts'
@@ -76,10 +76,14 @@ function escalation(req: GateInput['req']): string | null {
   return null
 }
 
+/** U22: what only the person may send, on Slack (15.5). */
+const needsPerson = (detail: string): GateDecision => ({ result: 'refused', why: 'needs_person', detail })
+
 /**
- * Rows 1-11 of 15.6. One draft per destination is Slack's rule, not the gate's
- * (U12). Without `canDraft` (Discord) rows 4, 4a and 6-10 post, and row 5a
- * refuses a send at tier notify or ignore.
+ * Rows 1-11 of 15.6. Nothing is held (U22): on Slack (`speaksAsPerson`) a
+ * send posts in a turn the person typed or in an auto wake's own scope, and
+ * anything else is `needs_person`. Without it (Discord) rows 4, 4a and 6-10
+ * post, and row 5a refuses a send at tier notify or ignore (U17).
  */
 export function decide(input: GateInput, settings: GateSettings = SETTING_DEFAULTS): GateDecision {
   const { origin, req, wake } = input
@@ -96,41 +100,41 @@ export function decide(input: GateInput, settings: GateSettings = SETTING_DEFAUL
   if (input.sourceDeleted) return { result: 'refused', why: 'deleted' }
   if (input.personRepliedAfter && origin.kind !== 'person') return { result: 'refused', why: 'person_replied' }
 
-  if (!input.canDraft) {
+  if (!input.speaksAsPerson) {
     // 5, then 5a; everything else posts as the bot (U17).
     if (origin.kind === 'person') return { result: 'posted' }
     if (noReplyTier(input) !== null) return { result: 'refused', why: 'no_reply_tier' }
     return { result: 'posted' }
   }
 
-  // 4
-  if (req.needsApproval) return { result: 'queued_draft', why: `needs approval: ${req.reason ?? 'no reason given'}` }
-
-  // 4a (Q14 strict)
+  // 4a (Q14 strict): an item appended as context was not asked about by the person, whatever the origin.
   const appended = input.appendedItemTier
-  if (settings.appendedKeepsTier && appended !== null && appended !== 'auto') {
-    return { result: 'queued_draft', why: `tier ${appended}: appended item` }
-  }
+  if (settings.appendedKeepsTier && appended !== null && appended !== 'auto') return needsPerson(`tier ${appended}: appended item`)
 
-  // 5, 6
+  // 5: the person typed this turn and is present, so needs_approval posts too (U22).
   if (origin.kind === 'person') return { result: 'posted' }
-  if (origin.kind === 'other') return { result: 'queued_draft', why: 'turn not started by a wake or the person' }
+
+  // 4
+  if (req.needsApproval) return needsPerson(`needs approval: ${req.reason ?? 'no reason given'}`)
+
+  // 6
+  if (origin.kind === 'other') return needsPerson('turn not started by a wake or the person')
 
   // 7
   if (wake === null || wake.id !== origin.wakeId || wake.state !== 'started' || wake.downgraded || wake.sessionId !== input.sessionId) {
-    return { result: 'queued_draft', why: 'the wake for this turn is no longer active for this session' }
+    return needsPerson('the wake for this turn is no longer active for this session')
   }
 
   // 8
-  if (!inWakeScope(req, wake)) return { result: 'queued_draft', why: "needs approval: not the wake's conversation or thread" }
+  if (!inWakeScope(req, wake)) return needsPerson("needs approval: not the wake's conversation or thread")
 
   // 9
   const tier = input.resolvedTier !== 'auto' ? input.resolvedTier : wake.tier
-  if (tier !== 'auto') return { result: 'queued_draft', why: `tier ${tier} for ${req.conversation.name}` }
+  if (tier !== 'auto') return needsPerson(`tier ${tier} for ${req.conversation.name}`)
 
   // 10
   const esc = escalation(req)
-  if (esc !== null) return { result: 'queued_draft', why: `needs approval: ${esc}` }
+  if (esc !== null) return needsPerson(`needs approval: ${esc}`)
 
   // 11
   return { result: 'posted' }

@@ -24,7 +24,7 @@ beforeEach(() => {
   inbox = new Inbox(repo, () => clock.t)
   detached = new Map()
   repo.inbox.insert({
-    ref: R1, conversation: CONV, thread: null, reason: 'dm', tier: 'draft', state: 'queued', wakeId: null,
+    ref: R1, conversation: CONV, thread: null, reason: 'dm', tier: 'notify', state: 'queued', wakeId: null,
     deferUntil: null, note: null, overdueNotified: false, createdAt: T0,
   })
 })

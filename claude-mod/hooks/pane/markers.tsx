@@ -22,7 +22,7 @@ export function expiresIn(ms: number): string {
 
 /** Where it waits: the conversation, then the thread or the sender when one is set. */
 export function markerPlace(m: ReplyMarkerStatus): string {
-  const parts = [oneLine(m.conversation, 30), m.thread ? 'thread' : '', m.fromUser ? `from ${oneLine(m.fromUser, 24)}` : '', m.hintOnly ? 'hint only' : '']
+  const parts = [oneLine(m.conversation, 30), m.thread ? 'thread' : '', m.fromUser ? `from ${oneLine(m.fromUser, 24)}` : '']
   return parts.filter(Boolean).join(' · ')
 }
 

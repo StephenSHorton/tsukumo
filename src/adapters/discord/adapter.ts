@@ -1,5 +1,5 @@
 // One Discord facade per guild plus `@me` (design 6.3), all on one hub. Posts
-// go out as the bot: never a draft, never a role or @everyone ping, a nonce only
+// go out as the bot: never held, never a role or @everyone ping, a nonce only
 // from the core's dedupeKey; edits and reaction removals touch only our own.
 
 import { open, type FileHandle } from 'node:fs/promises'

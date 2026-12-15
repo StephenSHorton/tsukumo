@@ -1,9 +1,8 @@
 // The Slack adapter (6.2): one per workspace, user token + Socket Mode, no bot.
 
-import { AuthRevoked, Invalid, NotInConversation, RateLimited, TransientBeforeSend } from '../adapter.ts'
-import type { Adapter, AdapterContext, Changed, DraftPlacement, DraftRequest, PostRequest } from '../adapter.ts'
+import { Invalid, RateLimited, TransientBeforeSend } from '../adapter.ts'
+import type { Adapter, AdapterContext, Changed, PostRequest } from '../adapter.ts'
 import { compareMessageIds, formatRef, isValidId, parseRef } from '../../core/refs.ts'
-import { slackTeamUrl } from '../../core/slack-links.ts'
 import type { Account, ChatMessage, Conversation, ConversationKind } from '../../core/types.ts'
 import { POST_METADATA_TYPE, changedSinceRaw, conversationsRaw, findOwnPostTs, historyRaw, repliesRaw } from './catchup.ts'
 import { Directory, type ConversationInfo } from './directory.ts'
@@ -13,7 +12,6 @@ import { authorIdOf, kindFromEvent, messageEvent, messageRef, msToTs, planEvent,
 import type { RawEvent, RawMessage } from './normalize.ts'
 import { realClock } from './rate.ts'
 import type { Clock } from './rate.ts'
-import { toRichText } from './richtext.ts'
 import { SocketModeClient, realScheduler } from './socket.ts'
 import type { Scheduler, SocketFactory } from './socket.ts'
 import { SlackApiError, SlackWeb } from './web.ts'
@@ -23,8 +21,6 @@ const SLACK_MAX_POST_CHARS = 3500
 const WRITE_TRIES = 3
 /** The core speaks emoji; Slack wants reaction names. 👀 is the only one Tsukumo adds (Q2). */
 const REACTION_NAMES: Readonly<Record<string, string>> = { '👀': 'eyes' }
-/** drafts.create's answer when that message box already holds a draft (U11). */
-const DRAFT_EXISTS = 'attached_draft_exists'
 
 export interface SlackAdapterOptions {
   /** `xapp-`, scope connections:write: only for apps.connections.open. */
@@ -92,14 +88,12 @@ export class SlackAdapter implements Adapter {
     const selfDmChannel = await openSelfDm(this.web, this.o.userToken, selfUserId)
     this.directory.selfDm = selfDmChannel
     const workspace = `slack:${teamId}`
-    const teamUrl = slackTeamUrl(auth.url)
     const account: Account = {
       platform: 'slack',
       workspace,
       workspaceName: String(auth.team ?? teamId),
       selfUserId,
       selfDm: formatRef({ kind: 'conversation', platform: 'slack', workspaceId: teamId, conversationId: selfDmChannel }),
-      ...(teamUrl !== undefined && { teamUrl }),
     }
     const socket = new SocketModeClient({
       openUrl: async () => String((await this.web.call('apps.connections.open', this.o.appToken)).url),
@@ -181,40 +175,6 @@ export class SlackAdapter implements Adapter {
     } catch (err) {
       if (err instanceof SlackApiError && (err.slackError === 'already_reacted' || err.slackError === 'no_reaction')) return false
       throw err
-    }
-  }
-
-  /**
-   * U11: the draft goes into the person's own message box (drafts.create, an
-   * undocumented client method that takes the user token). The destination
-   * is the core's: `req.thread` or the top level, never re-derived. Create only: Slack refuses update, delete, info and list for this
-   * token, so a placed draft is the person's from here on.
-   */
-  async placeDraft(req: DraftRequest): Promise<DraftPlacement> {
-    try {
-      const channel = this.channelOf(req.conversation)
-      const threadTs = req.thread === undefined ? undefined : this.messageIn(channel, req.thread)
-      const res = await this.writeRetrying(() => this.web.call('drafts.create', this.o.userToken, {
-        blocks: toRichText(req.text),
-        destinations: [threadTs === undefined ? { channel_id: channel } : { channel_id: channel, thread_ts: threadTs }],
-        client_msg_id: req.clientMsgId,
-        file_ids: [],
-        is_from_composer: false,
-      }))
-      const draft = (res.draft ?? {}) as { id?: unknown; last_updated_ts?: unknown; date_created?: unknown }
-      if (typeof draft.id !== 'string' || draft.id === '') return { ok: false, why: 'refused', detail: 'drafts.create returned no draft id' }
-      const at = typeof draft.last_updated_ts === 'string' ? tsToMs(draft.last_updated_ts)
-        : typeof draft.date_created === 'number' ? draft.date_created * 1000 : this.clock.now()
-      return { ok: true, draftId: draft.id, at }
-    } catch (err) {
-      if (err instanceof SlackApiError && err.slackError === DRAFT_EXISTS) return { ok: false, why: 'draft_exists' }
-      const detail = err instanceof Error ? err.message : String(err)
-      // Rate limited or refused before sending: surely not placed.
-      if (err instanceof RateLimited || err instanceof TransientBeforeSend) return { ok: false, why: 'transient', detail, unclear: false }
-      // Everything else of these is for good: an unknown method or token type, auth, the channel, a malformed request.
-      const permanent = err instanceof SlackApiError || err instanceof AuthRevoked || err instanceof NotInConversation || err instanceof Invalid
-      if (permanent) return { ok: false, why: 'refused', detail }
-      return { ok: false, why: 'transient', detail, unclear: true }
     }
   }
 

@@ -21,8 +21,7 @@ export const TEXT_CAPS = {
 } as const
 
 const platform = z.enum(['slack', 'discord'])
-const tier = z.enum(['auto', 'draft', 'notify', 'ignore'])
-const draftState = z.enum(['pending', 'placed', 'withdrawn', 'failed'])
+const tier = z.enum(['auto', 'notify', 'ignore'])
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, 'invalid id')
 const short = z.string().max(TEXT_CAPS.short)
 const note = z.string().max(TEXT_CAPS.note)
@@ -68,7 +67,6 @@ const settingValue: { [K in SettingKey]: z.ZodType<unknown> } = {
   'wake.groupDm': z.boolean(),
   'slack.workingReaction': z.enum(['auto-only', 'always', 'never']),
   catchupHours: z.number().int().min(1).max(24 * 30),
-  draftStaleHours: z.number().int().min(1).max(24 * 365),
   'wake.bots': z.boolean(),
   notifyToSelfDm: z.boolean(),
   sdkPostsAsPerson: z.boolean(),
@@ -110,9 +108,6 @@ export const OP_SCHEMAS: OpSchemas = {
   skip: op('skip', { ref: ref('message'), note: note.optional() }),
   defer: op('defer', { ref: ref('message'), minutes: z.number().int().min(1).max(720), note: note.optional() }),
   notify_person: op('notify_person', { ref: ref('message'), summary: note.min(1) }),
-  list_drafts: op('list_drafts', { state: draftState.optional() }),
-  dismiss_draft: op('dismiss_draft', { id: z.string().min(1).max(TEXT_CAPS.short) }),
-  clear_draft_notice: op('clear_draft_notice', { id: z.string().min(1).max(TEXT_CAPS.short) }),
   designate_assistant: op('designate_assistant', { takeOver: z.boolean().optional() }),
   release_assistant: op('release_assistant', {}),
   set_paused: op('set_paused', { paused: z.boolean() }),

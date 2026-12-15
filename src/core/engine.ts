@@ -1,5 +1,5 @@
 // The Engine (design v2, section 5.3): wires classify, policy, the gate, the
-// inbox, drafts and catch-up to the store and the adapters. Events run one at
+// inbox and catch-up to the store and the adapters. Events run one at
 // a time on a queue; posts run under a per-conversation mutex (6.1) so an echo
 // of our own post is always labelled `agent`, and one message gets one answer
 // (7.4).
@@ -13,18 +13,17 @@ import {
   type OpResultMap, type RouterStatus, type RouterToAssistant, type RouterToListener, type SendResult, type TurnOrigin, type WakeItem,
   type WithdrawnWhy,
 } from '../ipc/protocol.ts'
-import type { DraftRow, InboxRow, ReplyDeliveryRow, ReplyMarkerRow, Repo, SessionRow, WakeRow } from '../store/repo-api.ts'
-import { CATCHUP_READ_LIMIT, messageIdAt, oweRead, readAfter, runCatchup, runJoinRead, markBeforeConnect, type CatchupIO } from './catchup.ts'
+import type { InboxRow, ReplyDeliveryRow, ReplyMarkerRow, Repo, SessionRow, StoredMessage, WakeRow } from '../store/repo-api.ts'
+import { oweRead, runCatchup, runJoinRead, markBeforeConnect, type CatchupIO } from './catchup.ts'
 import { classify } from './classify.ts'
-import { chatMessageOf, DraftDesk, isStale } from './drafts.ts'
 import { decide, noReplyTier } from './gate.ts'
 import { Inbox, OPEN_STATES, randomBase32, UNRESOLVED_STATES } from './inbox.ts'
 import { type DetachGrace, nextDueAt, runDueTimers, TIMER_MS } from './inbox-timers.ts'
 import { BUILTIN_DEFAULT_TIER, resolveTier, senderRuleMatches } from './policy.ts'
-import { compareMessageIds, compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
+import { compareMessageRefs, conversationOf, parseRef, workspaceOf } from './refs.ts'
 import { ReplyDesk, type ReplyEvent } from './reply-deliveries.ts'
 import {
-  applyDeferred, checkAwait, derivedLabel, endDraft, expiryOf, liveReplyMarkers, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS,
+  checkAwait, derivedLabel, expiryOf, liveReplyMarkers, matchReplyMarkers, placeOfSend, putReplyMarker, REPLY_MARKER_LIMITS,
   toMarkerStatus, toMarkerView,
   type MarkerMatches,
 } from './reply-markers.ts'
@@ -175,7 +174,6 @@ class CoreEngineImpl implements CoreEngine {
   private readonly version: string
   private readonly home: string
   private readonly inbox: Inbox
-  private readonly desk: DraftDesk
   /** Deliveries to owner sessions and their listener streams (7.8). */
   private readonly replies: ReplyDesk
 
@@ -187,10 +185,6 @@ class CoreEngineImpl implements CoreEngine {
   private snapshots = new Map<string, Map<string, string>>()
   private readonly accountState = new Map<string, AccountState>()
   private readonly downSnapshots = new Map<string, Map<string, string>>()
-  /** Catch-ups running per workspace (start-up and gaps can overlap); drafts placed meanwhile check their destination (15.5). */
-  private readonly catchingUp = new Map<string, number>()
-  /** Workspaces whose start-up lookup of `unknown` posts is done: drafts are placed only there (15.5 Not ready). */
-  private readonly recovered = new Set<string>()
   /** Conversations whose typing loop this engine started (6.3 Working indicator). */
   private readonly typingIn = new Set<string>()
   /** Items whose 👀 removal is under way, so two closes send one removal. */
@@ -241,24 +235,6 @@ class CoreEngineImpl implements CoreEngine {
     this.stopSignal = new Promise((r) => (this.signalStop = r))
     // Not pumped inside the move: its caller may still be moving the items around it.
     this.inbox = new Inbox(this.repo, this.now, () => this.track(Promise.resolve().then(() => this.pump())))
-    this.desk = new DraftDesk({
-      repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
-      adapterFor: (ref) => this.adapterFor(ref),
-      ready: (workspace) => !this.stopped && this.accountState.get(workspace)?.state === 'up' && this.recovered.has(workspace),
-      caughtUp: (workspace) => !this.downSnapshots.has(workspace) && !this.catchingUp.has(workspace),
-      checkDestination: (d) => this.checkDestination(d),
-      heardMeanwhile: (conversation) => this.heardMeanwhile(conversation),
-      conversation: (ref) => this.conversationRow(ref),
-      withLock: (conversation, fn) => this.withLock(conversation, fn),
-      emit: (e) => this.emit(e),
-      // A placement may set the next retry: the timer follows it.
-      track: (p) => this.track(p.finally(() => this.scheduleTimers())),
-      clearWorking: (ref) => this.clearWorking(ref),
-      warn: (text) => this.warn(text),
-      unwarn: (text) => void this.warnings.delete(text),
-      placed: (draftId) => void applyDeferred(this.repo, this.now(), draftId),
-      gone: (draftId) => this.removeMarkers(endDraft(this.repo, this.now(), draftId)),
-    })
     this.replies = new ReplyDesk({
       repo: this.repo, inbox: this.inbox, now: this.now, log: this.log,
       held: () => this.stopped || this.paused(),
@@ -330,37 +306,12 @@ class CoreEngineImpl implements CoreEngine {
     const prev = this.repo.accounts.get(account.workspace)
     this.repo.accounts.upsert({ ...account, connectedAt: this.now(), lastEventAt: prev?.lastEventAt ?? null })
     const snapshot = this.snapshots.get(account.workspace) ?? this.repo.conversations.snapshotWatermarks(account.workspace)
-    // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5). Drafts go out
-    // beside it, each after a check of its own destination (15.5), once no post of ours is unclear.
-    const ws = account.workspace
-    this.track(this.caughtUpThen(ws, this.recoverUnknownPosts(adapter)
+    // Not awaited: the router is ready once adapters are up; catch-up runs behind (7.5), once no post of ours is unclear.
+    this.track(this.recoverUnknownPosts(adapter)
       .catch((err: unknown) => this.log('warn', 'lookup of unclear posts failed', { err }))
-      .then(() => {
-        // Catch-up takes the conversations it must read before any draft check can withdraw one (7.5 step 3).
-        const catchUp = this.catchUp(adapter, snapshot)
-        this.recovered.add(ws)
-        this.desk.deliverQueued(ws)
-        this.scheduleTimers()
-        return catchUp
-      })))
+      .then(() => this.catchUp(adapter, snapshot)))
     // Items of this workspace that waited for its adapter can go out now.
     this.pump()
-  }
-
-  /**
-   * Marks `workspace` not caught up while `catchUp` runs, so drafts placed
-   * meanwhile check their destination first; then places what still waits
-   * (15.5). Counted at once, so a timer firing before the first read checks too.
-   */
-  private caughtUpThen(workspace: string, catchUp: Promise<void>): Promise<void> {
-    this.catchingUp.set(workspace, (this.catchingUp.get(workspace) ?? 0) + 1)
-    return catchUp.finally(() => {
-      const left = (this.catchingUp.get(workspace) ?? 1) - 1
-      if (left > 0) this.catchingUp.set(workspace, left)
-      else this.catchingUp.delete(workspace)
-      if (left <= 0) this.desk.deliverQueued(workspace)
-      this.scheduleTimers()
-    })
   }
 
   /** Failed adapter starts whose backoff is over. */
@@ -457,7 +408,7 @@ class CoreEngineImpl implements CoreEngine {
       case 'gap': {
         const snapshot = this.downSnapshots.get(ev.workspace) ?? this.repo.conversations.snapshotWatermarks(ev.workspace)
         this.downSnapshots.delete(ev.workspace)
-        this.track(this.caughtUpThen(ev.workspace, this.catchUp(adapter, snapshot)))
+        this.track(this.catchUp(adapter, snapshot))
         return
       }
       case 'joined':
@@ -628,7 +579,7 @@ class CoreEngineImpl implements CoreEngine {
 
   /**
    * The matches as they stand now: a reply marker cleared, moved or expired while the message's name was resolved
-   * gets no delivery. One a waiting draft took over meanwhile has not expired (7.8 row d).
+   * gets no delivery.
    */
   private stillWaiting(matches: MarkerMatches): MarkerMatches {
     const live = liveReplyMarkers(this.repo, this.now())
@@ -640,63 +591,11 @@ class CoreEngineImpl implements CoreEngine {
       platform: conversation.platform, workspace: conversation.workspace, conversation: conversation.ref,
       kind: conversation.kind, ...(senderId !== undefined && { senderId }),
     })
-    return r?.tier ?? 'draft'
+    return r?.tier ?? BUILTIN_DEFAULT_TIER[conversation.platform]
   }
 
-  /**
-   * 15.5 Not caught up: the draft's own destination, read now, from the
-   * earlier of its conversation's watermark and its creation; the person's
-   * posts there go through 15.7. Not stored: catch-up stores them, so the
-   * watermark never passes a span it has not read. The caller holds the mutex,
-   * so our own posts there are recorded and live self events wait.
-   */
-  private async checkDestination(d: DraftRow): Promise<boolean> {
-    const adapter = this.adapterFor(d.conversation)
-    if (!adapter) return false
-    if (this.unclearIn(d.conversation)) return false
-    const created = messageIdAt(adapter.platform, d.createdAt)
-    const mark = this.repo.conversations.get(d.conversation)?.watermark ?? null
-    const oldest = mark !== null && compareMessageIds(adapter.platform, mark, created) < 0 ? mark : created
-    const limit = CATCHUP_READ_LIMIT
-    let found: ChatMessage[]
-    try {
-      found = await readAfter((from) => (d.thread !== null
-        ? adapter.replies(d.thread, { oldest: from, limit })
-        : adapter.history(d.conversation, { oldest: from, limit })), oldest)
-    } catch (err) {
-      this.log('warn', 'draft destination check failed; the draft waits for its retry', { draft: d.id, err })
-      return false
-    }
-    const posts = found
-      .filter((m) => m.fromSelf && m.conversation === d.conversation && m.conversationKind !== 'self_dm' && this.repo.agentPosts.byRef(m.ref) === null)
-      .sort((a, b) => a.at - b.at || compareMessageRefs(a.ref, b.ref))
-    for (const m of posts) this.personPosted(m)
-    return true
-  }
-
-  /**
-   * 15.5: self messages parked behind the caller's mutex that are not ours
-   * are the person's, heard while a placement attempt ran; they go through
-   * 15.7 now (and again, unchanged, once released). Skipped while a post of
-   * ours there is unclear, as in checkDestination.
-   */
-  private heardMeanwhile(conversation: string): void {
-    const parked = this.parked.get(conversation) ?? []
-    if (parked.length === 0 || this.unclearIn(conversation)) return
-    for (const { ev } of parked) {
-      if (ev.type !== 'message' || !ev.msg.fromSelf || ev.msg.conversationKind === 'self_dm') continue
-      if (this.repo.agentPosts.byRef(ev.msg.ref) === null) this.personPosted(ev.msg)
-    }
-  }
-
-  /** A post of ours in `conversation` whose outcome is not known yet (7.4). */
-  private unclearIn(conversation: string): boolean {
-    return this.repo.agentPosts.listByState('unknown').concat(this.repo.agentPosts.listByState('posting')).some((p) => p.conversation === conversation)
-  }
-
-  /** 15.7: the person posted. It answers items in its scope, and withdraws (or retries, if blocked) a draft of ours not placed there yet. */
+  /** 15.7: the person posted. It answers items in its scope. */
   private personPosted(msg: ChatMessage): void {
-    this.desk.personPosted(msg)
     let scope: string | null
     if (inThread(msg)) scope = msg.thread!
     else if (msg.conversationKind === 'dm' || msg.conversationKind === 'group_dm') scope = null
@@ -720,7 +619,6 @@ class CoreEngineImpl implements CoreEngine {
     const moved = this.inbox.move(ref, UNRESOLVED_STATES, 'withdrawn')
     if (moved) this.rowClosed(moved.before, null, 'deleted')
     if (moved) this.track(this.clearWorking(ref))
-    this.desk.sourceDeleted(ref)
   }
 
   // --------------------------------------------------------------- reactions
@@ -881,9 +779,9 @@ class CoreEngineImpl implements CoreEngine {
     if (promptItems.length === 0) return null
     const tier = first.tier
     const prompt = buildWakePrompt({ wakeId, account: adapter.account, conversation, tier, items: promptItems, context })
-    const wakeItems: WakeItem[] = promptItems.map(({ msg, reason, tier: t, postedBy, awaitedBy, awaitedNote, awaitedMaybe }) => ({
+    const wakeItems: WakeItem[] = promptItems.map(({ msg, reason, tier: t, postedBy, awaitedBy, awaitedNote }) => ({
       msg, reason, tier: t, ...(postedBy !== undefined && { postedBy }),
-      ...(awaitedBy !== undefined && { awaitedBy, awaitedNote }), ...(awaitedMaybe && { awaitedMaybe }),
+      ...(awaitedBy !== undefined && { awaitedBy, awaitedNote }),
     }))
     return { type: 'wake', wakeId, conversation, tier, items: wakeItems, prompt }
   }
@@ -995,7 +893,6 @@ class CoreEngineImpl implements CoreEngine {
       this.emit({ type: 'warning', text: `${this.stranded} messages were being handled when the assistant stopped` })
       this.stranded = 0
     }
-    for (const d of this.repo.drafts.list('pending')) this.emit({ type: 'draft', draft: this.desk.view(d) })
     // R17: the router's leftover 👀 and typing go on re-attach.
     for (const r of this.repo.ourReactions.listAddedBefore(Number.MAX_SAFE_INTEGER)) this.track(this.clearWorking(r.target))
     for (const conversation of this.typingIn) this.stopTyping(conversation)
@@ -1078,7 +975,6 @@ class CoreEngineImpl implements CoreEngine {
 
   runTimers(): void {
     this.retryFailedStarts()
-    this.desk.retryDue(this.now())
     for (const [conversation, at] of this.membershipRetry) if (at <= this.now()) this.membershipRetry.delete(conversation)
     const r = runDueTimers(this.repo, this.inbox, this.now(), this.detached)
     this.stranded += r.stranded.length
@@ -1097,7 +993,7 @@ class CoreEngineImpl implements CoreEngine {
     this.cancelTimer = null
     if (this.stopped) return
     const retries = [...this.failedStarts.values()].flatMap((f) => (f.retryAt === null ? [] : [f.retryAt]))
-    const due = [nextDueAt(this.repo, this.detached), this.desk.nextRetryAt(), this.replies.nextDueAt(), ...retries, ...this.membershipRetry.values()]
+    const due = [nextDueAt(this.repo, this.detached), this.replies.nextDueAt(), ...retries, ...this.membershipRetry.values()]
       .filter((t): t is number => t !== null)
     if (due.length === 0) return
     const at = Math.min(...due)
@@ -1227,7 +1123,7 @@ class CoreEngineImpl implements CoreEngine {
   /**
    * In a wake turn a reply with no reply_to answers the wake's newest message
    * still open (else its newest), so the sender rule (15.2), rules 2-3 and the
-   * item's answered/drafted state all key on a real message.
+   * item's answered state all key on a real message.
    */
   private wakeReplyTarget(wake: WakeRow | null, conversation: string): string | undefined {
     if (!wake || wake.conversation !== conversation) return undefined
@@ -1285,7 +1181,7 @@ class CoreEngineImpl implements CoreEngine {
       const id = newPostId()
       const reserved = this.repo.agentPosts.reserve({
         id, conversation: t.conversation, thread: t.thread, replyTo: firstId === null ? t.replyTo : null,
-        textHash: sha256(part), sessionId: meta.sessionId, draftId: null, allowDup: meta.allowDup,
+        textHash: sha256(part), sessionId: meta.sessionId, allowDup: meta.allowDup,
         partOf: firstId, startedAt: this.now(),
       }, SAME_TEXT_WINDOW_MS)
       if (!reserved.ok) {
@@ -1383,18 +1279,20 @@ class CoreEngineImpl implements CoreEngine {
     // The session waits from when it asked to send: a reply that comes while the send is on its way is newer than its reply marker.
     const asked = this.now()
     if (expiryOf(asked, { waitDays: req.waitDays }) === null) return fail('invalid_request', 'wait_days is 1 to 14')
+    // Before the target is known, the tier said is the platform's built-in default.
+    const unknownTier = BUILTIN_DEFAULT_TIER[req.platform]
     // 6.1 Files: before anything reaches the platform, nothing from Tsukumo's own home (its tokens, store, logs).
     const checked: SendableFile[] = []
     for (const path of req.files ?? []) {
       const c = sendableFile(path, this.home)
-      if (!c.ok) return result('refused', 'draft', `private_file: ${c.why}; nothing was posted`)
+      if (!c.ok) return result('refused', unknownTier, `private_file: ${c.why}; nothing was posted`)
       checked.push(c.file)
     }
     const adapter = this.adapterFor(req.conversation)
-    if (!adapter) return result('refused', 'draft', 'not_connected')
+    if (!adapter) return result('refused', unknownTier, 'not_connected')
     const found = await this.conversation(req.conversation, adapter)
-    if (!found) return result('refused', 'draft', 'invalid_ref')
-    // 6.2 Names: a draft is shown (pane, the tool's why) under this name.
+    if (!found) return result('refused', unknownTier, 'invalid_ref')
+    // 6.2 Names: the tool's why says this name.
     const conversation = await this.nameOnUse(adapter, found)
     const wakeRow = origin.kind === 'wake' ? this.repo.wakes.get(origin.wakeId) : null
     // In a delivery turn a missing reply_to is the delivery's message, as a wake turn's is its wake's (7.8).
@@ -1405,7 +1303,7 @@ class CoreEngineImpl implements CoreEngine {
     const tier = this.tierFor(conversation, source?.authorId || undefined)
     // 7.8 The delivery turn: chat text started it, so it answers its own delivery's message and closes no other inbox item.
     if (replyTo !== null && this.isAnothersItem(req.sessionId, replyTo)) {
-      return result('refused', tier, 'other_item: in a turn a delivered reply started, only that reply is answered; nothing was posted or drafted')
+      return result('refused', tier, 'other_item: in a turn a delivered reply started, only that reply is answered; nothing was posted')
     }
     const settings = this.repo.settings.all()
     const files = req.files ?? []
@@ -1421,7 +1319,7 @@ class CoreEngineImpl implements CoreEngine {
           ...(req.reason !== undefined && { reason: req.reason }),
         },
         accountUp: this.accountState.get(conversation.workspace)?.state === 'up',
-        canDraft: adapter.placeDraft !== undefined,
+        speaksAsPerson: adapter.platform === 'slack',
         isSelfDm: conversation.ref === adapter.account.selfDm,
         hasAgentReply: replyTo !== null && this.hasAgentReply(replyTo),
         personRepliedAfter: replyTo !== null && this.personRepliedAfter(conversation, thread, replyTo),
@@ -1439,49 +1337,30 @@ class CoreEngineImpl implements CoreEngine {
         const t = noReplyTier(input) ?? tier
         return result('refused', t, `no_reply_tier: tier ${t} for ${conversation.name}: no reply is sent here; use notify_person`)
       }
+      if (d.result === 'refused' && d.why === 'needs_person') return result('refused', tier, needsPersonWhy(d.detail, origin))
       if (d.result === 'refused') return result('refused', tier, d.why)
-      if (d.result === 'queued_draft') {
-        if (req.codexDirect) return result('refused', tier, `draft_required: ${d.why}. Nothing was posted or drafted.`)
-        // The draft goes exactly where the row says (15.5): with the replied-to message unreadable, that is unknown.
-        if (replyTo !== null && source === null && req.thread === undefined) {
-          return result('refused', tier, 'draft_not_placed: the message being answered could not be read, so the thread for the draft is unknown; nothing was placed or posted. Try again, or pass thread')
-        }
-        const open = replyTo !== null ? this.inbox.get(replyTo) : null
-        const created = this.desk.create({
-          platform: conversation.platform, conversation: conversation.ref, thread, replyTo, text: req.text, files,
-          why: d.why, origin, sessionId: req.sessionId,
-        })
-        if (open && open.state !== 'drafted' && this.inbox.get(open.ref)?.state === 'drafted') this.rowClosed(open, req.sessionId, 'answered')
-        const placed = (await this.desk.placeLocked(created.id)) ?? created
-        const r = draftOutcome(placed, d.why, conversation.name)
-        // 7.8 row d: made once the first placement attempt has not ended the draft, so a refused send touches no reply marker.
-        const stands = placed.state === 'placed' || placed.state === 'pending'
-        const marker = stands ? this.markSend(req, asked, conversation, thread, null, source, placed) : null
-        return result(r.status, tier, r.why, { draftId: placed.id, ...(marker && { marker: marker.id }) })
-      }
       const posted = await this.postLocked(adapter, { conversation: conversation.ref, thread, replyTo }, req.text, {
         sessionId: req.sessionId, codexDirect: req.codexDirect, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files: checked,
       })
       if (!posted.ok) return result('refused', tier, posted.why === 'post_failed' ? `post_failed: ${posted.detail}` : posted.why)
-      const marker = this.markSend(req, asked, conversation, thread, posted.refs[0]!, source, null)
+      const marker = this.markSend(req, asked, conversation, thread, posted.refs[0]!, source)
       if (replyTo !== null) this.answered(replyTo, req.sessionId)
-      return result('posted', tier, this.postedWhy(conversation, thread), { ref: posted.refs[0]!, ...(marker && { marker: marker.id }) })
+      return result('posted', tier, 'posted', { ref: posted.refs[0]!, ...(marker && { marker: marker.id }) })
     })
   }
 
   /**
-   * 7.8 rows a to e: the reply marker of a send that went out or became a
-   * draft, so replies come back to the session that sent it. It waits from
-   * `asked`, when the send was asked for. A draft not placed yet leaves a
-   * reply marker that stands as it is (row d). None for the front desk session (it
+   * 7.8 rows a to c: the reply marker of a send that went out, so replies come
+   * back to the session that sent it. It waits from `asked`, when the send was
+   * asked for. None for the front desk session (it
    * receives everything), a session that never registered, one whose mod did
    * not say it can listen (an older mod: nothing would take the delivery), one
    * at its limit, or, in a delivery turn, a send to another conversation
    * (chat text must not make a session wait somewhere else).
    */
   private markSend(
-    req: OpRequestOf<'send_as_me'>, asked: number, conversation: Conversation, thread: string | null, postedRef: string | null,
-    source: Source | null, draft: DraftRow | null,
+    req: OpRequestOf<'send_as_me'>, asked: number, conversation: Conversation, thread: string | null, postedRef: string,
+    source: Source | null,
   ): ReplyMarkerRow | null {
     const owner = this.repo.sessions.get(req.sessionId)
     if (!owner || owner.role === 'assistant' || req.canListen !== true) return null
@@ -1492,9 +1371,7 @@ class CoreEngineImpl implements CoreEngine {
     const place = placeOfSend({ platform: conversation.platform, conversation: conversation.ref, kind: conversation.kind, thread, postedRef, answered })
     const expiresAt = expiryOf(asked, { waitDays: req.waitDays })
     if (place === null || expiresAt === null) return null
-    return putReplyMarker(this.repo, asked, owner, place, {
-      note: req.text, source: draft === null ? 'post' : 'draft', expiresAt, draft: draft && { id: draft.id, waits: draft.state === 'pending' },
-    })
+    return putReplyMarker(this.repo, asked, owner, place, { note: req.text, source: 'post', expiresAt })
   }
 
   /** In a delivery turn of `sessionId`: `ref` is an inbox item still open that is not the message of that turn's delivery. */
@@ -1511,34 +1388,9 @@ class CoreEngineImpl implements CoreEngine {
     if (rows.length > 0) this.replies.markersGone(rows)
   }
 
-  /**
-   * A post can sit beside a draft of ours still in the person's message box
-   * there (U12: Tsukumo can't remove it), so the same words may go twice. Say
-   * so when a draft was placed at this destination within draftStaleHours and
-   * the person has not sent there since; Tsukumo can't see the box, so it is a
-   * "likely", never a certainty.
-   */
-  private postedWhy(conversation: Conversation, thread: string | null): string {
-    const since = this.now() - this.repo.settings.get('draftStaleHours') * 3_600_000
-    const lastPerson = this.repo.messages.list(conversation.ref, { thread, limit: SCOPE_SCAN })
-      .find((m) => m.authorKind === 'person')?.at ?? 0
-    const left = this.repo.drafts.list('placed').filter((d) => d.conversation === conversation.ref && d.thread === thread
-      && d.placedAt !== null && d.placedAt >= since && d.placedAt > lastPerson)
-    if (left.length === 0) return 'posted'
-    const ids = left.map((d) => d.id).join(', ')
-    return `posted; heads up: a draft of yours placed here earlier (${ids}) is likely still in the person's message box for ${conversation.name}, `
-      + 'and Tsukumo can\'t remove it. Tell them to delete it there, or the same words may go out twice. '
-      + 'Next time they say "send it" about a placed draft, tell them to press Send on it instead of posting a copy.'
-  }
-
-  /**
-   * 15.6 rule 2: a reply of ours to `ref` exists: a post not failed, or a draft
-   * placed (the person's now, U12) or still waiting to be placed. A second
-   * draft would land in their message box after they send the first.
-   */
+  /** 15.6 rule 2: a reply of ours to `ref` exists, a post not failed. */
   private hasAgentReply(ref: string): boolean {
     return this.repo.agentPosts.byReplyTo(ref).some((p) => p.state !== 'failed')
-      || this.repo.drafts.byReplyTo(ref).some((d) => d.state === 'placed' || d.state === 'pending')
   }
 
   /** A reply went out for `ref`, from session `by` when it was a send: the item is answered and our 👀 goes (15.6 effects). */
@@ -1623,19 +1475,6 @@ class CoreEngineImpl implements CoreEngine {
       case 'defer':
       case 'notify_person':
         return this.itemOp(req)
-      case 'list_drafts': {
-        const rows = this.repo.drafts.list(req.state)
-        const order = (d: DraftRow): number => (d.state === 'pending' ? 0 : 1)
-        return ok<'list_drafts'>([...rows].sort((a, b) => order(a) - order(b)).map((d) => this.desk.view(d)))
-      }
-      case 'dismiss_draft': {
-        const d = this.desk.get(req.id)
-        if (!d) return fail('unknown_draft')
-        const gone = this.desk.dismiss(req.id)
-        return gone ? ok<'dismiss_draft'>(this.desk.view(gone)) : fail('not_failed', d.state)
-      }
-      case 'clear_draft_notice':
-        return this.desk.clearNotice(req.id) ? ok<'clear_draft_notice'>({}) : fail('unknown_notice')
       case 'designate_assistant':
         return this.designate(req.sessionId, req.takeOver ?? false)
       case 'release_assistant': {
@@ -1747,8 +1586,7 @@ class CoreEngineImpl implements CoreEngine {
     })
     // 7.8 Sessions: what the old id waited for moves with it, whatever its role. The router checked its secret.
     if (req.previous && req.previous.sessionId !== req.sessionId) {
-      // Where both ids wait at one place the longer life stays: one a waiting draft holds up has that draft's (row d).
-      this.repo.replyMarkers.handOver(this.now())
+      // Where both ids wait at one place the longer life stays.
       this.repo.replyMarkers.reassign(req.previous.sessionId, req.sessionId)
       if (this.repo.replyDeliveries.reassign(req.previous.sessionId, req.sessionId) > 0) this.replies.moved(req.sessionId)
     }
@@ -1783,7 +1621,7 @@ class CoreEngineImpl implements CoreEngine {
     // Read again: the role may have moved while membership was asked.
     const owner = this.repo.sessions.get(req.sessionId)
     if (!owner || owner.role === 'assistant') return fail('front_desk')
-    const row = putReplyMarker(this.repo, this.now(), owner, place, { note: checked.note, source: 'await_reply', expiresAt: checked.expiresAt, draft: null })
+    const row = putReplyMarker(this.repo, this.now(), owner, place, { note: checked.note, source: 'await_reply', expiresAt: checked.expiresAt })
     if (!row) return fail('marker_limit', `this session already has ${REPLY_MARKER_LIMITS.perSession} live reply markers; clear one first`)
     return ok<'await_reply'>({ id: row.id, expiresAt: row.expiresAt })
   }
@@ -1902,7 +1740,7 @@ class CoreEngineImpl implements CoreEngine {
     const item = this.inbox.get(req.ref)
     if (!item) return fail('not_in_inbox')
     const moved =
-      // 8.5: once, at the platform's built-in default tier (Slack draft, Discord auto).
+      // 8.5: once, at the platform's built-in default tier (Slack notify, Discord auto).
       req.action === 'deliver' ? this.inbox.move(req.ref, ['ignored'], 'queued', { tier: deliverTier(req.ref) })
       : req.action === 'wake_again' ? this.inbox.move(req.ref, ['unanswered', 'skipped', 'notified'], 'queued')
       : this.inbox.move(req.ref, ['queued', 'delivered', 'appended', 'unanswered', 'deferred', 'notified'], 'skipped')
@@ -1991,8 +1829,6 @@ class CoreEngineImpl implements CoreEngine {
 
   private status(): RouterStatus {
     const now = this.now()
-    const staleHours = this.repo.settings.get('draftStaleHours')
-    const pending = this.repo.drafts.list('pending')
     return {
       version: this.version, pid: process.pid, startedAt: 0,
       accounts: [...this.adapters.values()].map((a) => {
@@ -2010,9 +1846,6 @@ class CoreEngineImpl implements CoreEngine {
       inbox: this.repo.inbox.countByState(),
       overdue: this.repo.inbox.listByState(['delivered', 'appended', 'unanswered']).filter((r) => now - r.updatedAt > HOUR_MS).length,
       beyondLookback: this.beyondLookback,
-      pendingDrafts: pending.length,
-      staleDrafts: pending.filter((d) => isStale(d.createdAt, now, staleHours)).length,
-      draftNotices: this.desk.notices(),
       warnings: [...this.warnings, ...this.notStartedWarnings(), ...[...this.catchupFailures].map(([ws, what]) => redact(`catch-up of ${ws}: ${what}`))],
       // 7.8 The person's view: the front desk's FYI is this list, drawn in the pane, never put in a model's context.
       replyMarkers: liveReplyMarkers(this.repo, now).slice(0, REPLY_MARKER_LIMITS.statusRows)
@@ -2086,21 +1919,26 @@ function eventWorkspace(ev: NormalizedEvent): string | null {
   }
 }
 
-/** What send_as_me says about a draft after its first placement attempt (15.6 effects). */
-function draftOutcome(d: DraftRow, why: string, where: string): { status: SendResult['status']; why: string } {
-  if (d.state === 'failed') {
-    return { status: 'refused', why: `draft_not_placed: the draft could not be placed (${d.deliveryError ?? 'unknown error'}); nothing was placed or posted` }
+/**
+ * 15.5: why a send was refused for the person (U22), in plain words. Only row
+ * 4a refuses in a turn the person typed: the item came in as context, unasked.
+ */
+function needsPersonWhy(detail: string, origin: TurnOrigin): string {
+  if (origin.kind === 'person') {
+    return `needs_person: ${detail}; nothing was posted. The message it answers came into this turn as context, so the person has not asked for this reply: tell them here what you would say. Once this turn is over they can ask for it in a turn they type.`
   }
-  if (d.state === 'withdrawn') return { status: 'refused', why: 'deleted' }
-  if (d.state === 'placed') {
-    return { status: 'queued_draft', why: `${why}; placed in the person's Slack message box for ${where}. It is theirs now: they send, edit or delete it in Slack, and Tsukumo can't change it or see it again` }
-  }
-  switch (d.delivery) {
-    case 'blocked_existing_draft':
-      return { status: 'queued_draft', why: `${why}; not placed yet: Slack says ${where} already has a draft in the person's message box (theirs, a half-typed message, or an earlier one). Slack keeps one draft per conversation and thread, so this one waits and goes in after they next send there (or on a retry)` }
-    default:
-      if (d.attempts === 0) return { status: 'queued_draft', why: `${why}; not placed yet: it goes into the person's Slack message box for ${where} once Slack is connected` }
-      return { status: 'queued_draft', why: `${why}; not placed yet: Slack did not take it (${d.deliveryError ?? 'no answer'}); retrying` }
+  return `needs_person: ${detail}; nothing was posted. Only the person sends this: tell them what you would have said with notify_person for the message it answers, and leave the reply to them.`
+}
+
+/** A stored row back as a ChatMessage. Mentions are not stored. */
+function chatMessageOf(s: StoredMessage, conversation: Conversation): ChatMessage {
+  return {
+    ref: s.ref, platform: conversation.platform, workspace: conversation.workspace, conversation: s.conversation,
+    conversationKind: conversation.kind, ...(s.thread !== null && { thread: s.thread }), isThreadRoot: s.thread === s.ref,
+    ...(s.replyTo !== null && { replyTo: s.replyTo }),
+    authorId: s.authorId, authorName: s.authorName, fromSelf: s.authorKind === 'person' || s.authorKind === 'agent',
+    isBot: s.authorKind === 'bot', text: s.text, mentions: [], files: s.files, at: s.at,
+    ...(s.editedAt !== null && { editedAt: s.editedAt }),
   }
 }
 

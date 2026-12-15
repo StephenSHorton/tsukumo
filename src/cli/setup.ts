@@ -332,7 +332,7 @@ export async function runSetup(deps: SetupDeps): Promise<SlackIdentity> {
   await stopForNewToken(deps, 'this workspace')
   sayAssistantFiles(io, installAssistant(tsukumoHome, checkout, name))
   sayNextSteps(io, tsukumoHome, checkout, platform,
-    '(or open a desktop Code tab in that folder). Drafts go into your own Slack message box for that conversation: send them from Slack.')
+    '(or open a desktop Code tab in that folder). It tells you about each message, and posts on Slack only what you ask for in a turn you type, or where you set auto.')
   return identity
 }
 

@@ -22,7 +22,7 @@ const LABELLING: readonly ReplyDeliveryState[] = ['expired', 'dropped', 'done']
 
 export type ReplyEvent = Extract<RouterToListener, { type: 'reply' }>
 /** The front desk's fallback label for one item (8.1). Session-written: untrusted. */
-export interface AwaitedLabel { awaitedBy: string; awaitedNote: string; awaitedMaybe?: true }
+export interface AwaitedLabel { awaitedBy: string; awaitedNote: string }
 
 export interface ReplyIO {
   repo: Repo
@@ -138,18 +138,18 @@ export class ReplyDesk {
 
   /**
    * The deliveries of a message just stored (7.8 Matching): one `waiting` row
-   * per owner session, and for each reply marker that only labels (expired,
-   * or a hint) a row made `expired` that is never sent. The caller's
+   * per owner session, and for each reply marker that only labels (expired)
+   * a row made `expired` that is never sent. The caller's
    * transaction holds the inbox row's insert.
    */
   open(ref: string, matches: MarkerMatches): void {
     const now = this.io.now()
-    const row = (m: ReplyMarkerRow, state: 'waiting' | 'expired', hintOnly: boolean): Omit<ReplyDeliveryRow, 'updatedAt'> => ({
-      id: newReplyId(), ref, sessionId: m.sessionId, markerId: m.id, sessionLabel: m.sessionLabel, note: m.note, hintOnly,
+    const row = (m: ReplyMarkerRow, state: 'waiting' | 'expired'): Omit<ReplyDeliveryRow, 'updatedAt'> => ({
+      id: newReplyId(), ref, sessionId: m.sessionId, markerId: m.id, sessionLabel: m.sessionLabel, note: m.note,
       state, turnId: null, turnOpen: false, createdAt: now, sentAt: null, startedAt: null,
     })
-    for (const m of matches.owners) this.io.repo.replyDeliveries.insert(row(m, 'waiting', false))
-    for (const m of matches.labels) this.io.repo.replyDeliveries.insert(row(m, 'expired', m.hintOnly))
+    for (const m of matches.owners) this.io.repo.replyDeliveries.insert(row(m, 'waiting'))
+    for (const m of matches.labels) this.io.repo.replyDeliveries.insert(row(m, 'expired'))
   }
 
   /** Inbox refs held back from the front desk: a delivery of them is live. */
@@ -172,13 +172,7 @@ export class ReplyDesk {
     const rows = this.io.repo.replyDeliveries.forRef(ref).filter((d) => LABELLING.includes(d.state))
       .sort((a, b) => a.createdAt - b.createdAt || a.sessionLabel.localeCompare(b.sessionLabel))
     if (rows.length === 0) return null
-    // A session that really waited here says more than one that may have.
-    const exact = rows.filter((d) => !d.hintOnly)
-    const use = exact.length > 0 ? exact : rows
-    return {
-      awaitedBy: [...new Set(use.map((d) => d.sessionLabel))].join(', '), awaitedNote: use[0]!.note,
-      ...(exact.length === 0 && { awaitedMaybe: true as const }),
-    }
+    return { awaitedBy: [...new Set(rows.map((d) => d.sessionLabel))].join(', '), awaitedNote: rows[0]!.note }
   }
 
   /**
@@ -267,7 +261,7 @@ export class ReplyDesk {
   }
 
   /**
-   * The inbox row of `ref` was answered, drafted, skipped, notified, deferred,
+   * The inbox row of `ref` was answered, skipped, notified, deferred,
    * dismissed or withdrawn. Its live deliveries end: `by`'s own started one is
    * `done`, every other `withdrawn`, and a stream that was sent one is told,
    * so a prompt not yet submitted is dropped. The turn of a started one stays

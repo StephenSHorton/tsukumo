@@ -26,6 +26,20 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+/** A database at schema `version`: the migrations up to it, as an older build left it. */
+function atVersion(version: number, file = ':memory:'): Database {
+  const old = new Database(file, { create: true, strict: true })
+  for (const m of MIGRATIONS.slice(0, version)) old.exec(m.sql)
+  old.query("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(String(version))
+  return old
+}
+
+/** Applies the migrations after `from` up to `to`, as builds of those versions did. */
+function migrateTo(old: Database, from: number, to: number): void {
+  for (const m of MIGRATIONS.slice(from, to)) old.exec(m.sql)
+  old.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(to))
+}
+
 const count = (table: string): number => db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n
 
 describe('openDb / migrate', () => {
@@ -33,8 +47,8 @@ describe('openDb / migrate', () => {
     expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
     const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
     expect(tables.map((t) => t.name)).toEqual([
-      'accounts', 'agent_posts', 'conversations', 'draft_notices', 'drafts', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
-      'reply_deliveries', 'reply_marker_refreshes', 'reply_markers', 'seen_events', 'sessions', 'settings', 'threads', 'wakes',
+      'accounts', 'agent_posts', 'conversations', 'inbox', 'messages', 'meta', 'our_reactions', 'policy',
+      'reply_deliveries', 'reply_markers', 'seen_events', 'sessions', 'settings', 'threads', 'wakes',
     ])
   })
 
@@ -69,9 +83,7 @@ describe('openDb / migrate', () => {
   })
 
   test('002 (U11): a v1 database keeps its drafts; pending ones are queued for placement, old states and deciders mapped', () => {
-    const v1 = new Database(':memory:')
-    v1.exec(MIGRATIONS[0]!.sql)
-    v1.query("INSERT INTO meta (key, value) VALUES ('schema_version', '1')").run()
+    const v1 = atVersion(1)
     const ins = v1.query(
       `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, edited, why, origin_json,
          session_id, self_dm_ref, decided_by, created_at, updated_at)
@@ -81,8 +93,7 @@ describe('openDb / migrate', () => {
     ins.run('d_discard0', CONV, 't', 'discarded', 0, `${CONV}/1700000000.000002`, 'pane')
     ins.run('d_deleted0', CONV, 't', 'withdrawn', 0, null, 'source_deleted')
     v1.query(`INSERT INTO settings (key, value_json, set_at) VALUES ('selfDm.replyReplaces', 'true', 1)`).run()
-    migrate(v1)
-    expect(schemaVersion(v1)).toBe(SCHEMA_VERSION)
+    migrateTo(v1, 1, 3)
     const rows = v1.query<Record<string, unknown>, []>('SELECT id, state, text, delivery, attempts, maybe_placed, decided_by FROM drafts ORDER BY id').all()
     // 003: no draft from before it has had a placement call.
     expect(rows).toEqual([
@@ -97,9 +108,7 @@ describe('openDb / migrate', () => {
   })
 
   test('004 (U12): a pending draft already placed becomes placed (final) and its drafted item answered; old sent / replaced too', () => {
-    const v3 = new Database(':memory:')
-    for (const m of MIGRATIONS.slice(0, 3)) v3.exec(m.sql)
-    v3.query("INSERT INTO meta (key, value) VALUES ('schema_version', '3')").run()
+    const v3 = atVersion(3)
     const ins = v3.query(
       `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, why, origin_json, session_id,
          delivery, slack_draft_id, placed_at, attempts, next_attempt_at, sent_ref, created_at, updated_at)
@@ -116,8 +125,7 @@ describe('openDb / migrate', () => {
     )
     item.run(src(1), CONV, 'drafted')
     item.run(src(2), CONV, 'drafted')
-    migrate(v3)
-    expect(schemaVersion(v3)).toBe(SCHEMA_VERSION)
+    migrateTo(v3, 3, 4)
     const drafts = v3.query<Record<string, unknown>, []>('SELECT id, state, delivery, slack_draft_id, placed_at, next_attempt_at FROM drafts ORDER BY id').all()
     expect(drafts).toEqual([
       { id: 'd_blocked0', state: 'pending', delivery: 'blocked_existing_draft', slack_draft_id: null, placed_at: null, next_attempt_at: 900 },
@@ -134,7 +142,7 @@ describe('openDb / migrate', () => {
     v3.close()
   })
 
-  test('007 (U21): a schema 6 file with data keeps every row, is backed up, and gains the reply marker tables', () => {
+  test('007 (U21): a schema 6 file with data keeps every row, is backed up, and gains the reply marker tables (as 008 left them)', () => {
     const file = join(dir, 'six', 'state.db')
     mkdirSync(dirname(file), { recursive: true })
     const v6 = new Database(file, { create: true, strict: true })
@@ -160,15 +168,15 @@ describe('openDb / migrate', () => {
     const n = (table: string): number => up.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n
     expect(up.query<Record<string, unknown>, []>('SELECT ref, state, updated_at FROM inbox').all()).toEqual([{ ref: msgRef(1), state: 'queued', updated_at: 5 }])
     expect(up.query<Record<string, unknown>, []>('SELECT session_id, role FROM sessions').all()).toEqual([{ session_id: 's1', role: 'tools' }])
-    expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_marker_refreshes'), n('reply_deliveries')]).toEqual([1, 1, 0, 0, 0])
+    expect([n('messages'), n('agent_posts'), n('reply_markers'), n('reply_deliveries')]).toEqual([1, 1, 0, 0])
     const indexes = up.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'reply_%' ORDER BY name").all()
     expect(indexes.map((i) => i.name)).toEqual([
-      'reply_deliveries_one', 'reply_deliveries_state', 'reply_deliveries_turn', 'reply_marker_refreshes_marker', 'reply_markers_conv', 'reply_markers_draft', 'reply_markers_one', 'reply_markers_thread',
+      'reply_deliveries_one', 'reply_deliveries_state', 'reply_deliveries_turn', 'reply_markers_conv', 'reply_markers_one', 'reply_markers_thread',
     ])
     up.close()
     const backups = readdirSync(join(dirname(file), 'backups'))
     expect(backups).toHaveLength(1)
-    expect(backups[0]).toMatch(/-s6-to-s7-/)
+    expect(backups[0]).toMatch(new RegExp(`-s6-to-s${SCHEMA_VERSION}-`))
   })
 
   test('007: one reply marker per session and place, and one delivery per message and session, in the schema itself', () => {
@@ -181,7 +189,6 @@ describe('openDb / migrate', () => {
     ins.run('m_3', 's1', CONV, msgRef(1), null)
     ins.run('m_4', 's1', CONV, null, 'U0789XYZ')
     ins.run('m_5', 's2', CONV, null, null)
-    expect(db.query<{ hint_only: number }, []>("SELECT hint_only FROM reply_markers WHERE id = 'm_1'").get()!.hint_only).toBe(0)
     const del = db.query(
       `INSERT INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, state, created_at, updated_at)
        VALUES (?, ?, ?, 'm_1', 'work', 'n', 'waiting', 1, 1)`,
@@ -189,6 +196,105 @@ describe('openDb / migrate', () => {
     del.run('r_1', msgRef(1), 's1')
     expect(() => del.run('r_2', msgRef(1), 's1')).toThrow(/UNIQUE/)
     del.run('r_3', msgRef(1), 's2')
+  })
+
+  test('008 (U22): no drafts; Slack draft tiers become notify, Discord ones auto, drafted items unanswered, the draft tables go', () => {
+    const v7 = atVersion(7)
+    const DISC = 'discord:300000000000000010/300000000000000100'
+    const src = (n: number): string => msgRef(n)
+    const policy = v7.query(
+      `INSERT INTO policy (scope_kind, platform, workspace, key, tier, set_at, set_via) VALUES (?, ?, ?, ?, ?, 1, 'command')`,
+    )
+    policy.run('default', 'slack', '*', '*', 'draft')
+    policy.run('default', 'discord', '*', '*', 'draft')
+    policy.run('kind', 'slack', '*', 'channel', 'auto')
+    policy.run('sender', 'discord', 'discord:300000000000000010', '300000000000000777', 'draft')
+    policy.run('conversation', '*', '*', CONV, 'draft')
+    policy.run('conversation', '*', '*', DISC, 'draft')
+    policy.run('conversation', '*', '*', `${CONV.slice(0, -1)}X`, 'ignore')
+    const item = v7.query(
+      `INSERT INTO inbox (ref, conversation, reason, tier, state, overdue_notified, created_at, updated_at) VALUES (?, ?, 'dm', ?, ?, 0, 1, 5)`,
+    )
+    item.run(src(1), CONV, 'draft', 'drafted')        // its draft still waits: unanswered
+    item.run(src(2), CONV, 'draft', 'drafted')        // its draft was placed after all: answered
+    item.run(src(3), CONV, 'draft', 'queued')
+    item.run(`${DISC}/300000000000000500`, DISC, 'draft', 'queued')
+    item.run(src(4), CONV, 'notify', 'skipped')
+    const wake = v7.query(
+      `INSERT INTO wakes (wake_id, session_id, conversation, tier, refs_json, state, created_at, updated_at) VALUES (?, 's1', ?, ?, '[]', 'sent', 1, 1)`,
+    )
+    wake.run('w_slack', CONV, 'draft')
+    wake.run('w_disc', DISC, 'draft')
+    const draft = v7.query(
+      `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, why, origin_json, session_id, created_at, updated_at)
+       VALUES (?, 'slack', ?, ?, 't', 't', ?, 'tier draft', '{"kind":"other"}', 's1', 1, 1)`,
+    )
+    draft.run('d_pending0', CONV, src(1), 'pending')
+    draft.run('d_placed00', CONV, src(2), 'placed')
+    draft.run('d_failed00', CONV, src(5), 'failed')
+    v7.query("INSERT INTO draft_notices (draft_id, at) VALUES ('d_placed00', 1)").run()
+    const marker = v7.query(
+      `INSERT INTO reply_markers (id, session_id, session_label, platform, conversation, thread, from_user, note, source, draft_id, hint_only,
+         created_at, expires_at) VALUES (?, 's2', 'work', 'slack', ?, ?, NULL, 'n', ?, ?, ?, 1, 9)`,
+    )
+    marker.run('m_post', CONV, src(10), 'post', null, 0)
+    marker.run('m_placed', CONV, src(11), 'draft', 'd_placed00', 0)
+    marker.run('m_waits', CONV, src(12), 'draft', 'd_pending0', 0)
+    marker.run('m_waitslive', CONV, src(13), 'draft', 'd_pending0', 0)
+    marker.run('m_hint', CONV, null, 'draft', 'd_pending0', 1)
+    v7.query("INSERT INTO reply_marker_refreshes (draft_id, marker_id, note, expires_at, created_at) VALUES ('d_pending0', 'm_post', 'n', 9, 1)").run()
+    const delivery = v7.query(
+      `INSERT INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, hint_only, state, created_at, updated_at)
+       VALUES (?, ?, 's2', ?, 'work', 'n', ?, ?, 1, 1)`,
+    )
+    delivery.run('r_live', src(20), 'm_waitslive', 0, 'waiting')
+    delivery.run('r_hint', src(21), 'm_hint', 1, 'expired')
+    delivery.run('r_label', src(22), 'm_post', 0, 'expired')
+    v7.query(`INSERT INTO settings (key, value_json, set_at) VALUES ('draftStaleHours', '48', 1), ('catchupHours', '12', 1)`).run()
+    v7.query(
+      `INSERT INTO agent_posts (id, ref, state, conversation, text_hash, session_id, draft_id, started_at) VALUES ('p_1', ?, 'posted', ?, 'h', 's1', NULL, 1)`,
+    ).run(src(30), CONV)
+
+    migrateTo(v7, 7, 8)
+    const all = <T,>(sql: string): T[] => v7.query<T, []>(sql).all()
+    expect(all('SELECT scope_kind, key, platform, tier FROM policy ORDER BY scope_kind, platform, key')).toEqual([
+      { scope_kind: 'conversation', key: DISC, platform: '*', tier: 'auto' },
+      { scope_kind: 'conversation', key: CONV, platform: '*', tier: 'notify' },
+      { scope_kind: 'conversation', key: `${CONV.slice(0, -1)}X`, platform: '*', tier: 'ignore' },
+      { scope_kind: 'default', key: '*', platform: 'discord', tier: 'auto' },
+      { scope_kind: 'default', key: '*', platform: 'slack', tier: 'notify' },
+      { scope_kind: 'kind', key: 'channel', platform: 'slack', tier: 'auto' },
+      { scope_kind: 'sender', key: '300000000000000777', platform: 'discord', tier: 'auto' },
+    ])
+    const items = all<{ ref: string; tier: string; state: string; overdue_notified: number; updated_at: number }>(
+      'SELECT ref, tier, state, overdue_notified, updated_at FROM inbox ORDER BY ref',
+    )
+    expect(items.map(({ ref, tier, state, overdue_notified }) => [ref, tier, state, overdue_notified])).toEqual([
+      [`${DISC}/300000000000000500`, 'auto', 'queued', 0],
+      [src(1), 'notify', 'unanswered', 1],
+      [src(2), 'notify', 'answered', 0],
+      [src(3), 'notify', 'queued', 0],
+      [src(4), 'notify', 'skipped', 0],
+    ])
+    // A moved row gets a new CAS token (7.2); a row only re-tiered keeps its own.
+    expect(items.filter((i) => i.state === 'unanswered' || i.state === 'answered').every((i) => i.updated_at > 5)).toBe(true)
+    expect(items.find((i) => i.ref === src(3))?.updated_at).toBe(5)
+    expect(all('SELECT wake_id, tier FROM wakes ORDER BY wake_id')).toEqual([{ wake_id: 'w_disc', tier: 'auto' }, { wake_id: 'w_slack', tier: 'notify' }])
+    // A placed draft's reply marker was a real send; one of a draft still waiting goes unless a delivery of it is live; hints go.
+    expect(all('SELECT id, source FROM reply_markers ORDER BY id')).toEqual([
+      { id: 'm_placed', source: 'post' }, { id: 'm_post', source: 'post' }, { id: 'm_waitslive', source: 'post' },
+    ])
+    expect(all('SELECT id FROM reply_deliveries ORDER BY id')).toEqual([{ id: 'r_label' }, { id: 'r_live' }])
+    expect(all('SELECT key FROM settings')).toEqual([{ key: 'catchupHours' }])
+    const tables = all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name)
+    for (const gone of ['drafts', 'draft_notices', 'reply_marker_refreshes']) expect(tables).not.toContain(gone)
+    const columns = (table: string): string[] => all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name)
+    expect(columns('reply_markers')).not.toContain('draft_id')
+    expect(columns('reply_markers')).not.toContain('hint_only')
+    expect(columns('reply_deliveries')).not.toContain('hint_only')
+    expect(columns('agent_posts')).not.toContain('draft_id')
+    expect(all("SELECT name FROM sqlite_master WHERE type = 'index' AND (name LIKE 'draft%' OR name = 'reply_markers_draft')")).toEqual([])
+    v7.close()
   })
 
   test('works in memory', () => {
@@ -216,36 +322,25 @@ describe('prune (5.4 retention)', () => {
   const insInbox = (ref: string, state: string, updatedAt: number): void => {
     db.query(
       `INSERT INTO inbox (ref, conversation, reason, tier, state, created_at, updated_at)
-       VALUES (?, ?, 'dm', 'draft', ?, ?, ?)`,
+       VALUES (?, ?, 'dm', 'notify', ?, ?, ?)`,
     ).run(ref, CONV, state, updatedAt, updatedAt)
   }
-  const insDraft = (id: string, state: string, replyTo: string | null, updatedAt: number): void => {
-    db.query(
-      `INSERT INTO drafts (id, platform, conversation, reply_to, text, original_text, state, why, origin_json,
-         session_id, created_at, updated_at) VALUES (?, 'slack', ?, ?, 't', 't', ?, 'tier draft', '{"kind":"person"}', 's1', ?, ?)`,
-    ).run(id, CONV, replyTo, state, updatedAt, updatedAt)
-  }
-
-  test('messages: 30 days, kept while a pending draft or a non-final inbox row needs them', () => {
+  test('messages: 30 days, kept while a non-final inbox row needs them', () => {
     const old = NOW - RETENTION.messagesMs - 1
     insMessage(msgRef(1), old) // gone
-    insMessage(msgRef(2), old) // pending draft answers it
-    insMessage(msgRef(3), old) // decided draft only: gone
     insMessage(msgRef(4), old) // unanswered inbox row (non-final)
     insMessage(msgRef(5), old) // answered inbox row (final): gone
     insMessage(msgRef(6), NOW - RETENTION.messagesMs) // at the edge: kept
-    insDraft('d_aaaaaaaa', 'pending', msgRef(2), NOW)
-    insDraft('d_bbbbbbbb', 'sent', msgRef(3), NOW)
     insInbox(msgRef(4), 'unanswered', NOW)
     insInbox(msgRef(5), 'answered', NOW)
-    expect(prune(db, NOW).messages).toBe(3)
+    expect(prune(db, NOW).messages).toBe(2)
     const left = db.query<{ ref: string }, []>('SELECT ref FROM messages ORDER BY ref').all().map((r) => r.ref)
-    expect(left).toEqual([msgRef(2), msgRef(4), msgRef(6)])
+    expect(left).toEqual([msgRef(4), msgRef(6)])
   })
 
   test('inbox: only final rows, 30 days after their last change', () => {
     const old = NOW - RETENTION.inboxFinalMs - 1
-    const finals = ['answered', 'skipped', 'notified', 'drafted', 'withdrawn', 'ignored']
+    const finals = ['answered', 'skipped', 'notified', 'withdrawn', 'ignored']
     const open = ['queued', 'delivered', 'appended', 'started', 'deferred', 'unanswered']
     ;[...finals, ...open].forEach((state, i) => insInbox(msgRef(i + 1), state, old))
     insInbox(msgRef(50), 'answered', NOW - RETENTION.inboxFinalMs)
@@ -257,7 +352,7 @@ describe('prune (5.4 retention)', () => {
   test('wakes: 30 days', () => {
     const ins = db.query(
       `INSERT INTO wakes (wake_id, session_id, conversation, tier, refs_json, state, created_at, updated_at)
-       VALUES (?, 's1', ?, 'draft', '[]', 'completed', ?, ?)`,
+       VALUES (?, 's1', ?, 'notify', '[]', 'completed', ?, ?)`,
     )
     ins.run('w_old', CONV, 0, NOW - RETENTION.wakesMs - 1)
     ins.run('w_edge', CONV, 0, NOW - RETENTION.wakesMs)
@@ -274,17 +369,6 @@ describe('prune (5.4 retention)', () => {
     ins.run('p_31d', CONV, NOW - 31 * 86_400_000)
     expect(prune(db, NOW).agent_posts).toBe(1)
     expect(count('agent_posts')).toBe(2)
-  })
-
-  test('drafts: pending forever, decided ones 30 days', () => {
-    const old = NOW - RETENTION.draftsDecidedMs - 1
-    insDraft('d_pending0', 'pending', null, 0)
-    insDraft('d_sent0000', 'sent', null, old)
-    insDraft('d_discard0', 'discarded', null, old)
-    insDraft('d_edge0000', 'withdrawn', null, NOW - RETENTION.draftsDecidedMs)
-    expect(prune(db, NOW).drafts).toBe(2)
-    const left = db.query<{ id: string }, []>('SELECT id FROM drafts ORDER BY id').all().map((r) => r.id)
-    expect(left).toEqual(['d_edge0000', 'd_pending0'])
   })
 
   test('threads: 30 days after the last reply; rows with no reply recorded stay', () => {

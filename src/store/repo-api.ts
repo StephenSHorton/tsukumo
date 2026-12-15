@@ -13,7 +13,7 @@
 //   greater than fromUpdatedAt, so a stale token can never match again.
 //   A same-state cas (from === to) only changes fields.
 
-import type { DraftDelivery, DraftState, InboxState, ReplyDeliveryState, ReplyMarkerSource, TurnOrigin, WakeState } from '../ipc/protocol.ts'
+import type { InboxState, ReplyDeliveryState, ReplyMarkerSource, WakeState } from '../ipc/protocol.ts'
 import type {
   Account, Attachment, AuthorKind, ChatMessage, Conversation, ConversationKind, MessageVia, Platform, PolicyRule, SettingKey,
   Settings, Tier, WakeReason,
@@ -76,7 +76,6 @@ export interface AgentPostRow {
   /** sha256 hex of the text. */
   textHash: string
   sessionId: string
-  draftId: string | null
   /** A person-turn allow_duplicate post (15.6 rule 2). */
   allowDup: boolean
   /** Id of the first part of a split post (6.2). */
@@ -89,51 +88,6 @@ export interface AgentPostRow {
 export type NewAgentPost = Omit<AgentPostRow, 'ref' | 'state' | 'postedAt'>
 
 export type ReserveResult = { ok: true } | { ok: false; why: 'duplicate'; existing: AgentPostRow }
-
-/**
- * Who or what decided a draft (15.4). `legacy`: decided in the flow before
- * U11 (self-DM, pane or command decisions; migration 002).
- */
-export type DraftDecider = 'person' | 'source_deleted' | 'slack' | 'legacy'
-
-export interface DraftRow {
-  /** 'd_' + 8 base32. */
-  id: string
-  platform: Platform
-  conversation: string
-  /** Where it goes: the resolved thread root, or null for the top level. */
-  thread: string | null
-  replyTo: string | null
-  text: string
-  /** Absolute local paths. */
-  files: string[]
-  state: DraftState
-  /** The gate's reason. */
-  why: string
-  origin: TurnOrigin
-  sessionId: string
-  /** Null only on rows decided before U11. */
-  delivery: DraftDelivery | null
-  /** drafts.create's draft id, once placed. */
-  slackDraftId: string | null
-  /** Minted before the first placement attempt and reused on every retry. */
-  clientMsgId: string | null
-  /** The platform's time for the placed draft (epoch ms); history only (U12). */
-  placedAt: number | null
-  attempts: number
-  /** A placement call may have reached the platform without a clear answer (15.5): a block then counts as placed. */
-  maybePlaced: boolean
-  /** Next placement attempt (epoch ms); null = once the adapter is next up and caught up. */
-  nextAttemptAt: number | null
-  /** Why it was not placed (delivery failed), or the last transient error. */
-  deliveryError: string | null
-  decidedBy: DraftDecider | null
-  createdAt: number
-  updatedAt: number
-}
-
-export type DraftFields = Partial<Pick<DraftRow,
-  'decidedBy' | 'delivery' | 'slackDraftId' | 'clientMsgId' | 'placedAt' | 'attempts' | 'maybePlaced' | 'nextAttemptAt' | 'deliveryError'>>
 
 /** A stored message (`messages` row). Fields not stored are derived from the ref and the conversations row. */
 export interface StoredMessage {
@@ -192,10 +146,6 @@ export interface ReplyMarkerRow {
   /** Written by the session's model: untrusted wherever shown. */
   note: string
   source: ReplyMarkerSource
-  /** Its draft: the reply marker goes if that draft ends withdrawn or failed. */
-  draftId: string | null
-  /** Labels only, never delivers (7.8 row e). */
-  hintOnly: boolean
   createdAt: number
   /** Live while `expiresAt > now`. */
   expiresAt: number
@@ -205,15 +155,6 @@ export interface ReplyMarkerRow {
 export interface ReplyMarkerMatch {
   live: ReplyMarkerRow[]
   expired: ReplyMarkerRow[]
-}
-
-/** What a draft not yet placed would change of a reply marker that stands (`reply_marker_refreshes` row, 7.8 row d). */
-export interface ReplyMarkerRefresh {
-  draftId: string
-  markerId: string
-  note: string
-  expiresAt: number
-  createdAt: number
 }
 
 /** One matched message for one owner session (`reply_deliveries` row, 7.8). */
@@ -227,8 +168,6 @@ export interface ReplyDeliveryRow {
   /** Copied from the reply marker, which may be gone when the front desk's wake is built. */
   sessionLabel: string
   note: string
-  /** A "may be for" label row: made `expired`, never sent. */
-  hintOnly: boolean
   state: ReplyDeliveryState
   /** The turn whose `ack_reply started` was accepted. */
   turnId: string | null
@@ -385,27 +324,6 @@ export interface Repo {
     listByState(states: WakeState[], sessionId?: string): WakeRow[]
   }
 
-  drafts: {
-    get(id: string): DraftRow | null
-    insert(row: Omit<DraftRow, 'updatedAt'>): void
-    cas(id: string, fromState: DraftState, fromUpdatedAt: number, toState: DraftState, fields?: DraftFields): boolean
-    /** Every draft answering `replyTo`, any state, oldest first (15.4 source deleted, 15.6 rule 2). */
-    byReplyTo(replyTo: string): DraftRow[]
-    /** Oldest first; all states when omitted. */
-    list(state?: DraftState): DraftRow[]
-    /** Pending (not yet placed) drafts at exactly this destination, oldest first (15.7). thread null = top level. */
-    pendingAt(conversation: string, thread: string | null): DraftRow[]
-  }
-
-  /** Drafts just placed, until the person has seen them (15.5 Notices). Information only: nothing else reads it. */
-  draftNotices: {
-    add(draftId: string, at: number): void
-    /** False when there was none. */
-    remove(draftId: string): boolean
-    /** Oldest first, with the placed draft each is about. */
-    list(): Array<{ draft: DraftRow; at: number }>
-  }
-
   policy: {
     list(): PolicyRow[]
     /** Inserts or replaces the rule for its scope. */
@@ -432,28 +350,24 @@ export interface Repo {
   }
 
   /**
-   * Reply markers (7.8). "Live" is `expiresAt > now`, as stored: whoever asks
-   * which ones are live at a time calls `handOver` for that time first. The
-   * match methods check only the place, never `hint_only` rows; the other
-   * guards of 7.8 (the message is newer than `createdAt`, a level 1 `fromUser`
+   * Reply markers (7.8). "Live" is `expiresAt > now`. The match methods check
+   * only the place; the other guards of 7.8 (the message is newer than `createdAt`, a level 1 `fromUser`
    * is the author, the owner is not the front desk, the conversation kind) are
    * the caller's. Lists are oldest first unless said otherwise.
    */
   replyMarkers: {
     /**
      * One per (session, conversation, thread, fromUser). A second one at that
-     * place keeps the stored id and takes everything else from `row`, with two
-     * exceptions while the stored row is still live at `row.createdAt` (taken
-     * as now): `createdAt` stays (the session has waited since then), and a
-     * row with no draft keeps its source and stays with none, so a later
-     * draft's withdrawal cannot remove it. An expired one starts again.
+     * place keeps the stored id and takes everything else from `row`, except
+     * `createdAt` while the stored row is still live at `row.createdAt` (taken
+     * as now): the session has waited since then. An expired one starts again.
      * Returns the stored row: use its id, not `row.id`.
      */
     upsert(row: ReplyMarkerRow): ReplyMarkerRow
     get(id: string): ReplyMarkerRow | null
     /** Soonest to expire first; with `liveAt`, only those live then. */
     list(liveAt?: number): ReplyMarkerRow[]
-    /** Soonest to expire first; with `liveAt`, only those live then, `hint_only` ones too. */
+    /** Soonest to expire first; with `liveAt`, only those live then. */
     listBySession(sessionId: string, liveAt?: number): ReplyMarkerRow[]
     /** Level 1: `thread` is one of `refs` (the message's thread and replyTo). */
     matchThread(refs: readonly string[], now: number): ReplyMarkerMatch
@@ -461,29 +375,8 @@ export interface Repo {
     matchSender(conversation: string, fromUser: string, now: number): ReplyMarkerMatch
     /** Level 3: no thread and no fromUser, this conversation. */
     matchConversation(conversation: string, now: number): ReplyMarkerMatch
-    /** Live `hint_only` reply markers of a conversation (7.8 row e). */
-    hintsFor(conversation: string, now: number): ReplyMarkerRow[]
     /** False when there was none. */
     remove(id: string): boolean
-    /** The reply markers last made or refreshed with this draft (7.8 row d). */
-    byDraft(draftId: string): ReplyMarkerRow[]
-    /** Keeps what `draftId`, a draft still waiting to be placed, would change of a reply marker that stands (7.8 row d). */
-    defer(refresh: ReplyMarkerRefresh): void
-    /** What drafts still waiting would change of this reply marker, the oldest asked first. */
-    deferredFor(markerId: string): ReplyMarkerRefresh[]
-    /** Takes out what was kept for this draft: the draft was placed, or ended. Null when there was nothing. */
-    takeDeferred(draftId: string): ReplyMarkerRefresh | null
-    /** Drops all that was kept for this reply marker: the session said something there since. */
-    dropDeferred(markerId: string): void
-    /**
-     * 7.8 row d: every reply marker whose life has run out at `now` while a
-     * draft still waits to refresh it goes to that draft, the one asked first
-     * whose own asked life has not run out. It takes what was kept for the
-     * draft (note and life), `source` draft and the draft's id, and that kept
-     * row is used up. Its id, place and `createdAt` stay: the session never
-     * stopped waiting there. One still live is not touched.
-     */
-    handOver(now: number): void
     /**
      * Moves a session's reply markers to its new id (`/clear`, `/resume`).
      * Where the new id already waits at the same place, the one that expires

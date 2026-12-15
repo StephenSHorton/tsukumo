@@ -66,42 +66,33 @@ export interface MarkerPlace {
   conversation: string
   thread: string | null
   fromUser: string | null
-  hintOnly: boolean
 }
 
 /**
- * 7.8 rows a to e: the place of the automatic reply marker of one send, or
- * null when it gets none. `thread` is where the send goes after the 6.2 thread
- * rule; `postedRef` is our own post (the first part), null for a draft;
- * `answered` is the author of the message answered, when there is one and it
- * is not self.
+ * 7.8 rows a to c: the place of the automatic reply marker of one post, or
+ * null when it gets none. `thread` is where the post went after the 6.2 thread
+ * rule; `postedRef` is our own post (the first part); `answered` is the author
+ * of the message answered, when there is one and it is not self.
  */
 export function placeOfSend(send: {
   platform: Platform; conversation: string; kind: ConversationKind
-  thread: string | null; postedRef: string | null; answered: string | null
+  thread: string | null; postedRef: string; answered: string | null
 }): MarkerPlace | null {
   const at = { platform: send.platform, conversation: send.conversation }
   if (send.kind === 'self_dm') return null
   // a: into a thread (Slack; Discord has none, 5.1).
-  if (send.thread !== null) return { ...at, thread: send.thread, fromUser: null, hintOnly: false }
+  if (send.thread !== null) return { ...at, thread: send.thread, fromUser: null }
   // c: the top level of a DM, where replies are not threaded.
-  if (send.kind === 'dm') return { ...at, thread: null, fromUser: send.answered, hintOnly: false }
+  if (send.kind === 'dm') return { ...at, thread: null, fromUser: send.answered }
   // b: replies go under our own post (Slack) or carry it as replyTo (Discord).
-  if (send.postedRef !== null) return { ...at, thread: send.postedRef, fromUser: null, hintOnly: false }
-  // e: a draft of a new top-level post. Its thread does not exist until the person sends it.
-  return { ...at, thread: null, fromUser: null, hintOnly: true }
+  return { ...at, thread: send.postedRef, fromUser: null }
 }
 
 const samePlace = (row: ReplyMarkerRow, place: MarkerPlace): boolean =>
   row.conversation === place.conversation && row.thread === place.thread && row.fromUser === place.fromUser
 
-/**
- * The reply markers live at `now`, soonest to expire first: one session's, or
- * every session's. One whose life ran out while a draft with life left waits
- * to refresh it is that draft's by now, and live (7.8 row d).
- */
+/** The reply markers live at `now`, soonest to expire first: one session's, or every session's. */
 export function liveReplyMarkers(repo: Repo, now: number, sessionId?: string): ReplyMarkerRow[] {
-  repo.replyMarkers.handOver(now)
   return sessionId === undefined ? repo.replyMarkers.list(now) : repo.replyMarkers.listBySession(sessionId, now)
 }
 
@@ -109,70 +100,18 @@ export function liveReplyMarkers(repo: Repo, now: number, sessionId?: string): R
  * Makes or refreshes `owner`'s reply marker at `place`. Null at the limit of
  * 50 live ones, unless the place already has one (a refresh adds none). The
  * returned row carries the stored id, which a refresh keeps.
- *
- * A draft that still waits to be placed (`draft.waits`) changes nothing of a
- * live reply marker (7.8 row d): what it would change is kept, and the row
- * comes back as it stands. Anything else is something the session really
- * said there, so it also drops what waiting drafts would have changed.
  */
 export function putReplyMarker(repo: Repo, now: number, owner: SessionRow, place: MarkerPlace, made: {
-  note: string; source: ReplyMarkerSource; expiresAt: number; draft: { id: string; waits: boolean } | null
+  note: string; source: ReplyMarkerSource; expiresAt: number
 }): ReplyMarkerRow | null {
   return repo.transaction(() => {
     const live = liveReplyMarkers(repo, now, owner.sessionId)
-    const standing = live.find((r) => samePlace(r, place))
-    if (!standing && live.length >= REPLY_MARKER_LIMITS.perSession) return null
-    const note = flattenNote(made.note)
-    if (standing && made.draft?.waits) {
-      repo.replyMarkers.defer({ draftId: made.draft.id, markerId: standing.id, note, expiresAt: made.expiresAt, createdAt: now })
-      return standing
-    }
-    const row = repo.replyMarkers.upsert({
+    if (!live.some((r) => samePlace(r, place)) && live.length >= REPLY_MARKER_LIMITS.perSession) return null
+    return repo.replyMarkers.upsert({
       id: newReplyMarkerId(), sessionId: owner.sessionId, sessionLabel: derivedLabel(owner) ?? owner.sessionId,
       platform: place.platform, conversation: place.conversation, thread: place.thread, fromUser: place.fromUser,
-      note, source: made.source, draftId: made.draft?.id ?? null, hintOnly: place.hintOnly,
-      createdAt: now, expiresAt: made.expiresAt,
+      note: flattenNote(made.note), source: made.source, createdAt: now, expiresAt: made.expiresAt,
     })
-    if (!made.draft?.waits) repo.replyMarkers.dropDeferred(row.id)
-    return row
-  })
-}
-
-/**
- * The refresh kept for `draftId` takes effect (7.8 row d): the draft was
- * placed, or the draft the reply marker was made with ended and this one
- * takes it over. Nothing, and false, when none was kept, the reply marker is
- * gone, or the life the draft asked for has run out while it waited: a draft
- * only just placed must not end the wait that stands.
- *
- * A reply marker whose life had run out is handed over first, so the change
- * only ever meets a live one and its `createdAt` stays, read before or not.
- */
-export function applyDeferred(repo: Repo, now: number, draftId: string): boolean {
-  return repo.transaction(() => {
-    repo.replyMarkers.handOver(now)
-    const kept = repo.replyMarkers.takeDeferred(draftId)
-    const stored = kept && repo.replyMarkers.get(kept.markerId)
-    if (!stored || kept.expiresAt <= now) return false
-    repo.replyMarkers.upsert({ ...stored, note: kept.note, source: 'draft', draftId, createdAt: now, expiresAt: kept.expiresAt })
-    return true
-  })
-}
-
-/**
- * A draft ended `withdrawn` or `failed` (7.8 row d). What it would have
- * changed of a live reply marker is dropped. Returns the reply markers that
- * go with it: those it made or took over, unless another draft still waits
- * to refresh one, when the one asked first whose change still applies takes
- * it over, with its own note and life.
- */
-export function endDraft(repo: Repo, now: number, draftId: string): ReplyMarkerRow[] {
-  return repo.transaction(() => {
-    // First: a reply marker whose life ran out was a waiting draft's from then, this draft's too, read since or not.
-    repo.replyMarkers.handOver(now)
-    repo.replyMarkers.takeDeferred(draftId)
-    return repo.replyMarkers.byDraft(draftId)
-      .filter((m) => !repo.replyMarkers.deferredFor(m.id).some((next) => applyDeferred(repo, now, next.draftId)))
   })
 }
 
@@ -200,7 +139,7 @@ export function checkAwait(req: OpRequestOf<'await_reply'>, now: number): AwaitC
   if (expiresAt === null) return { ok: false, error: 'invalid_request', detail: 'give until or wait_days, not both, 1 to 14 days from now' }
   return {
     ok: true, note, expiresAt,
-    place: { platform: req.platform, conversation: req.conversation, thread: req.thread ?? null, fromUser: req.fromUser ?? null, hintOnly: false },
+    place: { platform: req.platform, conversation: req.conversation, thread: req.thread ?? null, fromUser: req.fromUser ?? null },
   }
 }
 
@@ -223,7 +162,7 @@ export interface MarkerMatches {
   level: 1 | 2 | 3 | null
   /** The live reply markers at that level, oldest first, one per owner session: each gets a delivery. */
   owners: ReplyMarkerRow[]
-  /** Reply markers that only label the front desk's wake: expired ones that would have matched, and hints (row e). One per session. */
+  /** Reply markers that only label the front desk's wake: expired ones that would have matched. One per session. */
   labels: ReplyMarkerRow[]
 }
 
@@ -245,8 +184,6 @@ function onePerSession(rows: readonly ReplyMarkerRow[], taken: ReadonlySet<strin
  */
 export function matchReplyMarkers(repo: Repo, m: MatchInput, author: AuthorKind, now: number, frontDesk: string | null): MarkerMatches {
   if ((author !== 'other' && author !== 'bot') || m.conversationKind === 'self_dm') return NO_MATCH
-  // 7.8 row d: a reply marker a waiting draft holds up is live, not an expired one that only labels.
-  repo.replyMarkers.handOver(now)
   const fits = (r: ReplyMarkerRow): boolean => r.conversation === m.conversation && m.at > r.createdAt && r.sessionId !== frontDesk
   const threadRefs = [m.thread !== m.ref ? m.thread : undefined, m.replyTo].filter((r): r is string => r !== undefined)
   const none: ReplyMarkerMatch = { live: [], expired: [] }
@@ -278,30 +215,18 @@ export function matchReplyMarkers(repo: Repo, m: MatchInput, author: AuthorKind,
     expired.push(...found.expired.filter(fits))
   }
   const delivered = new Set(owners.map((r) => r.sessionId))
-  return { level, owners, labels: onePerSession([...expired, ...hints(repo, m, now).filter(fits)], delivered) }
+  return { level, owners, labels: onePerSession(expired, delivered) }
 }
 
 const oldestFirst = (rows: readonly ReplyMarkerRow[]): ReplyMarkerRow[] =>
   [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-
-/**
- * Row e: live `hint_only` reply markers of the conversation, when the message
- * is a reply in a thread whose stored root is a post of the person's newer
- * than the reply marker. It may be the post the draft became; nothing more is known.
- */
-function hints(repo: Repo, m: MatchInput, now: number): ReplyMarkerRow[] {
-  if (m.thread === undefined || m.thread === m.ref) return []
-  const root = repo.messages.get(m.thread)
-  if (root?.authorKind !== 'person') return []
-  return repo.replyMarkers.hintsFor(m.conversation, now).filter((h) => root.at > h.createdAt)
-}
 
 export function toMarkerView(row: ReplyMarkerRow, caller: string, listening: boolean): ReplyMarkerView {
   return {
     id: row.id, sessionId: row.sessionId, sessionLabel: row.sessionLabel, own: row.sessionId === caller,
     platform: row.platform, conversation: row.conversation,
     ...(row.thread !== null && { thread: row.thread }), ...(row.fromUser !== null && { fromUser: row.fromUser }),
-    note: row.note, source: row.source, hintOnly: row.hintOnly, createdAt: row.createdAt, expiresAt: row.expiresAt, listening,
+    note: row.note, source: row.source, createdAt: row.createdAt, expiresAt: row.expiresAt, listening,
   }
 }
 
@@ -309,6 +234,6 @@ export function toMarkerStatus(row: ReplyMarkerRow, conversationName: string, li
   return {
     id: row.id, sessionId: row.sessionId, sessionLabel: row.sessionLabel, conversation: conversationName,
     ...(row.thread !== null && { thread: row.thread }), ...(row.fromUser !== null && { fromUser: row.fromUser }),
-    note: row.note, createdAt: row.createdAt, expiresAt: row.expiresAt, listening, hintOnly: row.hintOnly,
+    note: row.note, createdAt: row.createdAt, expiresAt: row.expiresAt, listening,
   }
 }

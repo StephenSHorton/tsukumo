@@ -11,7 +11,7 @@ import { createLogger, type Logger } from './log.ts'
 import type { SessionSecrets } from './person-op.ts'
 
 const INBOX_STATES: InboxState[] = [
-  'queued', 'delivered', 'appended', 'started', 'answered', 'drafted',
+  'queued', 'delivered', 'appended', 'started', 'answered',
   'notified', 'skipped', 'deferred', 'unanswered', 'withdrawn', 'ignored',
 ]
 
@@ -19,7 +19,7 @@ export function emptyStatus(version: string, startedAt: number): RouterStatus {
   return {
     version, pid: process.pid, startedAt, accounts: [], assistant: null, paused: false,
     inbox: Object.fromEntries(INBOX_STATES.map((s) => [s, 0])) as Record<InboxState, number>,
-    overdue: 0, beyondLookback: 0, pendingDrafts: 0, staleDrafts: 0, draftNotices: [], warnings: [],
+    overdue: 0, beyondLookback: 0, warnings: [],
   }
 }
 

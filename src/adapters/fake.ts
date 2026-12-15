@@ -1,14 +1,12 @@
 // A scripted adapter for tests (design v2, section 12.1). Tests push
 // NormalizedEvents through it, seed conversations and messages, and read back
-// every post/update/react/placeDraft call. A post can be held open so a test
-// emits the echo before post() returns (A1, G7), and can fail before or after
-// it lands (R20), or answer `duplicate` (6.3 Dedupe). A draft placement
-// answers as scripted, else placed (U11); built with `drafts: false` it has no
-// placeDraft, as Discord (U17). A Discord fake records typing calls.
+// every post/update/react call. A post can be held open so a test emits the
+// echo before post() returns (A1, G7), and can fail before or after it lands
+// (R20), or answer `duplicate` (6.3 Dedupe). A Discord fake records typing calls.
 // No timers: everything is driven by the test.
 
 import type { Account, ChatMessage, Conversation, NormalizedEvent, Platform } from '../core/types.ts'
-import type { Adapter, AdapterContext, Changed, DraftPlacement, DraftRequest, PostRequest } from './adapter.ts'
+import type { Adapter, AdapterContext, Changed, PostRequest } from './adapter.ts'
 import { Invalid, Unknown } from './adapter.ts'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
 
@@ -25,8 +23,6 @@ export type PostScript =
   /** Posts nothing new and answers a message already posted, `duplicate: true` (6.3 Dedupe); `ref` defaults to a fresh id. */
   | { kind: 'duplicate'; ref?: string }
 
-/** How the next placeDraft() answers: a failure, a throw (as an adapter bug would), or `place`: placed, as an unscripted one is, for an order of answers that starts with one. */
-export type DraftScript = Exclude<DraftPlacement, { ok: true }> | { throw: Error } | { place: true }
 
 export interface HeldPost {
   ref: string
@@ -38,8 +34,6 @@ export interface FakeAdapterOptions {
   maxPostChars?: number
   /** Default: true on Slack, false on Discord (7.5 step 4). */
   threadRoots?: boolean
-  /** False: no placeDraft, as on Discord (U17). Default true on Slack, false on Discord. */
-  drafts?: boolean
   /** False: a post with files is refused `Invalid('files_not_supported')` before anything is recorded (6.1 Files). */
   files?: boolean
   /** Lists the core's stored conversations of its workspace (`ctx.knownConversations`), as Discord's `@me` facade does. */
@@ -51,16 +45,12 @@ export class FakeAdapter implements Adapter {
   readonly account: Account
   readonly maxPostChars: number
   readonly threadRoots: boolean
-  /** Present unless built with `drafts: false`. */
-  readonly placeDraft?: (req: DraftRequest) => Promise<DraftPlacement>
   /** Present on a Discord fake (6.3 Working indicator). */
   readonly typing?: (conversation: string, on: boolean) => Promise<void>
 
   readonly posts: FakePost[] = []
   readonly updates: Array<{ ref: string; text: string }> = []
   readonly reactions: Array<{ ref: string; emoji: string; on: boolean }> = []
-  /** Every placeDraft() call, whatever it answered. */
-  readonly draftCalls: DraftRequest[] = []
   /** Every typing() call, in order. */
   readonly typingCalls: Array<{ conversation: string; on: boolean }> = []
   readonly calls = { history: 0, replies: 0, getMessage: 0, listConversations: 0 }
@@ -70,7 +60,6 @@ export class FakeAdapter implements Adapter {
   private readonly conversations: Conversation[] = []
   private readonly messages = new Map<string, ChatMessage>()
   private readonly scripts: PostScript[] = []
-  private readonly draftScripts: DraftScript[] = []
   private readonly held: HeldPost[] = []
   private readonly heldWaiters: Array<(h: HeldPost) => void> = []
   private seq = 0
@@ -86,7 +75,6 @@ export class FakeAdapter implements Adapter {
     this.threadRoots = opts.threadRoots ?? slack
     this.filesOk = opts.files ?? true
     this.listsKnown = opts.listsKnown ?? false
-    if (opts.drafts ?? slack) this.placeDraft = (req) => this.place(req)
     if (!slack) {
       this.typing = async (conversation, on) => void this.typingCalls.push({ conversation, on })
     }
@@ -125,16 +113,6 @@ export class FakeAdapter implements Adapter {
   /** Scripts the next post() calls, in order. Unscripted posts succeed at once. */
   scriptPost(s: PostScript): void {
     this.scripts.push(s)
-  }
-
-  /** Scripts the next placeDraft() answers, in order. Unscripted ones are placed. */
-  scriptDraft(s: DraftScript): void {
-    this.draftScripts.push(s)
-  }
-
-  /** Drops the scripted placeDraft() answers not used yet. */
-  unscriptDrafts(): void {
-    this.draftScripts.length = 0
   }
 
   /** Resolves with the next held post once post() has recorded it. */
@@ -185,14 +163,6 @@ export class FakeAdapter implements Adapter {
   async update(ref: string, text: string): Promise<void> {
     if (!this.ctx?.isOwnPost(ref)) throw new Invalid('not our own post')
     this.updates.push({ ref, text })
-  }
-
-  private async place(req: DraftRequest): Promise<DraftPlacement> {
-    this.draftCalls.push(req)
-    const script = this.draftScripts.shift()
-    if (script && 'throw' in script) throw script.throw
-    if (script && !('place' in script)) return script
-    return { ok: true, draftId: `Dr${String(this.draftCalls.length).padStart(4, '0')}FAKE`, at: this.ctx?.now() ?? 0 }
   }
 
   /** Reactions already on a message, as `${ref} ${emoji}`: an add of one resolves false, as Slack's already_reacted. */

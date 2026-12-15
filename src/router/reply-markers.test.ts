@@ -195,12 +195,12 @@ describe('listener streams on the real engine (4.3 Listener attach, RM24)', () =
     expect([second.status, second.body]).toEqual([409, { error: 'assistant_attached', sessionId: FRONT }])
   })
 
-  test('a listener never receives a feed, draft, status, warning or wake event, while the assistant stream beside it does', async () => {
+  test('a listener never receives a feed, status, warning or wake event, while the assistant stream beside it does', async () => {
     const front = await threeSessions()
     await waitInThread(A, 'A asked for a review')
     const la = await attach(A, 'listener')
 
-    // Feed (a channel message nobody waits for), a wake (a DM), a draft (the answer to it) and status pushes.
+    // Feed (a channel message nobody waits for), a wake (a DM), an answer to it the gate refuses, and status pushes.
     live(fromAlice(CHAN, { text: 'lunch?' }))
     const dm = fromAlice(DM, { text: 'got a minute?' })
     live(dm)
@@ -208,11 +208,11 @@ describe('listener streams on the real engine (4.3 Listener attach, RM24)', () =
     const wake = front.events.find((e) => e.type === 'wake') as Extract<RouterToAssistant, { type: 'wake' }>
     const ack = await data({ op: 'ack_wake', sessionId: FRONT, wakeId: wake.wakeId, state: 'started', turnId: 'turn-1' })
     const sent = await data({ op: 'send_as_me', sessionId: FRONT, turnOrigin: ack.origin, platform: 'slack', conversation: DM, replyTo: dm.ref, text: 'Yes.' })
-    expect(sent.status).toBe('queued_draft')
+    expect(sent.status).toBe('refused')
     // The reply A waits for comes last: by then everything above has been written to whoever gets it.
     live(fromAlice(CHAN, { thread: THREAD }))
     await waitFor(() => la.replies().length === 1)
-    await waitFor(() => ['feed', 'wake', 'draft', 'status'].every((k) => front.events.some((e) => e.type === k)))
+    await waitFor(() => ['feed', 'wake', 'status'].every((k) => front.events.some((e) => e.type === k)))
 
     expect(types(la)).toEqual(['hello', 'reply'])
   })

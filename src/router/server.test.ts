@@ -253,11 +253,9 @@ describe('person-op secret (9.3, A7, G4)', () => {
       { op: 'release_assistant' },
       { op: 'set_paused', paused: false },
       { op: 'inbox_action', ref, action: 'dismiss' },
-      { op: 'dismiss_draft', id: 'd_FAILED01' },
-      { op: 'clear_draft_notice', id: 'd_PLACED01' },
       { op: 'dismiss_marker', id: MARKER },
       { op: 'set_policy', scope: { kind: 'default', platform: 'slack' }, tier: 'auto' },
-      { op: 'set_setting', key: 'draftStaleHours', value: 5 },
+      { op: 'set_setting', key: 'catchupHours', value: 5 },
     ]
     for (const r of reqs) expect(await op({ ...r, sessionId: SID })).toMatchObject({ ok: false, error: 'person_only' })
     expect(h.engine.ops).toHaveLength(0)
@@ -463,7 +461,7 @@ describe('listener streams (U21, 4.3 Listener attach, RM24)', () => {
     a.abort.abort()
   })
 
-  test('a listener stream carries only hello, reply, withdrawn, ping and detached: never feed, draft, status, warning, wake or remind', async () => {
+  test('a listener stream carries only hello, reply, withdrawn, ping and detached: never feed, status, warning, wake or remind', async () => {
     const h = start({ heartbeatMs: 30, silenceMs: 10_000 })
     const a = attach(OTHER, 'listener')
     await waitFor(() => h.engine.listens.length === 1)
@@ -473,7 +471,6 @@ describe('listener streams (U21, 4.3 Listener attach, RM24)', () => {
       { type: 'warning', text: 'second machine' },
       { type: 'status', status: {} },
       { type: 'feed', items: [] },
-      { type: 'draft', draft: {} },
       { type: 'remind', ref, why: 'defer_due' },
       { type: 'wake', wakeId: 'w_x', prompt: 'p' },
     ] as unknown as RouterToAssistant[]

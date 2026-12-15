@@ -74,8 +74,6 @@ const METHOD_FAMILY: Record<string, Family> = {
   'search.messages': 'tier2',
   'reactions.add': 'tier3',
   'reactions.remove': 'tier2',
-  // Undocumented (U11): its tier is unknown, so the stricter one.
-  'drafts.create': 'tier2',
 }
 
 function familyOf(method: string): Family {

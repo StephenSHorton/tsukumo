@@ -14,8 +14,8 @@ export interface PolicyTarget {
   senderId?: string
 }
 
-/** Step 5: used when no person-set rule matches (Q5). */
-export const BUILTIN_DEFAULT_TIER: Readonly<Record<Platform, Tier>> = { slack: 'draft', discord: 'auto' }
+/** Step 5: used when no person-set rule matches (Q5; Slack notify since U22). */
+export const BUILTIN_DEFAULT_TIER: Readonly<Record<Platform, Tier>> = { slack: 'notify', discord: 'auto' }
 
 export type Resolution = { tier: Tier; from: PolicyScope['kind'] | 'builtin' }
 

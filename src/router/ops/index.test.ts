@@ -22,9 +22,6 @@ const SAMPLES: OpRequest[] = [
   { op: 'skip', sessionId: SID, ref: MSG, note: 'thanks only' },
   { op: 'defer', sessionId: SID, ref: MSG, minutes: 60 },
   { op: 'notify_person', sessionId: SID, ref: MSG, summary: 'asks about the release' },
-  { op: 'list_drafts', sessionId: SID, state: 'pending' },
-  { op: 'dismiss_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, id: 'd_FAILED01' },
-  { op: 'clear_draft_notice', sessionId: SID, person: { secret: 's', via: 'pane' }, id: 'd_PLACED01' },
   { op: 'designate_assistant', sessionId: SID, person: { secret: 's', via: 'command' }, takeOver: true },
   { op: 'release_assistant', sessionId: SID, person: { secret: 's', via: 'command' } },
   { op: 'set_paused', sessionId: SID, person: { secret: 's', via: 'command' }, paused: true },
@@ -130,9 +127,10 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ op: 'ping', sessionId: SID, turnOrigin: { kind: 'wake', wakeId: 'nope' } }).ok).toBe(false)
   })
 
-  test('the removed draft ops are unknown (U11): drafts are decided in Slack only', () => {
-    expect(parseOpRequest({ op: 'decide_draft', sessionId: SID, person: { secret: 's', via: 'pane' }, draftId: 'd_01', action: 'send' }).ok).toBe(false)
-    expect(parseOpRequest({ op: 'withdraw_draft', sessionId: SID, draftId: 'd_01' }).ok).toBe(false)
+  test('there are no draft ops (U22)', () => {
+    for (const op of ['list_drafts', 'dismiss_draft', 'clear_draft_notice', 'decide_draft', 'withdraw_draft']) {
+      expect(parseOpRequest({ op, sessionId: SID, person: { secret: 's', via: 'pane' }, id: 'd_01' }).ok).toBe(false)
+    }
   })
 
   test('a person turn origin may say it was headless (Q11), nothing else', () => {
@@ -147,10 +145,12 @@ describe('op validation (4.4)', () => {
 
   test('set_setting: known keys with a value of the right type only', () => {
     const base = { op: 'set_setting', sessionId: SID }
-    expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: 30 }).ok).toBe(true)
+    expect(parseOpRequest({ ...base, key: 'catchupHours', value: 30 }).ok).toBe(true)
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'never' }).ok).toBe(true)
-    expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: '30' }).ok).toBe(false)
-    expect(parseOpRequest({ ...base, key: 'draftStaleHours' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'catchupHours', value: '30' }).ok).toBe(false)
+    expect(parseOpRequest({ ...base, key: 'catchupHours' }).ok).toBe(false)
+    // U22: there are no drafts to call stale.
+    expect(parseOpRequest({ ...base, key: 'draftStaleHours', value: 30 }).ok).toBe(false)
     // U8: there is no idle exit to set.
     expect(parseOpRequest({ ...base, key: 'idleMinutes', value: 30 }).ok).toBe(false)
     expect(parseOpRequest({ ...base, key: 'slack.workingReaction', value: 'sometimes' }).ok).toBe(false)
@@ -163,6 +163,8 @@ describe('op validation (4.4)', () => {
     expect(parseOpRequest({ ...base, scope: { kind: 'sender', platform: 'discord', workspace: 'slack:T0123ABCD', userId: 'U0789XYZ' } }).ok).toBe(false)
     expect(parseOpRequest({ ...base, scope: { kind: 'kind', platform: 'slack', conversationKind: 'self_dm' } }).ok).toBe(false)
     expect(parseOpRequest({ ...base, tier: null, scope: { kind: 'default', platform: 'slack' } }).ok).toBe(true)
+    // U22: tier draft is gone (G2).
+    expect(parseOpRequest({ ...base, tier: 'draft', scope: { kind: 'default', platform: 'slack' } }).ok).toBe(false)
   })
 
   test('error details name fields, never echo the values', () => {

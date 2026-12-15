@@ -1,11 +1,9 @@
 // The Repo (src/store/repo-api.ts) on bun:sqlite (design v2, sections 5.3-5.4).
 //
-// Two readings of the contract worth knowing:
+// A reading of the contract worth knowing:
 // - A thread root with replies is stored with `thread` = its own ref (5.2
 //   ChatMessage.thread). "Top level" therefore means `thread IS NULL OR thread = ref`,
 //   and a thread scope includes its root row.
-// - A draft's `thread` is where it goes (the resolved thread, 15.5), so its
-//   destination is matched on `thread` alone, never on `reply_to`.
 
 import type { Database } from 'bun:sqlite'
 import { compareMessageIds, parseRef } from '../core/refs.ts'
@@ -14,12 +12,12 @@ import {
   type SettingKey, type Settings, type Tier, type WakeReason,
 } from '../core/types.ts'
 import type {
-  DraftDelivery, DraftState, InboxState, PolicyScope, ReplyDeliveryState, ReplyMarkerSource, TurnOrigin, WakeState,
+  InboxState, PolicyScope, ReplyDeliveryState, ReplyMarkerSource, WakeState,
 } from '../ipc/protocol.ts'
 import { LIVE_REPLY_DELIVERY_STATES, openDb, prune, type OpenDbOptions } from './db.ts'
 import type {
-  AccountRow, AgentPostRow, AgentPostState, ConversationRow, DraftDecider, DraftFields, DraftRow, InboxFields,
-  InboxRow, NewAgentPost, PolicyRow, ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerMatch, ReplyMarkerRefresh, ReplyMarkerRow, Repo, ReserveResult,
+  AccountRow, AgentPostRow, AgentPostState, ConversationRow, InboxFields,
+  InboxRow, NewAgentPost, PolicyRow, ReplyDeliveryFields, ReplyDeliveryRow, ReplyMarkerMatch, ReplyMarkerRow, Repo, ReserveResult,
   SessionRow, StoredMessage, ThreadRow, WakeFields, WakeRow,
 } from './repo-api.ts'
 
@@ -37,7 +35,7 @@ export function openRepo(path: string, opts: RepoOptions = {}): Repo {
 }
 
 const INBOX_STATES: readonly InboxState[] = [
-  'queued', 'delivered', 'appended', 'started', 'answered', 'drafted',
+  'queued', 'delivered', 'appended', 'started', 'answered',
   'notified', 'skipped', 'deferred', 'unanswered', 'withdrawn', 'ignored',
 ]
 
@@ -91,21 +89,15 @@ function toReplyMarker(r: Raw): ReplyMarkerRow {
   return {
     id: str(r.id!), sessionId: str(r.session_id!), sessionLabel: str(r.session_label!), platform: str(r.platform!) as Platform,
     conversation: str(r.conversation!), thread: strOrNull(r.thread!), fromUser: strOrNull(r.from_user!), note: str(r.note!),
-    source: str(r.source!) as ReplyMarkerSource, draftId: strOrNull(r.draft_id!), hintOnly: r.hint_only === 1,
+    source: str(r.source!) as ReplyMarkerSource,
     createdAt: num(r.created_at!), expiresAt: num(r.expires_at!),
-  }
-}
-
-function toRefresh(r: Raw): ReplyMarkerRefresh {
-  return {
-    draftId: str(r.draft_id!), markerId: str(r.marker_id!), note: str(r.note!), expiresAt: num(r.expires_at!), createdAt: num(r.created_at!),
   }
 }
 
 function toReplyDelivery(r: Raw): ReplyDeliveryRow {
   return {
     id: str(r.id!), ref: str(r.ref!), sessionId: str(r.session_id!), markerId: str(r.marker_id!),
-    sessionLabel: str(r.session_label!), note: str(r.note!), hintOnly: r.hint_only === 1,
+    sessionLabel: str(r.session_label!), note: str(r.note!),
     state: str(r.state!) as ReplyDeliveryState, turnId: strOrNull(r.turn_id!), turnOpen: r.turn_open === 1, createdAt: num(r.created_at!),
     sentAt: numOrNull(r.sent_at!), startedAt: numOrNull(r.started_at!), updatedAt: num(r.updated_at!),
   }
@@ -115,25 +107,9 @@ function toAgentPost(r: Raw): AgentPostRow {
   return {
     id: str(r.id!), ref: strOrNull(r.ref!), state: str(r.state!) as AgentPostState,
     conversation: str(r.conversation!), thread: strOrNull(r.thread!), replyTo: strOrNull(r.reply_to!),
-    textHash: str(r.text_hash!), sessionId: str(r.session_id!), draftId: strOrNull(r.draft_id!),
+    textHash: str(r.text_hash!), sessionId: str(r.session_id!),
     allowDup: r.allow_dup === 1, partOf: strOrNull(r.part_of!), startedAt: num(r.started_at!),
     postedAt: numOrNull(r.posted_at!),
-  }
-}
-
-function toDraft(r: Raw): DraftRow {
-  return {
-    id: str(r.id!), platform: str(r.platform!) as Platform, conversation: str(r.conversation!),
-    thread: strOrNull(r.thread!), replyTo: strOrNull(r.reply_to!), text: str(r.text!),
-    files: r.files_json === null ? [] : (JSON.parse(str(r.files_json!)) as string[]),
-    state: str(r.state!) as DraftState, why: str(r.why!),
-    origin: JSON.parse(str(r.origin_json!)) as TurnOrigin, sessionId: str(r.session_id!),
-    delivery: strOrNull(r.delivery!) as DraftDelivery | null, slackDraftId: strOrNull(r.slack_draft_id!),
-    clientMsgId: strOrNull(r.client_msg_id!), placedAt: numOrNull(r.placed_at!), attempts: num(r.attempts!),
-    maybePlaced: num(r.maybe_placed!) === 1,
-    nextAttemptAt: numOrNull(r.next_attempt_at!), deliveryError: strOrNull(r.delivery_error!),
-    decidedBy: strOrNull(r.decided_by!) as DraftDecider | null,
-    createdAt: num(r.created_at!), updatedAt: num(r.updated_at!),
   }
 }
 
@@ -238,30 +214,10 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
   const agentPostByReplyTo = (replyTo: string): AgentPostRow[] =>
     all('SELECT * FROM agent_posts WHERE reply_to = ? ORDER BY started_at, id', replyTo).map(toAgentPost)
 
-  const markerHandOver = (now: number): void => tx(() => {
-    const waiting = all(
-      `SELECT f.* FROM reply_marker_refreshes f JOIN reply_markers m ON m.id = f.marker_id
-       WHERE m.expires_at <= ? AND f.expires_at > ? ORDER BY f.created_at, f.draft_id`,
-      now, now,
-    ).map(toRefresh)
-    for (const f of waiting) {
-      // Only while its life is still out: the draft asked first has it, and the later ones stay kept.
-      const taken = exec(
-        "UPDATE reply_markers SET note = ?, expires_at = ?, source = 'draft', draft_id = ? WHERE id = ? AND expires_at <= ?",
-        f.note, f.expiresAt, f.draftId, f.markerId, now,
-      ) === 1
-      if (taken) exec('DELETE FROM reply_marker_refreshes WHERE draft_id = ?', f.draftId)
-    }
-  })
-
   return {
     transaction: tx,
     close: () => db.close(),
-    prune: (at) => {
-      // A reply marker a waiting draft still holds up is not an expired one (7.8 row d).
-      markerHandOver(at)
-      return prune(db, at)
-    },
+    prune: (at) => prune(db, at),
 
     meta: {
       get: (key) => strOrNull(one('SELECT value FROM meta WHERE key = ?', key)?.value ?? null),
@@ -395,9 +351,9 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
           )
         if (existing) return { ok: false, why: 'duplicate', existing: toAgentPost(existing) }
         exec(
-          `INSERT INTO agent_posts (id, ref, state, conversation, thread, reply_to, text_hash, session_id, draft_id,
-             allow_dup, part_of, started_at, posted_at) VALUES (?, NULL, 'posting', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-          post.id, post.conversation, post.thread, post.replyTo, post.textHash, post.sessionId, post.draftId,
+          `INSERT INTO agent_posts (id, ref, state, conversation, thread, reply_to, text_hash, session_id,
+             allow_dup, part_of, started_at, posted_at) VALUES (?, NULL, 'posting', ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+          post.id, post.conversation, post.thread, post.replyTo, post.textHash, post.sessionId,
           bool(post.allowDup), post.partOf, post.startedAt,
         )
         return { ok: true }
@@ -501,54 +457,6 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       },
     },
 
-    drafts: {
-      get: (id) => {
-        const r = one('SELECT * FROM drafts WHERE id = ?', id)
-        return r && toDraft(r)
-      },
-      insert: (row) => void exec(
-        `INSERT INTO drafts (id, platform, conversation, thread, reply_to, text, original_text, files_json, state, why,
-           origin_json, session_id, delivery, slack_draft_id, client_msg_id, placed_at, attempts, maybe_placed,
-           next_attempt_at, delivery_error, decided_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        row.id, row.platform, row.conversation, row.thread, row.replyTo, row.text, row.text,
-        row.files.length ? JSON.stringify(row.files) : null, row.state, row.why, JSON.stringify(row.origin), row.sessionId,
-        row.delivery, row.slackDraftId, row.clientMsgId, row.placedAt, row.attempts, row.maybePlaced ? 1 : 0,
-        row.nextAttemptAt, row.deliveryError,
-        row.decidedBy, row.createdAt, row.createdAt,
-      ),
-      cas: (id, fromState, fromUpdatedAt, toState, fields: DraftFields = {}) => {
-        const set = setClause(fields, {
-          decidedBy: 'decided_by', delivery: 'delivery', slackDraftId: 'slack_draft_id',
-          clientMsgId: 'client_msg_id', placedAt: 'placed_at', attempts: 'attempts', maybePlaced: 'maybe_placed', nextAttemptAt: 'next_attempt_at',
-          deliveryError: 'delivery_error',
-        })
-        return exec(
-          `UPDATE drafts SET state = ?, updated_at = ?${set.sql} WHERE id = ? AND state = ? AND updated_at = ?`,
-          toState, nextToken(fromUpdatedAt), ...set.params, id, fromState, fromUpdatedAt,
-        ) === 1
-      },
-      byReplyTo: (replyTo) => all('SELECT * FROM drafts WHERE reply_to = ? ORDER BY created_at, id', replyTo).map(toDraft),
-      list: (state) =>
-        (state === undefined
-          ? all('SELECT * FROM drafts ORDER BY created_at, id')
-          : all('SELECT * FROM drafts WHERE state = ? ORDER BY created_at, id', state)
-        ).map(toDraft),
-      pendingAt: (conversation, thread) =>
-        (thread === null
-          ? all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread IS NULL ORDER BY created_at, id", conversation)
-          : all("SELECT * FROM drafts WHERE state = 'pending' AND conversation = ? AND thread = ? ORDER BY created_at, id", conversation, thread)
-        ).map(toDraft),
-    },
-
-    draftNotices: {
-      add: (draftId, at) => void exec('INSERT OR IGNORE INTO draft_notices (draft_id, at) VALUES (?, ?)', draftId, at),
-      remove: (draftId) => exec('DELETE FROM draft_notices WHERE draft_id = ?', draftId) === 1,
-      list: () =>
-        all('SELECT d.*, n.at AS notice_at FROM draft_notices n JOIN drafts d ON d.id = n.draft_id ORDER BY n.at, d.id')
-          .map((r) => ({ draft: toDraft(r), at: num(r.notice_at!) })),
-    },
-
     policy: {
       list: () => all('SELECT * FROM policy ORDER BY scope_kind, platform, workspace, key').map(toPolicy),
       set: (row) => {
@@ -607,22 +515,17 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
         const id = at ? str(at.id!) : row.id
         if (at) {
           exec(
-            // Every right-hand side reads the stored row. A live one that stands on a post or an await_reply
-            // is not tied to a later draft, whose withdrawal would otherwise remove it (byDraft).
-            `UPDATE reply_markers SET session_label = ?, platform = ?, note = ?, hint_only = ?,
-               source = CASE WHEN expires_at > ? AND draft_id IS NULL AND ? IS NOT NULL THEN source ELSE ? END,
-               draft_id = CASE WHEN expires_at > ? AND draft_id IS NULL THEN NULL ELSE ? END,
+            // The right-hand side reads the stored row: a live one keeps the time its wait began.
+            `UPDATE reply_markers SET session_label = ?, platform = ?, note = ?, source = ?,
                created_at = CASE WHEN expires_at > ? THEN created_at ELSE ? END, expires_at = ? WHERE id = ?`,
-            row.sessionLabel, row.platform, row.note, bool(row.hintOnly),
-            row.createdAt, row.draftId, row.source, row.createdAt, row.draftId,
-            row.createdAt, row.createdAt, row.expiresAt, id,
+            row.sessionLabel, row.platform, row.note, row.source, row.createdAt, row.createdAt, row.expiresAt, id,
           )
         } else {
           exec(
             `INSERT INTO reply_markers (id, session_id, session_label, platform, conversation, thread, from_user, note, source,
-               draft_id, hint_only, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id, row.sessionId, row.sessionLabel, row.platform, row.conversation, row.thread, row.fromUser, row.note, row.source,
-            row.draftId, bool(row.hintOnly), row.createdAt, row.expiresAt,
+            row.createdAt, row.expiresAt,
           )
         }
         return toReplyMarker(one('SELECT * FROM reply_markers WHERE id = ?', id)!)
@@ -642,37 +545,20 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
       matchThread: (refs, now) => {
         if (!refs.length) return { live: [], expired: [] }
         return markerMatch(all(
-          `SELECT * FROM reply_markers WHERE thread IN (${placeholders(refs.length)}) AND hint_only = 0 ORDER BY created_at, id`, ...refs,
+          `SELECT * FROM reply_markers WHERE thread IN (${placeholders(refs.length)}) ORDER BY created_at, id`, ...refs,
         ), now)
       },
       matchSender: (conversation, fromUser, now) => markerMatch(all(
-        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user = ? AND hint_only = 0
+        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user = ?
          ORDER BY created_at, id`,
         conversation, fromUser,
       ), now),
       matchConversation: (conversation, now) => markerMatch(all(
-        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user IS NULL AND hint_only = 0
+        `SELECT * FROM reply_markers WHERE thread IS NULL AND conversation = ? AND from_user IS NULL
          ORDER BY created_at, id`,
         conversation,
       ), now),
-      hintsFor: (conversation, now) => all(
-        'SELECT * FROM reply_markers WHERE conversation = ? AND hint_only = 1 AND expires_at > ? ORDER BY created_at, id', conversation, now,
-      ).map(toReplyMarker),
       remove: (id) => exec('DELETE FROM reply_markers WHERE id = ?', id) === 1,
-      byDraft: (draftId) => all('SELECT * FROM reply_markers WHERE draft_id = ? ORDER BY created_at, id', draftId).map(toReplyMarker),
-      defer: (r) => void exec(
-        'INSERT OR REPLACE INTO reply_marker_refreshes (draft_id, marker_id, note, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-        r.draftId, r.markerId, r.note, r.expiresAt, r.createdAt,
-      ),
-      deferredFor: (markerId) =>
-        all('SELECT * FROM reply_marker_refreshes WHERE marker_id = ? ORDER BY created_at, draft_id', markerId).map(toRefresh),
-      takeDeferred: (draftId) => tx(() => {
-        const r = one('SELECT * FROM reply_marker_refreshes WHERE draft_id = ?', draftId)
-        if (r) exec('DELETE FROM reply_marker_refreshes WHERE draft_id = ?', draftId)
-        return r && toRefresh(r)
-      }),
-      dropDeferred: (markerId) => void exec('DELETE FROM reply_marker_refreshes WHERE marker_id = ?', markerId),
-      handOver: markerHandOver,
       reassign: (fromSessionId, toSessionId) => tx(() => {
         if (fromSessionId === toSessionId) return 0
         // At a place both wait at, the one that lasts longer stays.
@@ -690,9 +576,9 @@ export function createRepo(db: Database, opts: RepoOptions = {}): Repo {
 
     replyDeliveries: {
       insert: (row) => exec(
-        `INSERT OR IGNORE INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, hint_only, state, turn_id,
-           turn_open, created_at, sent_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        row.id, row.ref, row.sessionId, row.markerId, row.sessionLabel, row.note, bool(row.hintOnly), row.state, row.turnId,
+        `INSERT OR IGNORE INTO reply_deliveries (id, ref, session_id, marker_id, session_label, note, state, turn_id,
+           turn_open, created_at, sent_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        row.id, row.ref, row.sessionId, row.markerId, row.sessionLabel, row.note, row.state, row.turnId,
         bool(row.turnOpen), row.createdAt, row.sentAt, row.startedAt, row.createdAt,
       ) === 1,
       get: (id) => {
