@@ -1337,7 +1337,9 @@ class CoreEngineImpl implements CoreEngine {
         const t = noReplyTier(input) ?? tier
         return result('refused', t, `no_reply_tier: tier ${t} for ${conversation.name}: no reply is sent here; use notify_person`)
       }
-      if (d.result === 'refused' && d.why === 'needs_person') return result('refused', tier, needsPersonWhy(d.detail, origin))
+      if (d.result === 'refused' && d.why === 'needs_person') {
+        return result('refused', tier, needsPersonWhy(d.detail, origin, replyTo !== null && this.mayNotify(req, replyTo)))
+      }
       if (d.result === 'refused') return result('refused', tier, d.why)
       const posted = await this.postLocked(adapter, { conversation: conversation.ref, thread, replyTo }, req.text, {
         sessionId: req.sessionId, codexDirect: req.codexDirect, allowDup: (req.allowDuplicate ?? false) && origin.kind === 'person', files: checked,
@@ -1372,6 +1374,13 @@ class CoreEngineImpl implements CoreEngine {
     const expiresAt = expiryOf(asked, { waitDays: req.waitDays })
     if (place === null || expiresAt === null) return null
     return putReplyMarker(this.repo, asked, owner, place, { note: req.text, source: 'post', expiresAt })
+  }
+
+  /** notify_person would take `ref` from this caller (itemOp's rules): an open item, and the front desk, the person, or its own started delivery. */
+  private mayNotify(req: OpRequest, ref: string): boolean {
+    const state = this.inbox.get(ref)?.state
+    if (state === undefined || !UNRESOLVED_STATES.includes(state)) return false
+    return this.isAssistantOrPerson(req) || this.repo.replyDeliveries.startedFor(req.sessionId).some((d) => d.ref === ref)
   }
 
   /** In a delivery turn of `sessionId`: `ref` is an inbox item still open that is not the message of that turn's delivery. */
@@ -1922,12 +1931,17 @@ function eventWorkspace(ev: NormalizedEvent): string | null {
 /**
  * 15.5: why a send was refused for the person (U22), in plain words. Only row
  * 4a refuses in a turn the person typed: the item came in as context, unasked.
+ * `canNotify`: notify_person would take the message it answers from this caller;
+ * where it would not (no open item, or not this session's to handle), the
+ * model says it in its own reply.
  */
-function needsPersonWhy(detail: string, origin: TurnOrigin): string {
+function needsPersonWhy(detail: string, origin: TurnOrigin, canNotify: boolean): string {
+  const head = `needs_person: ${detail}; nothing was posted.`
   if (origin.kind === 'person') {
-    return `needs_person: ${detail}; nothing was posted. The message it answers came into this turn as context, so the person has not asked for this reply: tell them here what you would say. Once this turn is over they can ask for it in a turn they type.`
+    return `${head} The message it answers came into this turn as context, so the person has not asked for this reply: tell them here what you would say. Once this turn is over they can ask for it in a turn they type.`
   }
-  return `needs_person: ${detail}; nothing was posted. Only the person sends this: tell them what you would have said with notify_person for the message it answers, and leave the reply to them.`
+  const how = canNotify ? 'with notify_person for the message it answers' : 'in your reply in this session (notify_person is not open to you for it)'
+  return `${head} Only the person sends this: tell them what you would have said ${how}, and leave the reply to them.`
 }
 
 /** A stored row back as a ChatMessage. Mentions are not stored. */

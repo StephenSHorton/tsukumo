@@ -724,6 +724,21 @@ describe('send_as_me through the gate (15.6)', () => {
     expect(h.adapter.posts).toHaveLength(0)
   })
 
+  test('U22: where notify_person is not open to the caller, the why says to tell the person in its own reply', async () => {
+    await h.register('sess-work')
+    await h.live(msg(DM, 1))
+    // A working session, in a turn nobody typed, answering the front desk's item: not its to notify.
+    const theirs = await h.data({ op: 'send_as_me', sessionId: 'sess-work', platform: 'slack', conversation: DM, replyTo: ref(DM, 1), text: 'x', turnOrigin: { kind: 'other' } })
+    expect(theirs.why).toEndWith('tell them what you would have said in your reply in this session (notify_person is not open to you for it), and leave the reply to them.')
+    expect(await h.op({ op: 'notify_person', sessionId: 'sess-work', ref: ref(DM, 1), summary: 'x', turnOrigin: { kind: 'other' } })).toMatchObject({ ok: false, error: 'not_allowed' })
+    // A new post answers no inbox item: there is nothing to notify on.
+    const fresh = await send({ conversation: CHAN, text: 'a new post', turnOrigin: { kind: 'other' } })
+    expect(fresh.why).toEndWith('in your reply in this session (notify_person is not open to you for it), and leave the reply to them.')
+    // The front desk on its own item may notify, and is told so.
+    expect((await send({ replyTo: ref(DM, 1), turnOrigin: { kind: 'other' } })).why).toEndWith('with notify_person for the message it answers, and leave the reply to them.')
+    expect(h.adapter.posts).toHaveLength(0)
+  })
+
   test('a turn of origin other posts nothing, even in auto scope (U4, U22)', async () => {
     await setPolicyAuto()
     await h.live(msg(DM, 1))

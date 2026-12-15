@@ -129,8 +129,8 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'notify_person',
-    description: 'Tell the person about a message without replying: a one-line summary and what, if anything, they should do. It reaches them in Claude Code (on Discord nothing is posted to Discord).',
-    inputSchema: schema({ ref: REF, summary: str('One line') }, ['ref', 'summary']),
+    description: 'Tell the person about a message without replying: a short summary, what, if anything, they should do, and the answer you would have sent when you have one (they send it, or ask you to in a turn they type). It reaches them in Claude Code, and on Slack in their self-DM (on Discord nothing is posted to Discord). Only for a message you were given to handle; for anything else, say it in your reply.',
+    inputSchema: schema({ ref: REF, summary: str('Summary, what to do, and what you would answer; at most 2,000 characters') }, ['ref', 'summary']),
   },
   {
     name: 'list_sessions',
