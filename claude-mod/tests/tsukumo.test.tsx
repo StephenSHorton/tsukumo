@@ -289,6 +289,15 @@ describe('pure parts', () => {
     expect(buildOp('set_policy', {}).ok).toBe(false)
   })
 
+  test('message text reaches the model only fenced: get_messages and get_message return the fenced string, never the raw messages (9.3)', () => {
+    const fenced = '<chat-message ref="x">hi</chat-message>'
+    const many = resultText('get_messages', { ok: true, data: { messages: [message(MSG, 'raw text')], fenced } })
+    expect(many).toBe(JSON.stringify(fenced))
+    const one = resultText('get_message', { ok: true, data: { message: message(MSG, 'raw text'), fenced } })
+    expect(one).toBe(JSON.stringify(fenced))
+    for (const text of [many, one]) expect(text).not.toContain('raw text')
+  })
+
   test('the typeahead hint names only subcommands that parse', () => {
     const words = ARGUMENT_HINT.replace(/^\[|\]$/g, '').split('|').map(w => w.trim())
     for (const w of words) {
