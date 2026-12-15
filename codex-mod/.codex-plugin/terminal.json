@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "command": "tsukumo",
+  "title": "Tsukumo",
+  "description": "chat inbox, front desk, drafts, reply markers and policy",
+  "mark": "❖",
+  "emptyLabel": "Tsukumo",
+  "counterLabel": "waiting",
+  "server": "tsukumo",
+  "renderer": "tsukumo",
+  "poll": "terminal_status",
+  "pollArgs": {},
+  "intervalSeconds": 30,
+  "renderTool": "terminal_view",
+  "incoming": "tsukumo_inbox",
+  "incomingField": "messages",
+  "automaticPrefix": "Automatic Tsukumo notification.",
+  "terminalContext": true,
+  "finished": "terminal_finished",
+  "sections": ["status","drafts","policy","markers","setup","help"],
+  "refreshAfter": ["tsukumo_inbox","send_as_me","clear_marker","await_reply","skip_message","defer_message","notify_person"]
+}

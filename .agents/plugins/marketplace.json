@@ -1,0 +1,6 @@
+{
+  "name": "tsukumo",
+  "plugins": [
+    {"name":"tsukumo","source":{"source":"local","path":"./codex-mod"}}
+  ]
+}

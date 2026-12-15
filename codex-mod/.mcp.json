@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tsukumo": {
+      "command": "bun",
+      "args": ["--no-env-file", "./server.ts"],
+      "cwd": ".",
+      "env_vars": ["TSUKUMO_HOME","CODEX_HOME"]
+    }
+  }
+}
