@@ -108,7 +108,7 @@ codex plugin marketplace add "$HOME/.tsukumo/app/current"
 codex plugin add tsukumo@tsukumo
 ```
 
-Start a new terminal session. Open `/tsukumo` for status, Slack drafts, policy and reply markers. Use `/tsukumo help` for commands. The ❖ badge stays quiet when there’s nothing to flag outside the front desk. Other plugins can keep their own badges.
+Start a new terminal session. Open `/tsukumo` for status, policy and reply markers. Use `/tsukumo help` for commands. The ❖ badge stays quiet when there’s nothing to flag outside the front desk. Other plugins can keep their own badges.
 
 The plugin shares your router and accounts. A directly typed turn can post through the router when you ask it to. Automatic replies stay subject to the router’s gate. A session waiting on a reply can receive a queued turn while it is connected. This uses your Codex account. Only a fixed notice enters the queue. The inbox supplies the fenced message after the router accepts delivery.
 

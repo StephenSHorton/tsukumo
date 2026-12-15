@@ -2,7 +2,7 @@
   "version": 1,
   "command": "tsukumo",
   "title": "Tsukumo",
-  "description": "chat inbox, front desk, drafts, reply markers and policy",
+  "description": "chat inbox, front desk, reply markers and policy",
   "mark": "❖",
   "emptyLabel": "Tsukumo",
   "counterLabel": "waiting",
@@ -17,6 +17,6 @@
   "automaticPrefix": "Automatic Tsukumo notification.",
   "terminalContext": true,
   "finished": "terminal_finished",
-  "sections": ["status","drafts","policy","markers","setup","help"],
+  "sections": ["status","policy","markers","setup","help"],
   "refreshAfter": ["tsukumo_inbox","send_as_me","clear_marker","await_reply","skip_message","defer_message","notify_person"]
 }

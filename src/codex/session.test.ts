@@ -12,8 +12,6 @@ const status = {
   accounts: [],
   inbox: { queued: 0 },
   warnings: [],
-  draftNotices: [],
-  pendingDrafts: 0,
   overdue: 0,
 } as unknown as RouterStatus
 function fixture(front = false, accept = true, queued = true) {
@@ -77,7 +75,9 @@ test('native command confirmation only, no takeover on load or tool argument aut
   const list = await bridge.handle('{"id":1,"method":"tools/list"}')
   expect(JSON.stringify(list)).not.toContain('terminal_apply')
   expect(JSON.stringify(list)).toContain('tsukumo_inbox')
-  expect(change('policy default slack draft', status)).toMatchObject({ op: 'set_policy', tier: 'draft' })
+  expect(change('policy default slack notify', status)).toMatchObject({ op: 'set_policy', tier: 'notify' })
+  expect(() => change('policy default slack draft', status)).toThrow()
+  expect(() => change('drafts dismiss x', status)).toThrow()
 })
 
 test('typed grant matches one turn and ends on finish', async () => {
@@ -137,7 +137,7 @@ test('unaccepted delivery still closes, withdrawal and failed queue drop', async
   }
 })
 
-test('native Codex posts are attributed and automatic sends still use the Slack draft gate', async () => {
+test('native Codex posts are attributed and automatic sends are refused needs_person with no draft', async () => {
   const h = harness()
   try {
     await h.start()
@@ -148,9 +148,11 @@ test('native Codex posts are attributed and automatic sends still use the Slack 
     await session.invoke('send_as_me', args, model('t'))
     expect(h.adapter.posts.map((p) => p.req.text)).toEqual(['Fixture announcement\n\n_Sent from Codex_'])
     await session.invoke('terminal_finished', { turn: 't' }, ui('note'))
-    await session.invoke('send_as_me', { ...args, text: 'Fixture draft', codexDirect: true }, model('q', 'queue'))
+    const refused = await session.invoke('send_as_me', { ...args, text: 'Fixture held', codexDirect: true }, model('q', 'queue'))
+    expect(JSON.parse(refused as string)).toMatchObject({ status: 'refused', why: expect.stringContaining('needs_person:') })
     expect(h.adapter.posts).toHaveLength(1)
-    expect(h.adapter.draftCalls[0]?.text).toBe('Fixture draft')
+    const names = [...Object.keys(h.adapter), ...Object.getOwnPropertyNames(Object.getPrototypeOf(h.adapter))]
+    expect(names.filter((n) => /draft/i.test(n))).toEqual([])
     session.close()
   } finally {
     h.cleanup()

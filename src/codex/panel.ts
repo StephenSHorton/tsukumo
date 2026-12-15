@@ -1,5 +1,4 @@
 import {
-  draftsText,
   markersText,
   parseCommand,
   policyText,
@@ -10,7 +9,7 @@ import {
 } from '../../claude-mod/hooks/commands.ts'
 import type { OpName, OpRequest, OpResultMap, RouterStatus } from '../ipc/protocol.ts'
 
-export type Read = <K extends 'get_policy' | 'list_drafts'>(op: K) => Promise<OpResultMap[K]>
+export type Read = <K extends 'get_policy'>(op: K) => Promise<OpResultMap[K]>
 type Body<K extends OpName> = Omit<Extract<OpRequest, { op: K }>, 'sessionId' | 'turnOrigin' | 'person'>
 type SettingOp =
   | 'designate_assistant'
@@ -18,7 +17,6 @@ type SettingOp =
   | 'set_paused'
   | 'set_policy'
   | 'set_setting'
-  | 'dismiss_draft'
   | 'dismiss_marker'
 type Change = { [K in SettingOp]: Body<K> }[SettingOp]
 
@@ -32,8 +30,6 @@ export function change(command: string, s: RouterStatus): Change {
     case 'pause':
     case 'resume':
       return { op: 'set_paused', paused: c.verb === 'pause' }
-    case 'drafts-dismiss':
-      return { op: 'dismiss_draft', id: c.id }
     case 'markers-clear':
       return { op: 'dismiss_marker', id: c.id }
     case 'set':
@@ -55,7 +51,7 @@ function action(command: string) {
 
 export async function panel(s: RouterStatus, id: string, section: string, full: boolean, read: Read) {
   const front = s.roleHolder?.sessionId === id || s.assistant?.sessionId === id
-  const count = s.inbox.queued + s.overdue + s.pendingDrafts + s.draftNotices.length
+  const count = s.inbox.queued + s.overdue
   const badge = {
     name: 'Tsukumo',
     count,
@@ -70,8 +66,6 @@ export async function panel(s: RouterStatus, id: string, section: string, full: 
   }
   add('status', 'Router status', s.accounts.length + ' accounts', statusText(s, id))
   add('markers', 'Reply markers', 'Who is listening', markersText(s.replyMarkers ?? [], id, s.heldForOwners ?? 0))
-  if (!section || section === 'drafts')
-    add('drafts', 'Slack drafts', 'Pending and failed', draftsText(await read('list_drafts')))
   if (!section || section === 'policy')
     add('policy', 'Policy', 'Speaking permissions', policyText(await read('get_policy')))
   add('setup', 'Connect accounts', 'Slack and Discord', SETUP_TEXT)

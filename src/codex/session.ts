@@ -160,7 +160,7 @@ export class Session {
       if (!r.ok) throw Error(r.error)
       const status = r.data as OpResultMap['status']
       if (typeof args.command === 'string') return confirmation(args.command, status)
-      const read: Read = async <K extends 'list_drafts' | 'get_policy'>(op: K) => {
+      const read: Read = async <K extends 'get_policy'>(op: K) => {
         const result = await this.host.call({ op, sessionId: this.id })
         if (!result.ok) throw Error(result.error)
         return result.data as OpResultMap[K]
