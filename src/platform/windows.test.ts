@@ -118,7 +118,8 @@ describe('the runners (fake): absolute System32 paths, explicit env', () => {
     makePrivateDir(dir, run)
     const icacls = calls.filter((c) => c.argv[0] === ICACLS).map((c) => c.argv.slice(1))
     expect(icacls[0]).toEqual([dir, '/inheritance:r', '/grant:r', `*${SID}:(OI)(CI)F`])
-    expect(icacls[1]).toEqual([join(dir, '*'), '/reset', '/T', '/C'])
+    expect(icacls.filter((a) => a[1] === '/remove')).toEqual([])
+    expect(icacls.filter((a) => a[1] === '/reset')).toEqual([[join(dir, '*'), '/reset', '/T', '/C']])
     expect(JSON.stringify(icacls)).not.toContain('SY')
   })
 })
@@ -140,6 +141,21 @@ describe.if(process.platform === 'win32')('on Windows, real ACLs on a temp home 
     expect(privateProblem(dir, { home: dir, kind: 'home' })).toBeNull()
     writeFileSync(join(dir, '.env'), 'X=1\n')
     expect(privateProblem(join(dir, '.env'), { home: dir, kind: 'file' })).toBeNull()
+  }, REAL_MS)
+
+  test('made private again, it loses every entry another account was given, inside too', () => {
+    dir = mkdtempSync(join(tmpdir(), 'tsk-win-'))
+    makePrivateDir(dir)
+    const env = join(dir, '.env')
+    writeFileSync(env, 'X=1\n')
+    // Everyone and Users (two letters in SDDL), a SID written out (NT SERVICE\ALL SERVICES), and a deny.
+    for (const who of ['*S-1-1-0', '*S-1-5-32-545', '*S-1-5-80-0']) expect(icacls(dir, '/grant', `${who}:(OI)(CI)(RX)`).code).toBe(0)
+    expect(icacls(dir, '/deny', '*S-1-5-7:(W)').code).toBe(0)
+    expect(privateProblem(dir, { home: dir, kind: 'home' })).not.toBeNull()
+    expect(privateProblem(env, { home: dir, kind: 'file' })).not.toBeNull()
+    makePrivateDir(dir)
+    expect(privateProblem(dir, { home: dir, kind: 'home' })).toBeNull()
+    expect(privateProblem(env, { home: dir, kind: 'file' })).toBeNull()
   }, REAL_MS)
 
   test('Everyone granted on a file, a deny entry, or inheritance on: refused', () => {

@@ -52,6 +52,11 @@ const RESET_TIMEOUT_MS = 120_000
 /** SYSTEM: tolerated on a private path (Windows itself may add it), never granted, never required. */
 const SYSTEM_SIDS = new Set(['SY', 'S-1-5-18'])
 const SID_RE = /^S-1-\d+(?:-\d+)+$/
+/** SDDL writes these accounts as two letters; `icacls /remove` takes only a SID. One not listed here is left, and the check refuses it. */
+const ALIAS_SIDS: Record<string, string> = {
+  WD: 'S-1-1-0', CO: 'S-1-3-0', CG: 'S-1-3-1', OW: 'S-1-3-4', AN: 'S-1-5-7', AU: 'S-1-5-11', IU: 'S-1-5-4', NU: 'S-1-5-2',
+  LS: 'S-1-5-19', NS: 'S-1-5-20', BA: 'S-1-5-32-544', BU: 'S-1-5-32-545', BG: 'S-1-5-32-546', PU: 'S-1-5-32-547', AC: 'S-1-15-2-1',
+}
 
 export const runSystem: Runner = (argv, { env, timeoutMs }) => {
   const r = Bun.spawnSync(argv, { env, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: timeoutMs, windowsHide: true })
@@ -138,15 +143,9 @@ function ownerSid(path: string, run: Runner): string | null {
   return /(S-1-\d+(?:-\d+)+)\s*$/.exec(r.stdout)?.[1] ?? null
 }
 
-/**
- * Whether `path` is private to the user (4.4 The check). `icacls /save` goes
- * to a temp file made inside `home`, so nothing is created outside it. Fails
- * closed: anything not understood is a problem. Null when private.
- */
-export function privateProblem(path: string, opts: { home: string; kind: 'home' | 'file'; run?: Runner }): string | null {
-  const run = opts.run ?? runSystem
-  const sid = currentSid(run)
-  const tmp = join(opts.home, `.acl-${randomUUID()}.tmp`)
+/** The DACL of `path`, or null when not understood. `icacls /save` goes to a temp file made inside `home`, so nothing is created outside it. */
+function readDacl(path: string, home: string, run: Runner): Dacl | null {
+  const tmp = join(home, `.acl-${randomUUID()}.tmp`)
   let sddl: string | null = null
   try {
     const r = run([ICACLS, path, '/save', tmp], { env: {}, timeoutMs: TIMEOUT_MS })
@@ -160,7 +159,17 @@ export function privateProblem(path: string, opts: { home: string; kind: 'home' 
   } finally {
     rmSync(tmp, { force: true })
   }
-  return aclProblem(sddl === null ? null : parseDacl(sddl), ownerSid(path, run), sid, opts.kind)
+  return sddl === null ? null : parseDacl(sddl)
+}
+
+/**
+ * Whether `path` is private to the user (4.4 The check). Fails closed:
+ * anything not understood is a problem. Null when private.
+ */
+export function privateProblem(path: string, opts: { home: string; kind: 'home' | 'file'; run?: Runner }): string | null {
+  const run = opts.run ?? runSystem
+  const sid = currentSid(run)
+  return aclProblem(readDacl(path, opts.home, run), ownerSid(path, run), sid, opts.kind)
 }
 
 /** Throws WindowsAclError naming the fix when `path` is not private (4.4). */
@@ -171,14 +180,20 @@ export function checkPrivate(path: string, opts: { home: string; kind: 'home' | 
 
 /**
  * Makes `dir` private to the user (4.4): inheritance off, one full-control
- * grant for the user's SID inherited by everything inside, then every child
- * reset to inherit it. SYSTEM is not granted. Checked afterwards.
+ * grant for the user's SID inherited by everything inside, every other
+ * account's entry removed (`/grant:r` replaces only the user's own), then every
+ * child reset to inherit it. SYSTEM is not granted. Checked afterwards.
  */
 export function makePrivateDir(dir: string, run: Runner = runSystem): void {
   mkdirSync(dir, { recursive: true })
   const sid = currentSid(run)
   const grant = run([ICACLS, dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { env: {}, timeoutMs: TIMEOUT_MS })
   if (grant.code !== 0) throw new WindowsAclError(`could not make ${dir} private (icacls exit ${grant.code})`)
+  const others = new Set(readDacl(dir, dir, run)?.aces.map((a) => ALIAS_SIDS[a.sid] ?? a.sid).filter((s) => s !== sid && !SYSTEM_SIDS.has(s) && SID_RE.test(s)))
+  for (const other of others) {
+    const removed = run([ICACLS, dir, '/remove', `*${other}`], { env: {}, timeoutMs: TIMEOUT_MS })
+    if (removed.code !== 0) throw new WindowsAclError(`could not take ${other} off ${dir} (icacls exit ${removed.code})`)
+  }
   if (readdirSync(dir).length > 0) {
     // Over the whole home (state.db, backups, logs, app copies): longer than one call's limit.
     const reset = run([ICACLS, win32.join(dir, '*'), '/reset', '/T', '/C'], { env: {}, timeoutMs: RESET_TIMEOUT_MS })
