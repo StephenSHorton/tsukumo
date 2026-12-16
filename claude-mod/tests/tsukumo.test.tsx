@@ -1094,9 +1094,9 @@ describe('the band of every other session (U14)', () => {
   })
 
   const troubles: Array<[string, RouterStatus | 'down', string]> = [
-    ['router unreachable', 'down', 'Slack: router not reachable'],
+    ['router unreachable', 'down', 'Tsukumo: router not reachable'],
     ['Slack disconnected', DOWN, 'Slack disconnected'],
-    ['no account', { ...QUIET, accounts: [] }, 'Slack: no account (/tsukumo setup)'],
+    ['no account', { ...QUIET, accounts: [] }, 'Tsukumo: no account (/tsukumo setup)'],
   ]
   for (const [name, bad, text] of troubles) {
     test(`${name}: one red line after two bad answers, gone after one good one, again and again`, async ($, on) => {
@@ -1109,7 +1109,8 @@ describe('the band of every other session (U14)', () => {
         await w.clock.advance(30_000)
         expect(await bandTexts($)).toEqual([])
         await w.clock.advance(10_000)
-        expect(await bandTexts($)).toEqual(['❖', text])
+        // Slack's mark only on the line that names Slack.
+        expect(await bandTexts($)).toEqual(text.startsWith('Slack') ? ['❖', text] : [text])
         answer = QUIET
         await w.clock.advance(10_000)
         expect(await bandTexts($)).toEqual([])
@@ -1252,7 +1253,7 @@ describe('the band of every other session (U14)', () => {
     const curls = w.argvs.filter(a => a[0] === WIN_CURL)
     expect(curls[0]).toEqual([WIN_CURL, '-s', '--max-time', '2', '--unix-socket', `${WIN_HOME}/.tsukumo/router.sock`, 'http://router/status'])
     expect(w.argvs.filter(a => a[0] === '/usr/bin/curl')).toEqual([])
-    expect(await bandTexts($)).toEqual(['❖', 'Slack: router not reachable'])
+    expect(await bandTexts($)).toEqual(['Tsukumo: router not reachable'])
   })
 
   test('a headless session checks nothing', async ($, on) => {
@@ -1778,7 +1779,8 @@ describe('Discord words (8.3, 8.5, 15.2)', () => {
     expect(platformOf(MSG)).toBe('slack')
     expect(platformOf('nope')).toBeNull()
     expect(leadingPlatform('Discord disconnected')).toBe('discord')
-    expect(leadingPlatform('Slack: router not reachable')).toBe('slack')
+    expect(leadingPlatform('Slack disconnected')).toBe('slack')
+    expect(leadingPlatform('Tsukumo: router not reachable')).toBeNull()
   })
 
   test('tools speak for both platforms: the platform enum, ref examples, and no hold on Discord', () => {

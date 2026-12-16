@@ -1,6 +1,7 @@
 // What is wrong that the person should act on, in a session that is not the
 // assistant (design v2, 8.5 Card, U14). Pure: the router's answer in, words out,
-// each said in the name of the platform it is about (8.5 Per platform).
+// each said in the name of the platform it is about (8.5 Per platform), or
+// Tsukumo's own when it is about no one platform.
 
 import type { RouterStatus } from '../types'
 import { downPlatforms, namesOf } from './pane/platform'
@@ -12,7 +13,7 @@ export const BAD_ANSWERS = 2
 /** Trouble older than this is not drawn: whatever checked it has stopped. */
 export const TROUBLE_MAX_AGE_MS = 45_000
 
-export const UNREACHABLE = 'Slack: router not reachable'
+export const UNREACHABLE = 'Tsukumo: router not reachable'
 
 /** Messages the router holds that no turn has finished with yet. */
 export function waitingCount(status: RouterStatus): number {
@@ -32,7 +33,7 @@ export function allUp(status: RouterStatus): boolean {
  */
 export function troubleOf(status: RouterStatus): string | null {
   if (status.starting) return null
-  if (status.accounts.length === 0) return 'Slack: no account (/tsukumo setup)'
+  if (status.accounts.length === 0) return 'Tsukumo: no account (/tsukumo setup)'
   if (!allUp(status)) return `${namesOf(downPlatforms(status))} disconnected`
   return null
 }

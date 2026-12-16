@@ -117,13 +117,14 @@ export function band(ui: Ui, model: BandModel, act: BandActions) {
   )
 }
 
-/** A session that is not the assistant, with something wrong: one red line, with the mark of the platform it names. */
+/** A session that is not the assistant, with something wrong: one red line, with the mark of the platform it names, if it names one. */
 export function troubleBand(ui: Ui, text: string, onOpen: () => void) {
   const { Box, Text, Button } = ui
+  const platform = leadingPlatform(text)
   return (
     <Box flexGrow={1} justifyContent="space-between">
       <Box gap={1}>
-        {platformMark(ui, leadingPlatform(text) ?? 'slack', true, SLACK.red)}
+        {platform ? platformMark(ui, platform, true, SLACK.red) : null}
         <Text color={SLACK.red}>{text}</Text>
       </Box>
       <Button key="open" label="☰" plain onPress={onOpen} />
